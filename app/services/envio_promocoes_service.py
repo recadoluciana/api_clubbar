@@ -42,7 +42,7 @@ def _codigo_falha_firebase(resposta) -> str:
         return 'NAO_IDENTIFICADO'
 
 
-def enviar_email_promocional(*, destinatario: str, titulo: str, mensagem: str, envio_id: int | None = None, nome_loja: str | None = None) -> str:
+def enviar_email_promocional(*, destinatario: str, titulo: str, mensagem: str, envio_id: int | None = None, nome_loja: str | None = None, url_banner: str | None = None) -> str:
     """Envia a campanha de marketing pelo provedor transacional do Clubbar."""
     if not destinatario or "@" not in destinatario:
         raise FalhaEnvio("E-mail do destinatário inválido.")
@@ -67,13 +67,14 @@ def enviar_email_promocional(*, destinatario: str, titulo: str, mensagem: str, e
         inicio = match.start() + len(url)
     partes.append(escape(texto[inicio:]))
     mensagem = ''.join(partes).replace("\n", "<br>")
+    imagem = f'<img src="{escape(url_api_publica() + url_banner, quote=True)}" alt="Banner da campanha" style="display:block;width:100%;max-width:520px;height:auto;margin:0 0 16px;border:0;">' if url_banner else ''
     try:
         _enviar_email_smtp(
             destinatario,
             titulo,
             template_email_clubbar(
                 titulo=escape(titulo),
-                conteudo_html=f"<p><strong>Estabelecimento: {escape(nome_loja)}</strong></p><p>{mensagem}</p>" if nome_loja else f"<p>{mensagem}</p>",
+                conteudo_html=imagem + (f"<p><strong>Estabelecimento: {escape(nome_loja)}</strong></p>" if nome_loja else '') + f"<p>{mensagem}</p>",
             ),
         )
     except Exception as exc:
@@ -148,7 +149,7 @@ def enviar_whatsapp_promocional(*, telefone: str, mensagem: str) -> str:
         raise FalhaEnvio("Não foi possível confirmar o envio ao WhatsApp.") from exc
 
 
-def enviar_push_promocional(*, token_dispositivo: str, titulo: str, mensagem: str, plataforma: str | None = None, envio_id: int | None = None, nome_loja: str | None = None) -> str:
+def enviar_push_promocional(*, token_dispositivo: str, titulo: str, mensagem: str, plataforma: str | None = None, envio_id: int | None = None, nome_loja: str | None = None, url_banner: str | None = None) -> str:
     projeto = os.getenv("FIREBASE_PROJECT_ID", "").strip()
     if not projeto:
         raise CanalIndisponivel("Notificações do aplicativo ainda não configuradas.")
@@ -169,11 +170,18 @@ def enviar_push_promocional(*, token_dispositivo: str, titulo: str, mensagem: st
         message = {"token": token_dispositivo, "notification": {"title": titulo, "body": f"{nome_loja}: {mensagem}" if nome_loja else mensagem}}
         if envio_id is not None:
             message['data'] = {'campanha_envio_id': str(envio_id)}
+        if url_banner:
+            imagem = url_api_publica() + url_banner
+            message.setdefault('data', {})['url_banner'] = imagem
+            message['android'] = {'notification': {'image': imagem}}
         if plataforma == 'ios':
             message['apns'] = {
                 'headers': {'apns-push-type': 'alert', 'apns-priority': '10', 'apns-topic': 'br.com.clubbar.cliente'},
                 'payload': {'aps': {'sound': 'default'}},
             }
+            if url_banner:
+                message['apns']['payload']['aps']['mutable-content'] = 1
+                message['apns']['fcm_options'] = {'image': imagem}
         resposta = requests.post(
             f"https://fcm.googleapis.com/v1/projects/{projeto}/messages:send",
             headers={"Authorization": f"Bearer {credenciais.token}"},

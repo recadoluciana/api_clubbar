@@ -1,9 +1,11 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, File, UploadFile
 from fastapi.responses import RedirectResponse
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 import logging
+import uuid
+import re
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -18,6 +20,7 @@ from app.models.venda import Venda
 from app.database import SessionLocal
 from app.services.envio_promocoes_service import enviar_email_promocional, enviar_push_promocional, verificar_configuracao_push, CanalIndisponivel, FalhaEnvio
 from app.routers.painel_gerencial import _extrair_escopo
+from app.services.storage_service import salvar_bytes
 
 
 router = APIRouter(prefix='/campanhas-promocionais', tags=['Campanhas promocionais'])
@@ -28,6 +31,7 @@ class CampanhaIn(BaseModel):
     loja_id: int = Field(gt=0)
     titulo: str = Field(min_length=1, max_length=100)
     mensagem: str = Field(min_length=1, max_length=1024)
+    url_banner: str | None = Field(default=None, max_length=255)
 
 
 class EnvioIn(BaseModel):
@@ -68,7 +72,7 @@ def clientes_disponiveis(usuario=Depends(get_usuario_logado), db: Session = Depe
 
 def _saida(c: CampanhaPromocional) -> dict:
     return {'id': c.id, 'loja_id': c.loja_id, 'titulo': c.titulo, 'mensagem': c.mensagem,
-            'status': c.status, 'criado_em': c.criado_em}
+            'url_banner': c.url_banner, 'status': c.status, 'criado_em': c.criado_em}
 
 
 def _processar_envios(campanha_id: int) -> None:
@@ -90,15 +94,16 @@ def _processar_envios(campanha_id: int) -> None:
                 db.commit()
                 continue
             titulo, mensagem, canal = campanha.titulo, campanha.mensagem, envio.canal
+            banner = campanha.url_banner
             loja = db.query(Loja).filter_by(loja_id=campanha.loja_id).first()
             nome_loja = loja.nmloja if loja else None
             envio.status = 'PROCESSANDO'
             db.commit()
             try:
                 if canal == 'push':
-                    enviar_push_promocional(token_dispositivo=destinatario, titulo=titulo, mensagem=mensagem, plataforma=dispositivo.plataforma, envio_id=envio.id, nome_loja=nome_loja)
+                    enviar_push_promocional(token_dispositivo=destinatario, titulo=titulo, mensagem=mensagem, plataforma=dispositivo.plataforma, envio_id=envio.id, nome_loja=nome_loja, url_banner=banner)
                 else:
-                    enviar_email_promocional(destinatario=destinatario, titulo=titulo, mensagem=mensagem, envio_id=envio.id, nome_loja=nome_loja)
+                    enviar_email_promocional(destinatario=destinatario, titulo=titulo, mensagem=mensagem, envio_id=envio.id, nome_loja=nome_loja, url_banner=banner)
                 envio.status = 'ENVIADO'
             except Exception as exc:
                 envio.status = 'FALHA'
@@ -229,8 +234,25 @@ def criar(dados: CampanhaIn, usuario=Depends(get_usuario_logado), db: Session = 
         usuario_id = int(usuario.get('sub'))
     except (TypeError, ValueError):
         raise HTTPException(401, 'Sessão inválida')
-    campanha = CampanhaPromocional(loja_id=dados.loja_id, titulo=titulo, mensagem=mensagem, status='RASCUNHO', criado_por=usuario_id)
+    if dados.url_banner and not re.fullmatch(rf'/uploads/campanhas/{dados.loja_id}/[0-9a-f]{{32}}\.(jpg|png)', dados.url_banner):
+        raise HTTPException(422, 'Imagem de campanha inválida para este estabelecimento.')
+    campanha = CampanhaPromocional(loja_id=dados.loja_id, titulo=titulo, mensagem=mensagem, url_banner=dados.url_banner, status='RASCUNHO', criado_por=usuario_id)
     db.add(campanha)
     db.commit()
     db.refresh(campanha)
     return _saida(campanha)
+
+
+@router.post('/lojas/{loja_id}/banner', status_code=201)
+async def upload_banner(loja_id: int, arquivo: UploadFile = File(...), usuario=Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    _loja_permitida(loja_id, usuario, db)
+    dados = await arquivo.read(1024 * 1024 + 1)
+    if len(dados) > 1024 * 1024:
+        raise HTTPException(413, 'A imagem deve ter no máximo 1 MB.')
+    if dados.startswith(b'\xff\xd8\xff'):
+        ext, tipo = 'jpg', 'image/jpeg'
+    elif dados.startswith(b'\x89PNG\r\n\x1a\n'):
+        ext, tipo = 'png', 'image/png'
+    else:
+        raise HTTPException(422, 'Selecione uma imagem JPG ou PNG.')
+    return {'url': salvar_bytes(f'campanhas/{loja_id}/{uuid.uuid4().hex}.{ext}', dados, tipo)}

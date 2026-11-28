@@ -57,3 +57,31 @@ def test_codigo_desconhecido_nao_e_exposto():
     resposta = Mock()
     resposta.json.return_value = {'error': {'status': 'token-privado'}}
     assert _codigo_falha_firebase(resposta) == 'NAO_IDENTIFICADO'
+
+
+def test_imagem_e_incluida_no_firebase_e_apns(monkeypatch):
+    import google.auth
+    import requests
+    monkeypatch.setenv('FIREBASE_PROJECT_ID', 'projeto-teste')
+    monkeypatch.delenv('FIREBASE_SERVICE_ACCOUNT_JSON', raising=False)
+    monkeypatch.setattr(google.auth, 'default', lambda **kwargs: (Mock(token='credencial'), None))
+    resposta = Mock(ok=True)
+    resposta.json.return_value = {'name': 'mensagem-teste'}
+    post = Mock(return_value=resposta)
+    monkeypatch.setattr(requests, 'post', post)
+    enviar_push_promocional(token_dispositivo='x', titulo='Título', mensagem='Mensagem', plataforma='ios', envio_id=2, url_banner='/uploads/campanhas/1/a.jpg')
+    mensagem = post.call_args.kwargs['json']['message']
+    url = mensagem['data']['url_banner']
+    assert url.endswith('/uploads/campanhas/1/a.jpg')
+    assert mensagem['android']['notification']['image'] == url
+    assert mensagem['apns']['payload']['aps']['mutable-content'] == 1
+    assert mensagem['apns']['fcm_options']['image'] == url
+
+
+def test_email_mostra_banner_antes_da_mensagem(monkeypatch):
+    from app.services.envio_promocoes_service import enviar_email_promocional
+    envio = Mock()
+    monkeypatch.setattr('app.services.envio_promocoes_service._enviar_email_smtp', envio)
+    enviar_email_promocional(destinatario='a@teste.com', titulo='Título', mensagem='Mensagem de teste', url_banner='/uploads/campanhas/1/a.jpg')
+    html = envio.call_args.args[2]
+    assert html.index('Título') < html.index('Banner da campanha') < html.index('Mensagem de teste')

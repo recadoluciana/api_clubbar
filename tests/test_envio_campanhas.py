@@ -89,9 +89,41 @@ def test_processa_envio_e_registra_aceite_do_provedor(db):
     with patch('app.routers.campanhas_promocionais.SessionLocal', side_effect=lambda: Session(db.get_bind())), patch('app.routers.campanhas_promocionais.enviar_push_promocional', return_value='mensagem') as push:
         _processar_envios(1)
     db.expire_all()
-    push.assert_called_once_with(token_dispositivo='token1', titulo='Oferta', mensagem='Olá', plataforma='ios', envio_id=1, nome_loja='Loja')
+    push.assert_called_once_with(token_dispositivo='token1', titulo='Oferta', mensagem='Olá', plataforma='ios', envio_id=1, nome_loja='Loja', url_banner=None)
     assert db.query(EnvioCampanhaPromocional).one().status == 'ENVIADO'
     assert db.query(CampanhaPromocional).one().status == 'CONCLUIDA'
+
+
+def test_banner_da_campanha_e_passado_ao_envio(db):
+    campanha = db.query(CampanhaPromocional).one()
+    campanha.url_banner = '/uploads/campanhas/1/0123456789abcdef0123456789abcdef.jpg'
+    db.commit()
+    usuario = {'role': 'usuario', 'sub': '2', 'organizacao_id': 1, 'dscargo': 'ADMIN'}
+    with patch('app.routers.campanhas_promocionais.verificar_configuracao_push'):
+        enviar(1, EnvioIn(push=True), BackgroundTasks(), usuario, db)
+    with patch('app.routers.campanhas_promocionais.SessionLocal', side_effect=lambda: Session(db.get_bind())), patch('app.routers.campanhas_promocionais.enviar_push_promocional') as push:
+        _processar_envios(1)
+    assert push.call_args.kwargs['url_banner'] == campanha.url_banner
+
+
+def test_upload_banner_valida_loja_e_arquivo(db):
+    import asyncio
+    import io
+    from fastapi import UploadFile
+    from app.routers.campanhas_promocionais import upload_banner
+    usuario = {'role': 'usuario', 'sub': '2', 'organizacao_id': 1, 'dscargo': 'ADMIN'}
+    arquivo = UploadFile(file=io.BytesIO(b'\xff\xd8\xffimagem'), filename='foto.jpg')
+    with patch('app.routers.campanhas_promocionais.salvar_bytes', return_value='/uploads/campanhas/1/banner.jpg') as salvar:
+        resultado = asyncio.run(upload_banner(1, arquivo, usuario, db))
+    assert resultado['url'].startswith('/uploads/campanhas/1/')
+    assert salvar.call_args.args[2] == 'image/jpeg'
+    arquivo_invalido = UploadFile(file=io.BytesIO(b'invalido'), filename='foto.jpg')
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(upload_banner(1, arquivo_invalido, usuario, db))
+    assert erro.value.status_code == 422
+    arquivo_outro = UploadFile(file=io.BytesIO(b'\xff\xd8\xffimagem'), filename='foto.jpg')
+    with pytest.raises(HTTPException):
+        asyncio.run(upload_banner(2, arquivo_outro, usuario, db))
 
 
 def test_falha_e_registrada_sem_expor_token_ou_mensagem(db, caplog):
