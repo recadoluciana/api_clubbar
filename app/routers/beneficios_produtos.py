@@ -250,10 +250,21 @@ def _total_unidades_promocionais(
     )
 
 
-def _tem_cortesia_pendente(db: Session, *, cliente_id: int, produto_id: int) -> bool:
+def _cortesia_ja_resgatada(db: Session, *, cliente_id: int, campanha_id: int, bloquear: bool = False) -> bool:
+    consulta = db.query(BeneficioProdutoResgate.beneficioprodutoresgate_id).filter(
+        BeneficioProdutoResgate.cliente_id == cliente_id,
+        BeneficioProdutoResgate.campanha_id == campanha_id,
+        BeneficioProdutoResgate.venda_id.isnot(None),
+    )
+    if bloquear:
+        consulta = consulta.with_for_update()
+    return consulta.first() is not None
+
+
+def _tem_cortesia_pendente(db: Session, *, cliente_id: int, produto_id: int, campanha_id: int | None = None) -> bool:
     """Cortesia válida, já emitida e ainda não retirada para o mesmo produto."""
     hoje = _agora().date()
-    return (
+    consulta = (
         db.query(ItVenda.itvenda_id)
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
         .filter(
@@ -266,9 +277,10 @@ def _tem_cortesia_pendente(db: Session, *, cliente_id: int, produto_id: int) -> 
             ItVenda.vrunititvenda <= 0,
             (ItVenda.dtexpiraitvenda.is_(None) | (ItVenda.dtexpiraitvenda >= hoje)),
         )
-        .first()
-        is not None
     )
+    if campanha_id is not None:
+        consulta = consulta.join(BeneficioProdutoResgate, BeneficioProdutoResgate.beneficioprodutoresgate_id == ItVenda.beneficioprodutoresgate_id).filter(BeneficioProdutoResgate.campanha_id == campanha_id)
+    return consulta.first() is not None
 
 
 def _tem_desconto_recente(db: Session, *, cliente_id: int, produto_id: int, agora: datetime) -> bool:
@@ -409,18 +421,24 @@ def ofertas_ativas(
             if item.tipo == "ROLETA"
             else _total_resgates_validos(db, int(item.beneficioprodutocampanha_id))
         )
+        ja_resgatada = (
+            item.tipo == "CORTESIA" and cliente_id is not None
+            and _cortesia_ja_resgatada(db, cliente_id=cliente_id, campanha_id=int(item.beneficioprodutocampanha_id))
+        )
         cortesia_pendente = (
             item.tipo == "CORTESIA" and cliente_id is not None
-            and _tem_cortesia_pendente(db, cliente_id=cliente_id, produto_id=int(item.produto_id))
+            and ja_resgatada and _tem_cortesia_pendente(db, cliente_id=cliente_id, produto_id=int(item.produto_id), campanha_id=int(item.beneficioprodutocampanha_id))
         )
-        if item.qtlimite is not None and usados >= item.qtlimite and not cortesia_pendente:
+        if item.qtlimite is not None and usados >= item.qtlimite and not ja_resgatada:
             continue
         oferta = _campanha_out(item, resgates=usados)
         if item.tipo == "CORTESIA":
-            oferta["disponivel_para_cliente"] = not cortesia_pendente
-            if cortesia_pendente:
+            oferta["disponivel_para_cliente"] = not ja_resgatada
+            oferta["cortesia_na_carteira"] = cortesia_pendente
+            if ja_resgatada:
                 oferta["motivo_indisponibilidade"] = (
-                    "Você já possui uma cortesia válida deste produto aguardando retirada."
+                    "Você já possui essa cortesia em sua carteira." if cortesia_pendente
+                    else "Você já resgatou sua cortesia nesta promoção."
                 )
         retorno.append(oferta)
     return retorno
@@ -552,12 +570,10 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
         or not _periodo_ativo(campanha, agora)
     ):
         raise HTTPException(409, "Esta cortesia não está disponível agora.")
+    if _cortesia_ja_resgatada(db, cliente_id=dados.cliente_id, campanha_id=campanha_id, bloquear=True):
+        raise HTTPException(409, "Você já resgatou sua cortesia nesta promoção.")
     total = _total_resgates_validos(db, campanha_id)
     if campanha.qtlimite is not None and total >= campanha.qtlimite: raise HTTPException(409, "As cortesias desta campanha terminaram.")
-    if _tem_cortesia_pendente(
-        db, cliente_id=dados.cliente_id, produto_id=int(campanha.produto_id)
-    ):
-        raise HTTPException(409, "Você já possui uma cortesia válida deste produto aguardando retirada.")
     resgate = BeneficioProdutoResgate(campanha_id=campanha_id, cliente_id=dados.cliente_id, produto_id=campanha.produto_id, percentual_desconto=100, situacao="DISPONIVEL")
     db.add(resgate); db.flush()
     loja = db.query(Loja).filter(
