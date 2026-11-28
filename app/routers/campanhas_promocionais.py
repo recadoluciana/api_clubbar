@@ -3,6 +3,7 @@ from fastapi.responses import RedirectResponse
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
+import logging
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -15,11 +16,12 @@ from app.models.dispositivo_promocao import DispositivoPromocao
 from app.models.envio_campanha_promocional import EnvioCampanhaPromocional
 from app.models.venda import Venda
 from app.database import SessionLocal
-from app.services.envio_promocoes_service import enviar_email_promocional, enviar_push_promocional, verificar_configuracao_push, CanalIndisponivel
+from app.services.envio_promocoes_service import enviar_email_promocional, enviar_push_promocional, verificar_configuracao_push, CanalIndisponivel, FalhaEnvio
 from app.routers.painel_gerencial import _extrair_escopo
 
 
 router = APIRouter(prefix='/campanhas-promocionais', tags=['Campanhas promocionais'])
+logger = logging.getLogger(__name__)
 
 
 class CampanhaIn(BaseModel):
@@ -98,8 +100,11 @@ def _processar_envios(campanha_id: int) -> None:
                 else:
                     enviar_email_promocional(destinatario=destinatario, titulo=titulo, mensagem=mensagem, envio_id=envio.id, nome_loja=nome_loja)
                 envio.status = 'ENVIADO'
-            except Exception:
+            except Exception as exc:
                 envio.status = 'FALHA'
+                codigo = exc.codigo if isinstance(exc, FalhaEnvio) else 'ERRO_INTERNO'
+                logger.warning('Falha de campanha: campanha=%s envio=%s canal=%s plataforma=%s codigo=%s',
+                               campanha_id, envio.id, canal, dispositivo.plataforma if dispositivo else '-', codigo)
             db.commit()
         campanha = db.query(CampanhaPromocional).filter_by(id=campanha_id).with_for_update().first()
         if campanha:

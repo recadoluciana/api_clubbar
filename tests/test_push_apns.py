@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.services.envio_promocoes_service import enviar_push_promocional
+from app.services.envio_promocoes_service import enviar_push_promocional, FalhaEnvio, _codigo_falha_firebase
 
 
 @pytest.mark.parametrize('plataforma', ['ios', 'android'])
@@ -34,3 +34,26 @@ def test_envio_usa_parametros_apns_apenas_no_ios(monkeypatch, plataforma):
         assert mensagem['apns']['payload']['aps']['sound'] == 'default'
     else:
         assert 'apns' not in mensagem
+
+
+def test_erro_firebase_preserva_somente_codigo_conhecido(monkeypatch):
+    import google.auth
+    import requests
+    monkeypatch.setenv('FIREBASE_PROJECT_ID', 'projeto-teste')
+    monkeypatch.delenv('FIREBASE_SERVICE_ACCOUNT_JSON', raising=False)
+    monkeypatch.setattr(google.auth, 'default', lambda **kwargs: (Mock(token='credencial'), None))
+    resposta = Mock(ok=False)
+    resposta.json.return_value = {'error': {'status': 'NOT_FOUND', 'message': 'dado privado',
+        'details': [{'errorCode': 'UNREGISTERED'}]}}
+    monkeypatch.setattr(requests, 'post', Mock(return_value=resposta))
+    with pytest.raises(FalhaEnvio) as erro:
+        enviar_push_promocional(token_dispositivo='token-privado', titulo='Teste', mensagem='Teste')
+    assert erro.value.codigo == 'UNREGISTERED'
+    assert 'token-privado' not in str(erro.value)
+    assert 'dado privado' not in str(erro.value)
+
+
+def test_codigo_desconhecido_nao_e_exposto():
+    resposta = Mock()
+    resposta.json.return_value = {'error': {'status': 'token-privado'}}
+    assert _codigo_falha_firebase(resposta) == 'NAO_IDENTIFICADO'

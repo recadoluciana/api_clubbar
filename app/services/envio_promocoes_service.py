@@ -21,7 +21,25 @@ class CanalIndisponivel(Exception):
 
 
 class FalhaEnvio(Exception):
-    pass
+    def __init__(self, mensagem: str, *, codigo: str = 'NAO_IDENTIFICADO'):
+        super().__init__(mensagem)
+        self.codigo = codigo
+
+
+def _codigo_falha_firebase(resposta) -> str:
+    """Registra apenas códigos conhecidos, sem copiar mensagens nem tokens."""
+    permitidos = {'UNREGISTERED', 'SENDER_ID_MISMATCH', 'THIRD_PARTY_AUTH_ERROR',
+                  'INVALID_ARGUMENT', 'UNAVAILABLE', 'QUOTA_EXCEEDED', 'INTERNAL',
+                  'NOT_FOUND', 'PERMISSION_DENIED', 'UNAUTHENTICATED'}
+    try:
+        erro = resposta.json().get('error', {})
+        detalhes = erro.get('details', []) if isinstance(erro, dict) else []
+        codigos = [d.get('errorCode') for d in detalhes if isinstance(d, dict)]
+        if isinstance(erro, dict):
+            codigos.append(erro.get('status'))
+        return next((codigo for codigo in codigos if codigo in permitidos), 'NAO_IDENTIFICADO')
+    except (ValueError, TypeError, AttributeError):
+        return 'NAO_IDENTIFICADO'
 
 
 def enviar_email_promocional(*, destinatario: str, titulo: str, mensagem: str, envio_id: int | None = None, nome_loja: str | None = None) -> str:
@@ -163,7 +181,7 @@ def enviar_push_promocional(*, token_dispositivo: str, titulo: str, mensagem: st
             timeout=15,
         )
         if not resposta.ok:
-            raise FalhaEnvio("O Firebase não aceitou a notificação.")
+            raise FalhaEnvio("O Firebase não aceitou a notificação.", codigo=_codigo_falha_firebase(resposta))
         identificador = resposta.json().get("name")
         if not identificador:
             raise FalhaEnvio("O Firebase não retornou confirmação de envio.")

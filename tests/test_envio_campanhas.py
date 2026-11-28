@@ -94,6 +94,22 @@ def test_processa_envio_e_registra_aceite_do_provedor(db):
     assert db.query(CampanhaPromocional).one().status == 'CONCLUIDA'
 
 
+def test_falha_e_registrada_sem_expor_token_ou_mensagem(db, caplog):
+    from app.services.envio_promocoes_service import FalhaEnvio
+    usuario = {'role': 'usuario', 'sub': '2', 'organizacao_id': 1, 'dscargo': 'ADMIN'}
+    with patch('app.routers.campanhas_promocionais.verificar_configuracao_push'):
+        enviar(1, EnvioIn(push=True), BackgroundTasks(), usuario, db)
+    with patch('app.routers.campanhas_promocionais.SessionLocal', side_effect=lambda: Session(db.get_bind())), \
+         patch('app.routers.campanhas_promocionais.enviar_push_promocional', side_effect=FalhaEnvio('conteúdo privado', codigo='UNREGISTERED')):
+        _processar_envios(1)
+    db.expire_all()
+    assert db.query(EnvioCampanhaPromocional).one().status == 'FALHA'
+    assert db.query(CampanhaPromocional).one().status == 'CONCLUIDA_COM_FALHAS'
+    assert 'codigo=UNREGISTERED' in caplog.text
+    assert 'token1' not in caplog.text
+    assert 'conteúdo privado' not in caplog.text
+
+
 def test_resultado_apresenta_destinatarios_e_canais(db):
     usuario = {'role': 'usuario', 'sub': '2', 'organizacao_id': 1, 'dscargo': 'ADMIN'}
     with patch('app.routers.campanhas_promocionais.verificar_configuracao_push'):
