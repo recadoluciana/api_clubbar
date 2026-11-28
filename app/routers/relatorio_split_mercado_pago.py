@@ -22,6 +22,9 @@ CAMPOS = ('COLLECTOR', 'COLLECTOR_NICKNAME', 'PAYMENT', 'STATUS_DESCRIPTION',
           'STATUS_DETAIL', 'PURCHASE_ORDER', 'PAYMENT_METHOD_TYPE', 'TRANSACTION_AMOUNT',
           'DATE_CREATED', 'DATE_APPROVED', 'MARKETPLACE_FEE_AMOUNT',
           'MERCADOPAGO_FEE_AMOUNT', 'TOTAL_PAID_AMOUNT', 'NET_RECEIVED_AMOUNT')
+# A API de estruturas rejeita PURCHASE_ORDER apesar de constar em exemplos
+# de resposta. Mantemos a coluna opcional no resultado do Partner.
+CAMPOS_OBRIGATORIOS = tuple(campo for campo in CAMPOS if campo != 'PURCHASE_ORDER')
 
 
 class Periodo(BaseModel):
@@ -105,7 +108,7 @@ async def consultar(dados: dict, payload: dict = Depends(get_usuario_logado), db
         raise HTTPException(422, 'Relatório muito grande. Selecione um período menor.')
     try:
         leitor = csv.DictReader(io.StringIO(arquivo.content.decode('utf-8-sig')), delimiter=';')
-        if not set(CAMPOS).issubset(set(leitor.fieldnames or [])):
+        if not set(CAMPOS_OBRIGATORIOS).issubset(set(leitor.fieldnames or [])):
             raise HTTPException(502, 'A estrutura do relatório não contém todas as colunas necessárias.')
         linhas = list(leitor)
     except UnicodeDecodeError as exc:
