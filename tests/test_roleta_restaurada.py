@@ -26,12 +26,14 @@ def test_oferta_esgotada_permanece_visivel_para_quem_tem_cortesia(possui_cortesi
     db.query.return_value.filter.return_value.all.return_value = [campanha]
     with patch.object(router, 'exigir_cliente_autenticado'), \
          patch.object(router, '_total_resgates_validos', return_value=1), \
+         patch.object(router, '_cortesia_ja_resgatada', return_value=possui_cortesia), \
          patch.object(router, '_tem_cortesia_pendente', return_value=possui_cortesia), \
          patch.object(router, '_campanha_out', return_value={'produto_id': 3, 'restantes': 0}):
         ofertas = router.ofertas_ativas(loja_id=2, cliente_id=4, usuario={'role': 'cliente'}, db=db)
     if possui_cortesia:
         assert ofertas == [{'produto_id': 3, 'restantes': 0, 'disponivel_para_cliente': False,
-            'motivo_indisponibilidade': 'Você já possui uma cortesia válida deste produto aguardando retirada.'}]
+            'cortesia_na_carteira': True,
+            'motivo_indisponibilidade': 'Você já possui essa cortesia em sua carteira.'}]
     else:
         assert ofertas == []
 
