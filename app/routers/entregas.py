@@ -773,6 +773,22 @@ def listar_itens_nao_entregues(
         query = query.filter(Venda.loja_id == loja_id)
 
     itens = query.order_by(ItVenda.dtexpiraitvenda.asc()).all()
+    ids_ingressos = [row.itvenda_id for row in itens if row.idtipoproduto == "I" and row.itvenda_id is not None]
+    historicos_por_item = {}
+    if ids_ingressos:
+        historicos = (
+            db.query(ItVendaParticipanteHistorico)
+            .filter(ItVendaParticipanteHistorico.itvenda_id.in_(ids_ingressos))
+            .order_by(ItVendaParticipanteHistorico.dttransferencia.asc(), ItVendaParticipanteHistorico.historico_id.asc())
+            .all()
+        )
+        for historico in historicos:
+            historicos_por_item.setdefault(historico.itvenda_id, []).append({
+                "nmparticipanteanterior": historico.nmparticipanteanterior,
+                "nmparticipantenovo": historico.nmparticipantenovo,
+                "dttransferencia": formatar_data_br(historico.dttransferencia) if historico.dttransferencia else None,
+            })
+
 
     return [
         {
@@ -830,6 +846,7 @@ def listar_itens_nao_entregues(
                 row.dsbairroloja,
             ),
             "nmcliente" : row.nmcliente,
+            "historico_participantes": historicos_por_item.get(row.itvenda_id, []),
             "nmparticipante": row.nmparticipante,
             "cpfparticipante": row.cpfparticipante,
             "tipopreco": row.tipoprecoingresso,

@@ -1,6 +1,8 @@
 import unittest
 import warnings
+from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -57,6 +59,26 @@ class EntregasPendentesQueryTest(unittest.TestCase):
         self.assertIsNone(itens[1]['vrtaxaitvenda'])
         self.assertEqual([7, 7], [item['evento_id'] for item in itens])
 
+    def test_carteira_inclui_historico_dos_ingressos_do_cliente(self):
+        class Linha:
+            idtipoproduto = 'I'
+            itvenda_id = 42
+            qtitvenda = 1
+
+            def __getattr__(self, nome):
+                return None
+
+        historico = SimpleNamespace(
+            itvenda_id=42,
+            nmparticipanteanterior='Maria',
+            nmparticipantenovo='Ana',
+            dttransferencia=datetime(2026, 11, 28, 12, 0),
+        )
+        engine = create_engine('sqlite://')
+        with Session(engine) as db, patch.object(Query, 'all', side_effect=[[Linha()], [historico]]):
+            itens = listar_itens_nao_entregues(cliente_id=1, loja_id=1, db=db, usuario={'role': 'cliente', 'sub': '1'})
+        self.assertEqual(itens[0]['historico_participantes'][0]['nmparticipanteanterior'], 'Maria')
+        self.assertEqual(itens[0]['historico_participantes'][0]['nmparticipantenovo'], 'Ana')
 
 if __name__ == '__main__':
     unittest.main()
