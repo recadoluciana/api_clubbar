@@ -288,7 +288,8 @@ def get_carrinho(
                 "cardapioitem_id": cardapioitem_id,
                 "beneficio_resgate_id": beneficio_resgate_id,
                 "campanha_id": campanha_id,
-                "qtitenspacote": int(campanha.qtitenspacote) if campanha else None,
+                "qtitenspacote": int(campanha.qtitenspacote)
+                if campanha and campanha.qtitenspacote is not None else None,
                 "vrpacote": float(campanha.vrpacote) if campanha and campanha.vrpacote is not None else None,
                 "tipo_campanha": campanha.tipo if campanha else None,
                 "nmproduto": nmproduto,
