@@ -192,14 +192,13 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
 def _total_resgates_validos(db: Session, campanha_id: int) -> int:
     """Conta somente benefícios que ainda podem ser usados ou já foram usados.
 
-    Um prêmio cancelado quando o cliente decide girar novamente não deve consumir
-    a quantidade total da campanha.
+    Um giro ainda não pago também reserva sua participação na campanha.
     """
     return int(
         db.query(func.count(BeneficioProdutoResgate.beneficioprodutoresgate_id))
         .filter(
             BeneficioProdutoResgate.campanha_id == campanha_id,
-            BeneficioProdutoResgate.situacao.in_(("DISPONIVEL", "USADO")),
+            BeneficioProdutoResgate.situacao.in_(("SORTEADO", "DISPONIVEL", "USADO")),
         )
         .scalar()
         or 0
@@ -429,7 +428,15 @@ def ofertas_ativas(
             item.tipo == "CORTESIA" and cliente_id is not None
             and ja_resgatada and _tem_cortesia_pendente(db, cliente_id=cliente_id, produto_id=int(item.produto_id), campanha_id=int(item.beneficioprodutocampanha_id))
         )
-        if item.qtlimite is not None and usados >= item.qtlimite and not ja_resgatada:
+        resultado_roleta = None
+        if item.tipo == "ROLETA" and cliente_id is not None:
+            resultado_roleta = (db.query(BeneficioProdutoResgate)
+                .filter(BeneficioProdutoResgate.campanha_id == item.beneficioprodutocampanha_id,
+                        BeneficioProdutoResgate.cliente_id == cliente_id,
+                        BeneficioProdutoResgate.produto_id == item.produto_id,
+                        BeneficioProdutoResgate.situacao.in_(("SORTEADO", "DISPONIVEL")))
+                .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc()).first())
+        if item.qtlimite is not None and usados >= item.qtlimite and not ja_resgatada and not resultado_roleta:
             continue
         oferta = _campanha_out(item, resgates=usados)
         if item.tipo == "CORTESIA":
@@ -440,6 +447,11 @@ def ofertas_ativas(
                     "Você já possui essa cortesia em sua carteira." if cortesia_pendente
                     else "Você já resgatou sua cortesia nesta promoção."
                 )
+        if resultado_roleta:
+            oferta["resultado_roleta"] = {
+                "resgate_id": int(resultado_roleta.beneficioprodutoresgate_id),
+                "percentual_desconto": int(resultado_roleta.percentual_desconto),
+            }
         retorno.append(oferta)
     return retorno
 
@@ -488,10 +500,20 @@ def sortear_produto(campanha_id: int, dados: GiroProdutoIn,
                     usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     exigir_cliente_autenticado(usuario, dados.cliente_id)
     campanha = _campanha_do_giro(db, campanha_id, dados)
+    if not _periodo_ativo(campanha):
+        raise HTTPException(409, "Esta roleta não está disponível.")
+    premio_existente = (db.query(BeneficioProdutoResgate)
+        .filter(BeneficioProdutoResgate.campanha_id == campanha_id,
+                BeneficioProdutoResgate.cliente_id == dados.cliente_id,
+                BeneficioProdutoResgate.produto_id == dados.produto_id,
+                BeneficioProdutoResgate.situacao.in_(("SORTEADO", "DISPONIVEL")))
+        .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc())
+        .with_for_update().first())
+    if premio_existente:
+        return {"resgate_id": premio_existente.beneficioprodutoresgate_id,
+                "percentual_desconto": int(premio_existente.percentual_desconto),
+                "resultado_existente": True}
     _validar_giro_disponivel(db, campanha)
-    db.query(BeneficioProdutoResgate).filter_by(
-        campanha_id=campanha_id, cliente_id=dados.cliente_id, situacao="SORTEADO",
-    ).update({"situacao": "CANCELADO"}, synchronize_session=False)
     percentual = secrets.choice((0, 10, 20))
     premio = BeneficioProdutoResgate(
         campanha_id=campanha_id, cliente_id=dados.cliente_id, produto_id=dados.produto_id,
@@ -511,11 +533,23 @@ def confirmar_giro(campanha_id: int, resgate_id: int, dados: ConfirmacaoGiroIn,
         beneficioprodutoresgate_id=resgate_id, campanha_id=campanha_id,
         cliente_id=dados.cliente_id, produto_id=dados.produto_id,
     ).with_for_update().first()
-    if premio is not None and premio.carrinho_id is not None:
-        return {"ok": True}
-    if premio is None or premio.situacao != "SORTEADO":
+    if premio is None or premio.situacao not in ("SORTEADO", "DISPONIVEL"):
         raise HTTPException(409, "Este giro não está mais disponível.")
-    _validar_giro_disponivel(db, campanha)
+    if not _periodo_ativo(campanha):
+        raise HTTPException(409, "Esta roleta não está disponível.")
+    em_carrinho = (db.query(ItCarrinho.itcarrinho_id)
+        .join(Carrinho, Carrinho.carrinho_id == ItCarrinho.carrinho_id)
+        .filter(ItCarrinho.beneficioprodutoresgate_id == resgate_id,
+                Carrinho.sitcarrinho == "ABERTO").with_for_update().first())
+    if em_carrinho:
+        return {"ok": True}
+    em_compra = (db.query(ItVenda.itvenda_id)
+        .join(Venda, Venda.venda_id == ItVenda.venda_id)
+        .filter(ItVenda.beneficioprodutoresgate_id == resgate_id,
+                ItVenda.sititvenda == "ATIVO", Venda.sitvenda == "PENDENTE").with_for_update().first())
+    if em_compra:
+        raise HTTPException(409, "Este giro está vinculado a um pagamento pendente.")
+    premio.carrinho_id = None
     inclusao = AddItemIn(cliente_id=dados.cliente_id, organizacao_id=campanha.organizacao_id,
                          loja_id=dados.loja_id, idtipoproduto="P", produto_id=dados.produto_id,
                          cardapioitem_id=dados.cardapioitem_id, beneficio_resgate_id=premio.beneficioprodutoresgate_id)
@@ -538,24 +572,10 @@ def dispensar_premio_roleta(campanha_id: int, resgate_id: int, dados: GiroIn,
         .with_for_update().first())
     if not resgate:
         raise HTTPException(404, "Prêmio não encontrado.")
-    if resgate.situacao == "CANCELADO":
-        return {"ok": True}
-    if resgate.situacao == "SORTEADO":
-        resgate.situacao = "CANCELADO"
-        db.commit()
-        return {"ok": True}
-    if resgate.situacao != "DISPONIVEL":
-        raise HTTPException(409, "Este prêmio já foi utilizado.")
-    em_carrinho = (db.query(ItCarrinho.itcarrinho_id).join(Carrinho, Carrinho.carrinho_id == ItCarrinho.carrinho_id)
-        .filter(ItCarrinho.beneficioprodutoresgate_id == resgate_id, Carrinho.sitcarrinho == "ABERTO").first())
-    em_compra = (db.query(ItVenda.itvenda_id).join(Venda, Venda.venda_id == ItVenda.venda_id)
-        .filter(ItVenda.beneficioprodutoresgate_id == resgate_id, ItVenda.sititvenda == "ATIVO",
-                Venda.sitvenda.in_(("PENDENTE", "PAGA"))).first())
-    if em_carrinho or em_compra:
-        raise HTTPException(409, "Este prêmio já está em uso.")
-    resgate.situacao = "CANCELADO"
-    db.commit()
-    return {"ok": True}
+    if resgate.situacao in ("SORTEADO", "DISPONIVEL"):
+        # O resultado pertence ao cliente até a compra ser paga ou a campanha acabar.
+        return {"ok": True, "resultado_preservado": True}
+    raise HTTPException(409, "Este giro já foi utilizado.")
 
 
 @router.post("/{campanha_id}/resgatar-cortesia")

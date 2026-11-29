@@ -16,6 +16,8 @@ from app.models.eventolotepreco import EventoLotePreco
 from app.models.evento import Evento
 from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
 from app.models.beneficio_produto import BeneficioProdutoResgate, BeneficioProdutoCampanha
+from app.models.venda import Venda
+from app.models.itvenda import ItVenda
 
 from app.schemas.carrinho import AddItemIn, AddItemOut, CarrinhoItemAgrupadoOut,LojaCarrinhoOut,AlterarParticipanteIn
 from app.services.carrinho_service import (
@@ -131,8 +133,41 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         preco_antes_promocao = vrunitario_final
         beneficio_resgate_id_final = None
         campanha_id_final = None
+        aplicacao_automatica = False
+        if payload.beneficio_resgate_id is None and payload.campanha_id is None:
+            resultado = (db.query(BeneficioProdutoResgate)
+                .join(BeneficioProdutoCampanha, BeneficioProdutoCampanha.beneficioprodutocampanha_id == BeneficioProdutoResgate.campanha_id)
+                .filter(BeneficioProdutoResgate.cliente_id == payload.cliente_id,
+                        BeneficioProdutoResgate.produto_id == produto_id_final,
+                        BeneficioProdutoResgate.situacao.in_(("SORTEADO", "DISPONIVEL")),
+                        BeneficioProdutoCampanha.loja_id == payload.loja_id,
+                        BeneficioProdutoCampanha.organizacao_id == payload.organizacao_id,
+                        BeneficioProdutoCampanha.tipo == "ROLETA",
+                        BeneficioProdutoCampanha.situacao == "ATIVA",
+                        BeneficioProdutoCampanha.dthrinicio <= agora,
+                        or_(BeneficioProdutoCampanha.dthrfim.is_(None), BeneficioProdutoCampanha.dthrfim >= agora))
+                .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc())
+                .with_for_update().first())
+            if resultado:
+                em_compra = (db.query(ItVenda.itvenda_id)
+                    .join(Venda, Venda.venda_id == ItVenda.venda_id)
+                    .filter(ItVenda.beneficioprodutoresgate_id == resultado.beneficioprodutoresgate_id,
+                            ItVenda.sititvenda == "ATIVO", Venda.sitvenda == "PENDENTE").with_for_update().first())
+                if em_compra:
+                    raise HTTPException(409, "Este giro está vinculado a um pagamento pendente.")
+                em_carrinho = (db.query(ItCarrinho.itcarrinho_id)
+                    .join(Carrinho, Carrinho.carrinho_id == ItCarrinho.carrinho_id)
+                    .filter(ItCarrinho.beneficioprodutoresgate_id == resultado.beneficioprodutoresgate_id,
+                            Carrinho.sitcarrinho == "ABERTO").with_for_update().first())
+                if not em_carrinho:
+                    resultado.situacao = "DISPONIVEL"
+                    resultado.carrinho_id = None
+                    db.flush()
+                    payload = payload.model_copy(update={"beneficio_resgate_id": int(resultado.beneficioprodutoresgate_id)})
+                    premio_do_giro = resultado
+                    aplicacao_automatica = True
         if payload.beneficio_resgate_id is not None:
-            if int(payload.qt) != 1:
+            if int(payload.qt) != 1 and not aplicacao_automatica:
                 raise HTTPException(422, "O benefício resgatado vale para uma unidade.")
             resgate = db.query(BeneficioProdutoResgate).filter(
                 BeneficioProdutoResgate.beneficioprodutoresgate_id == payload.beneficio_resgate_id,
@@ -151,7 +186,9 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 Carrinho.sitcarrinho == "ABERTO").first()
             if existente:
                 raise HTTPException(409, "Este desconto já está no carrinho.")
-            vrunitario_final = (Decimal(str(vrunitario_final)) * (1 - Decimal(str(resgate.percentual_desconto or 0)) / 100)).quantize(
+            # A roleta usa o preço normal, sem acumular o desconto do cardápio.
+            preco_base_roleta = Decimal(str(item_cardapio.vrpreco))
+            vrunitario_final = (preco_base_roleta * (1 - Decimal(str(resgate.percentual_desconto or 0)) / 100)).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP)
             if preco_confirmado is not None and vrunitario_final != preco_confirmado:
                 raise HTTPException(409, "O preço mudou. Atualize o cardápio antes de girar novamente.")
@@ -251,17 +288,17 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             carrinho_id=int(carr.carrinho_id),
             produto_id=produto_id_final,
             cardapioitem_id=cardapioitem_id_final,
-            beneficioprodutoresgate_id=beneficio_resgate_id_final,
+            beneficioprodutoresgate_id=(beneficio_resgate_id_final if not aplicacao_automatica or indice == 0 else None),
             beneficioprodutocampanha_id=campanha_id_final,
-            vrunitario=vrunitario_final,
-            vrpreco_original=(preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao) if (beneficio_resgate_id_final or campanha_id_final) else None,
+            vrunitario=(vrunitario_final if not aplicacao_automatica or indice == 0 else preco_antes_promocao),
+            vrpreco_original=(preco_base_roleta if beneficio_resgate_id_final and (not aplicacao_automatica or indice == 0) else preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao if campanha_id_final else None),
             qtitcarrinho=1,
             dsobsitcar=(payload.obs or "").strip() or None,
             lote_id=lote_id_final,
             nmparticipante=payload.nmparticipante,
             cpfparticipante=payload.cpfparticipante,
         )
-        for _ in range(int(payload.qt))
+        for indice in range(int(payload.qt))
     ]
 
     db.add_all(itens)
