@@ -1207,14 +1207,18 @@ def consultar_cancelamento_transacao(
     if not itens:
         raise HTTPException(status_code=409, detail="Esta transação não possui itens ativos para cancelar.")
 
+    possui_utilizado = any((item.identregaitvenda or "NAO").upper() == "SIM" for item, _, _ in itens)
     return {
         "venda_id": venda.venda_id,
+        "pode_cancelar": not possui_utilizado,
+        "motivo_indisponibilidade": "Esta compra possui item já utilizado ou entregue e não pode ser cancelada." if possui_utilizado else None,
         "itens": [
             {
                 "itvenda_id": item.itvenda_id,
                 "tipo": item.tipoitem,
                 "nome": produto.nmproduto if produto else (evento.nmtituloevento if evento else "Item Clubbar"),
                 "quantidade": int(item.qtitvenda or 1),
+                "utilizado": (item.identregaitvenda or "NAO").upper() == "SIM",
                 "valor": round(float(item.vrunititvenda or 0) * int(item.qtitvenda or 1) + (float(item.vrtaxaitvenda or 0) if (item.tipoitem or "").upper() == "INGRESSO" else 0), 2),
             }
             for item, produto, evento in itens
