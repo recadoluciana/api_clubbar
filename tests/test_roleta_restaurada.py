@@ -70,14 +70,16 @@ def test_premio_expirado_nao_e_aceito_no_fechamento():
     db.add.assert_not_called()
 
 
-def test_apenas_confirmacao_adiciona_uma_unidade_com_preco_do_giro(monkeypatch):
+@pytest.mark.parametrize("percentual", [0, 10, 20])
+def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypatch, percentual):
     from sqlalchemy import BigInteger, create_engine
     from sqlalchemy.ext.compiler import compiles
     from sqlalchemy.orm import Session
     from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
     from app.models.carrinho import Carrinho
     from app.models.itcarrinho import ItCarrinho
-    import main  # Registra os modelos e seus relacionamentos no SQLite.
+    from app.models.itvenda import ItVenda
+    import main  # Registra os relacionamentos.
     from app.models.produto import Produto
     from app.routers.carrinho import adicionar_item
     from app.schemas.carrinho import AddItemIn
@@ -88,7 +90,7 @@ def test_apenas_confirmacao_adiciona_uma_unidade_com_preco_do_giro(monkeypatch):
 
     engine = create_engine("sqlite://")
     for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem,
-                   Carrinho, ItCarrinho, BeneficioProdutoCampanha, BeneficioProdutoResgate):
+                   Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
         db.add_all([
@@ -96,60 +98,110 @@ def test_apenas_confirmacao_adiciona_uma_unidade_com_preco_do_giro(monkeypatch):
             Cardapio(cardapio_id=8, organizacao_id=1, nmcardapio="Bar"),
             CardapioLoja(loja_id=2, cardapio_id=8),
             CardapioVersao(cardapioversao_id=9, cardapio_id=8, nrversao=1, statusversao="PUBLICADA"),
-            CardapioItem(cardapioitem_id=10, cardapioversao_id=9, cardapioversaocategoria_id=7, produto_id=3, vrpreco=10),
+            CardapioItem(cardapioitem_id=10, cardapioversao_id=9, cardapioversaocategoria_id=7, produto_id=3, vrpreco=10, tipodesconto="PERCENTUAL", vrdesconto=30),
             BeneficioProdutoCampanha(beneficioprodutocampanha_id=1, organizacao_id=1, loja_id=2,
                 produto_id=3, nmcampanha="Suco", tipo="ROLETA", dthrinicio=datetime(2020, 1, 1)),
         ])
         db.commit()
         cliente = {"role": "cliente", "sub": "4"}
         dados = router.GiroProdutoIn(cliente_id=4, produto_id=3, loja_id=2, cardapioitem_id=10)
-        inclusao = AddItemIn(**dados.model_dump(), organizacao_id=1, idtipoproduto="P")
-        adicionar_item(inclusao, db)
-        with pytest.raises(HTTPException) as legado:
-            router.girar_e_adicionar(1, dados, cliente)
-        assert legado.value.status_code == 410
-        campanha = db.get(BeneficioProdutoCampanha, 1)
-        campanha.qtlimite = 3
-        db.commit()
-        percentuais = iter((10, 20, 0, 10, 20))
-        monkeypatch.setattr(router.secrets, "choice", lambda opcoes: next(percentuais))
-        confirmar = router.ConfirmacaoGiroIn(**dados.model_dump(), preco_confirmado=9)
-        descartado = router.sortear_produto(1, dados, cliente, db)["resgate_id"]
-        router.dispensar_premio_roleta(1, descartado, dados, cliente, db)
+        monkeypatch.setattr(router.secrets, "choice", lambda opcoes: percentual)
+        giro = router.sortear_produto(1, dados, cliente, db)
+        resgate = giro["resgate_id"]
+        assert giro["percentual_desconto"] == percentual
+        assert router.dispensar_premio_roleta(1, resgate, dados, cliente, db)["resultado_preservado"]
+        assert router.sortear_produto(1, dados, cliente, db)["resgate_id"] == resgate
+        outro_cliente = dados.model_copy(update={"cliente_id": 5})
+        outro_giro = router.sortear_produto(1, outro_cliente, {"role": "cliente", "sub": "5"}, db)
+        assert outro_giro["resgate_id"] != resgate
+        oferta = router.ofertas_ativas(loja_id=2, cliente_id=4, usuario=cliente, db=db)[0]
+        assert oferta["resultado_roleta"] == {"resgate_id": resgate, "percentual_desconto": percentual}
+        outra_oferta = router.ofertas_ativas(loja_id=2, cliente_id=5, usuario={"role": "cliente", "sub": "5"}, db=db)[0]
+        assert outra_oferta["resultado_roleta"]["resgate_id"] == outro_giro["resgate_id"]
+        assert "resultado_roleta" not in router.ofertas_ativas(loja_id=2, cliente_id=None, usuario=None, db=db)[0]
+        confirmar = router.ConfirmacaoGiroIn(**dados.model_dump(), preco_confirmado=10 * (100-percentual) / 100)
         with pytest.raises(HTTPException):
-            router.confirmar_giro(1, descartado, confirmar, cliente, db)
-        anterior = router.sortear_produto(1, dados, cliente, db)["resgate_id"]
-        for quantidade, (percentual, preco) in enumerate(((0, 10), (10, 9), (20, 8)), start=1):
-            giro = router.sortear_produto(1, dados, cliente, db)
-            assert giro["percentual_desconto"] == percentual
-            assert db.query(ItCarrinho).count() == quantidade
-            assert router._total_resgates_validos(db, 1) == quantidade - 1
-            confirmar = router.ConfirmacaoGiroIn(**dados.model_dump(), preco_confirmado=preco)
-            resgate = giro["resgate_id"]
-            if quantidade == 1:
-                with pytest.raises(HTTPException):
-                    router.confirmar_giro(1, anterior, confirmar, cliente, db)
-                with pytest.raises(HTTPException):
-                    adicionar_item(inclusao.model_copy(update={"beneficio_resgate_id": resgate}), db)
-                with pytest.raises(HTTPException):
-                    router.confirmar_giro(1, resgate, confirmar.model_copy(update={"produto_id": 99}), cliente, db)
-                with pytest.raises(HTTPException):
-                    router.confirmar_giro(1, resgate, confirmar, {"role": "cliente", "sub": "5"}, db)
-                with pytest.raises(HTTPException, match="preço mudou"):
-                    router.confirmar_giro(1, resgate, confirmar.model_copy(update={"preco_confirmado": 1}), cliente, db)
-                db.rollback()
-            assert router.confirmar_giro(1, resgate, confirmar, cliente, db) == {"ok": True}
-            assert router.confirmar_giro(1, resgate, confirmar, cliente, db) == {"ok": True}
-        linhas = db.query(ItCarrinho).order_by(ItCarrinho.itcarrinho_id).all()
-        assert [i.vrunitario for i in linhas] == [10, 10, 9, 8]
-        assert len({i.beneficioprodutoresgate_id for i in linhas}) == 4
-        with pytest.raises(HTTPException, match="já foi aplicado"):
-            adicionar_item(inclusao.model_copy(update={"beneficio_resgate_id": linhas[-1].beneficioprodutoresgate_id}), db)
+            router.confirmar_giro(1, resgate, confirmar, {"role": "cliente", "sub": "5"}, db)
         with pytest.raises(HTTPException):
-            router.sortear_produto(1, dados, cliente, db)
+            router.confirmar_giro(1, resgate, confirmar.model_copy(update={"produto_id": 99}), cliente, db)
+        with pytest.raises(HTTPException, match="preço mudou"):
+            router.confirmar_giro(1, resgate, confirmar.model_copy(update={"preco_confirmado": 1}), cliente, db)
         db.rollback()
-        assert router._total_resgates_validos(db, 1) == 3
-        assert db.query(ItCarrinho).count() == 4
+        assert router.confirmar_giro(1, resgate, confirmar, cliente, db) == {"ok": True}
+        assert router.confirmar_giro(1, resgate, confirmar, cliente, db) == {"ok": True}
+        assert db.query(ItCarrinho).count() == 1
+        db.delete(db.query(ItCarrinho).one())
+        db.commit()
+        assert router.sortear_produto(1, dados, cliente, db)["resgate_id"] == resgate
+        venda_pendente = Venda(venda_id=9, cliente_id=4, organizacao_id=1, loja_id=2,
+                               tipovenda="PRODUTO", sitvenda="PENDENTE")
+        db.add(venda_pendente)
+        db.add(ItVenda(venda_id=9, tipoitem="PRODUTO", produto_id=3, beneficioprodutoresgate_id=resgate,
+                       qtitvenda=1, vrunititvenda=10, qrtokenitvenda="pendente"))
+        db.commit()
+        with pytest.raises(HTTPException, match="pagamento pendente"):
+            router.confirmar_giro(1, resgate, confirmar, cliente, db)
+        assert router.sortear_produto(1, dados, cliente, db)["resgate_id"] == resgate
+        venda_pendente.sitvenda = "CANCELADA"
+        db.commit()
+        inclusao = AddItemIn(cliente_id=4, organizacao_id=1, loja_id=2, idtipoproduto="P",
+                             produto_id=3, cardapioitem_id=10, qt=3)
+        adicionar_item(inclusao, db)
+        linhas = db.query(ItCarrinho).order_by(ItCarrinho.itcarrinho_id).all()
+        assert [float(item.vrunitario) for item in linhas] == [10 * (100-percentual) / 100, 7, 7]
+        assert [item.beneficioprodutoresgate_id for item in linhas] == [resgate, None, None]
+        premio = db.get(BeneficioProdutoResgate, resgate)
+        premio.situacao = "USADO"
+        db.commit()
+        assert router.sortear_produto(1, dados, cliente, db)["resgate_id"] != resgate
+
+
+
+@pytest.mark.parametrize("percentual", [0, 10])
+@pytest.mark.parametrize("beneficio_ligado", [False, True])
+def test_giro_somente_libera_depois_de_pagamento_do_produto(monkeypatch, percentual, beneficio_ligado):
+    from sqlalchemy import BigInteger, create_engine
+    from sqlalchemy.ext.compiler import compiles
+    from sqlalchemy.orm import Session
+    from app.models.itvenda import ItVenda
+    from app.models.pagvenda import PagVenda
+    from app.models.loja import Loja
+    from app.services.pagamento_status_service import set_venda_como_paga
+    import main
+
+    @compiles(BigInteger, "sqlite")
+    def sqlite_integer(tipo, compiler, **kw):
+        return "INTEGER"
+
+    engine = create_engine("sqlite://")
+    for modelo in (Loja, Venda, ItVenda, PagVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate):
+        modelo.__table__.create(engine)
+    with Session(engine, autoflush=False) as db:
+        inicio = datetime(2020, 1, 1)
+        momento = datetime(2026, 1, 1, 12, 0)
+        db.add(BeneficioProdutoCampanha(beneficioprodutocampanha_id=1, organizacao_id=1,
+            loja_id=2, produto_id=3, tipo="ROLETA", nmcampanha="Giro", dthrinicio=inicio))
+        db.add(BeneficioProdutoResgate(beneficioprodutoresgate_id=11, campanha_id=1,
+            cliente_id=4, produto_id=3, percentual_desconto=percentual, situacao="DISPONIVEL",
+            dtresgate=momento))
+        db.add(Venda(venda_id=7, organizacao_id=1, loja_id=2, cliente_id=4,
+            tipovenda="PRODUTO", sitvenda="PENDENTE", dtcriacao=momento + timedelta(seconds=1)))
+        db.add(ItVenda(venda_id=7, tipoitem="PRODUTO", produto_id=3, vrunititvenda=10,
+            qrtokenitvenda="teste", beneficioprodutoresgate_id=11 if beneficio_ligado else None))
+        db.add(PagVenda(venda_id=7, dsmetodopag="PIX", vrpagvenda=10, sitpagvenda="PENDENTE"))
+        db.commit()
+        monkeypatch.setattr("app.services.pagamento_status_service.validar_cortesias_da_venda", lambda *args: None)
+        premio = db.get(BeneficioProdutoResgate, 11)
+        assert premio.situacao == "DISPONIVEL"
+        set_venda_como_paga(db, venda_id=7, gateway="MERCADO_PAGO", finalizar_carrinho=False)
+        db.commit()
+        db.expire_all()
+        assert db.get(BeneficioProdutoResgate, 11).situacao == "USADO"
+        assert db.get(BeneficioProdutoResgate, 11).venda_id == 7
+        dados = router.GiroProdutoIn(cliente_id=4, produto_id=3, loja_id=2, cardapioitem_id=10)
+        monkeypatch.setattr(router.secrets, "choice", lambda _: 20)
+        proximo = router.sortear_produto(1, dados, {"role": "cliente", "sub": "4"}, db)
+        assert proximo["resgate_id"] != 11
 
 
 def test_nao_pode_duplicar_item_premiado_no_carrinho():
@@ -178,12 +230,12 @@ def test_economia_legada_e_exibida_apenas_quando_exata():
     assert _economia_roleta_legada(19.80, 10) == 2.20
     assert _economia_roleta_legada(0.05, 10) is None
 
-def test_descartar_premio_cancela_o_resgate():
+def test_descartar_premio_preserva_o_resgate():
     db = MagicMock()
     premio = SimpleNamespace(situacao="DISPONIVEL")
     db.query.return_value.join.return_value.filter.return_value.with_for_update.return_value.first.return_value = premio
     db.query.return_value.join.return_value.filter.return_value.first.return_value = None
     with patch.object(router, "exigir_cliente_autenticado"):
-        assert router.dispensar_premio_roleta(1, 99, router.GiroIn(cliente_id=4), {}, db) == {"ok": True}
-    assert premio.situacao == "CANCELADO"
-    db.commit.assert_called_once()
+        assert router.dispensar_premio_roleta(1, 99, router.GiroIn(cliente_id=4), {}, db) == {"ok": True, "resultado_preservado": True}
+    assert premio.situacao == "DISPONIVEL"
+    db.commit.assert_not_called()

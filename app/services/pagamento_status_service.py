@@ -12,7 +12,7 @@ from app.models.loja import Loja
 from app.models.itvenda import ItVenda
 from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
-from app.models.beneficio_produto import BeneficioProdutoResgate
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
 from app.services.cortesia_produto_service import validar_cortesias_da_venda
 
 def set_venda_como_paga(
@@ -99,6 +99,33 @@ def set_venda_como_paga(
             )
         )
     ).update({"situacao": "USADO", "venda_id": venda_id}, synchronize_session=False)
+
+    # Se o cliente comprou o produto por outra promoção, a compra concluída
+    # também encerra o giro anterior, sem acumular os descontos. Um giro que
+    # esteja em outro pagamento pendente permanece reservado àquela compra.
+    if venda.cliente_id and venda.dtcriacao:
+        produtos_pagos = (db.query(ItVenda.produto_id)
+            .filter(ItVenda.venda_id == venda_id, ItVenda.tipoitem == "PRODUTO",
+                    ItVenda.sititvenda == "ATIVO", ItVenda.vrunititvenda > 0))
+        resultados = (db.query(BeneficioProdutoResgate)
+            .join(BeneficioProdutoCampanha, BeneficioProdutoCampanha.beneficioprodutocampanha_id == BeneficioProdutoResgate.campanha_id)
+            .filter(BeneficioProdutoResgate.cliente_id == venda.cliente_id,
+                    BeneficioProdutoResgate.produto_id.in_(produtos_pagos),
+                    BeneficioProdutoResgate.situacao.in_(("SORTEADO", "DISPONIVEL")),
+                    BeneficioProdutoResgate.dtresgate <= venda.dtcriacao,
+                    BeneficioProdutoCampanha.tipo == "ROLETA",
+                    BeneficioProdutoCampanha.loja_id == venda.loja_id,
+                    BeneficioProdutoCampanha.organizacao_id == venda.organizacao_id)
+            .with_for_update().all())
+        for resultado in resultados:
+            outro_pagamento = (db.query(ItVenda.itvenda_id)
+                .join(Venda, Venda.venda_id == ItVenda.venda_id)
+                .filter(ItVenda.beneficioprodutoresgate_id == resultado.beneficioprodutoresgate_id,
+                        ItVenda.sititvenda == "ATIVO", Venda.sitvenda == "PENDENTE",
+                        Venda.venda_id != venda_id).first())
+            if not outro_pagamento:
+                resultado.situacao = "USADO"
+                resultado.venda_id = venda_id
 
     # Ingressos não expiram. Produtos expiram somente quando a loja
     # mantém o controle de validade habilitado.
