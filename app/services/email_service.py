@@ -492,14 +492,32 @@ def enviar_produtos_confirmados(
         return
 
     anexos: list[dict[str, object]] = []
-    cartoes = "".join(
-        f"""
+    def cartao(item: dict[str, str]) -> str:
+        foto = item.get('foto_url', '')
+        descricao = item.get('descricao', '')
+        validade = item.get('validade', '')
+        foto_html = (
+            f"<img src='{escape(foto, quote=True)}' alt='Foto do produto' "
+            "style='display:block;max-width:220px;max-height:180px;width:auto;height:auto;margin:0 auto 12px'>"
+            if foto else ""
+        )
+        descricao_html = f"<p style='color:#444'>{escape(descricao)}</p>" if descricao else ""
+        validade_html = f"<p>Válido até: {escape(validade)}</p>" if validade else ""
+        quantidade = escape(str(item.get('quantidade') or '1'))
+        return f"""
         <div style='margin:16px 0;padding:18px;border:1px solid #e4e4e4;border-radius:12px'>
+          {foto_html}
           <p style='margin:0 0 8px;font-size:18px'><b>{escape(item['produto'])}</b></p>
           <p style='margin:0 0 14px;color:#444'>{escape(item['loja'])}</p>
+          {descricao_html}
+          <p>Quantidade: {quantidade}</p>
+          {validade_html}
           <img src='{escape(item['qr_url'], quote=True)}' width='260' height='260' alt='QR Code para retirada do produto' style='display:block;width:260px;max-width:100%;height:auto;margin:12px auto;background:#fff'>
         </div>
         """
+
+    cartoes = "".join(
+        cartao(item)
         for item in produtos
     )
     for indice, item in enumerate(produtos, start=1):
