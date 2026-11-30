@@ -146,7 +146,7 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
         db.commit()
         inclusao = AddItemIn(cliente_id=4, organizacao_id=1, loja_id=2, idtipoproduto="P",
                              produto_id=3, cardapioitem_id=10, qt=3)
-        adicionar_item(inclusao, db)
+        adicionar_item(inclusao, db, cliente)
         linhas = db.query(ItCarrinho).order_by(ItCarrinho.itcarrinho_id).all()
         assert [float(item.vrunitario) for item in linhas] == [10 * (100-percentual) / 100, 7, 7]
         assert [item.beneficioprodutoresgate_id for item in linhas] == [resgate, None, None]
@@ -204,13 +204,14 @@ def test_giro_somente_libera_depois_de_pagamento_do_produto(monkeypatch, percent
         assert proximo["resgate_id"] != 11
 
 
-def test_nao_pode_duplicar_item_premiado_no_carrinho():
+def test_nao_pode_duplicar_item_premiado_no_carrinho(monkeypatch):
     from app.routers.carrinho import adicionar_um_item_carrinho
+    monkeypatch.setattr('app.routers.carrinho._autorizar_item', lambda *_: None)
     db = MagicMock()
     db.execute.return_value.first.return_value = SimpleNamespace(
         vrunitario=8, beneficioprodutoresgate_id=99)
     with pytest.raises(HTTPException) as erro:
-        adicionar_um_item_carrinho(1, db)
+        adicionar_um_item_carrinho(1, db, {'role': 'cliente', 'sub': '4'})
     assert erro.value.status_code == 422
     db.commit.assert_not_called()
 

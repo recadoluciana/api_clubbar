@@ -37,6 +37,7 @@ def test_nome_incorreto_nao_exclui_conta():
 
 def test_nome_correto_ignora_caixa_e_espacos(monkeypatch):
     db, cliente = _dados()
+    monkeypatch.setattr(clientes, 'remover_dados_historicos', lambda *_: None)
     monkeypatch.setattr(clientes, 'hash_senha', lambda _: 'hash-aleatorio')
     resultado = clientes.excluir_minha_conta(ExcluirContaClienteRequest(primeiro_nome=' aNA '),
                                             {'role': 'cliente', 'sub': '3'}, db)
@@ -47,6 +48,7 @@ def test_nome_correto_ignora_caixa_e_espacos(monkeypatch):
 
 def test_continua_aceitando_senha_da_versao_anterior(monkeypatch):
     db, cliente = _dados()
+    monkeypatch.setattr(clientes, 'remover_dados_historicos', lambda *_: None)
     monkeypatch.setattr(clientes, 'verificar_senha', lambda senha, _: senha == 'segredo')
     monkeypatch.setattr(clientes, 'hash_senha', lambda _: 'hash-aleatorio')
     clientes.excluir_minha_conta(ExcluirContaClienteRequest(senha_atual='segredo'),

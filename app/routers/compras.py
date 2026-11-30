@@ -3,6 +3,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.core.security import get_usuario_logado
+from app.core.cliente_auth import exigir_cliente_autenticado
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
 from app.models.produto import Produto
@@ -43,7 +45,9 @@ def listar_compras(
     cliente_id: int,
     incluir_itens: bool = True,
     db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    exigir_cliente_autenticado(usuario, cliente_id)
     # 1) Vendas do cliente + nome da loja + logo da loja
     vendas = (
         db.query(Venda, Loja.nmloja, Loja.urllogoloja, PedidoEntrega)

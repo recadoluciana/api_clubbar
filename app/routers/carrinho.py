@@ -7,6 +7,8 @@ from sqlalchemy import func, or_
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from app.database import get_db
+from app.core.security import get_usuario_logado
+from app.core.cliente_auth import exigir_cliente_autenticado
 from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
 from app.models.produto import Produto
@@ -32,6 +34,20 @@ from app.utils.datetime_utils import FUSO_BRASIL
 router = APIRouter(prefix="/carrinho", tags=["Carrinho"])
 
 
+def _autorizar_carrinho(db, usuario, carrinho_id):
+    carrinho = db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).first()
+    if not carrinho:
+        raise HTTPException(status_code=404, detail="Carrinho não encontrado")
+    exigir_cliente_autenticado(usuario, carrinho.cliente_id)
+
+
+def _autorizar_item(db, usuario, item_id):
+    item = db.query(ItCarrinho).filter(ItCarrinho.itcarrinho_id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item do carrinho não encontrado")
+    _autorizar_carrinho(db, usuario, item.carrinho_id)
+
+
 def _economia_roleta_legada(valor_final: float, percentual: float) -> float | None:
     """Reconstrói o preço anterior somente quando os centavos são inequívocos."""
     if not 0 < percentual < 100 or valor_final <= 0:
@@ -47,7 +63,8 @@ def _economia_roleta_legada(valor_final: float, percentual: float) -> float | No
 
 
 @router.post("/adicionar", response_model=AddItemOut)
-def adicionar_item(payload: AddItemIn, db: Session = Depends(get_db)):
+def adicionar_item(payload: AddItemIn, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, payload.cliente_id)
     return _adicionar_item(payload, db)
 
 
@@ -318,7 +335,8 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
     )
 
 @router.get("/qt")
-def get_qt_carrinho_loja(cliente_id: int, loja_id: int, db: Session = Depends(get_db)):
+def get_qt_carrinho_loja(cliente_id: int, loja_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, cliente_id)
     # 1) encontra carrinho único
     carr = (
         db.query(Carrinho)
@@ -358,7 +376,8 @@ def get_qt_carrinho_loja(cliente_id: int, loja_id: int, db: Session = Depends(ge
 
 
 @router.get("/qtde_itens_geral")
-def get_qt_itens_geral(cliente_id: int, db: Session = Depends(get_db)):
+def get_qt_itens_geral(cliente_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, cliente_id)
     limpar_carrinhos_abertos_cliente(db, cliente_id)
     # Soma a quantidade de itens em todos os carrinhos ABERTOS do cliente
     row = (
@@ -430,7 +449,9 @@ def obter_itens_carrinho(
     organizacao_id: int,
     loja_id: int,
     db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    exigir_cliente_autenticado(usuario, cliente_id)
     carrinho = (
         db.query(Carrinho)
         .filter(
@@ -569,7 +590,9 @@ def remover_uma_unidade(
     campanha_id: int | None = Query(None),
     beneficio_resgate_id: int | None = Query(None),
     db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    _autorizar_carrinho(db, usuario, carrinho_id)
     observacao = (observacao or "").strip()
 
     filtro_cardapio = ""
@@ -616,7 +639,8 @@ def remover_uma_unidade(
 
 
 @router.post("/itens/{itcarrinho_id}/adicionar-um")
-def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)):
+def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    _autorizar_item(db, usuario, itcarrinho_id)
     row = db.execute(
         text("""
             SELECT itcarrinho_id, vrunitario, beneficioprodutoresgate_id
@@ -680,7 +704,9 @@ def get_itens_carrinho(
     organizacao_id: int,
     loja_id: int,
     db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    exigir_cliente_autenticado(usuario, cliente_id)
     # (opcional) normaliza observação: NULL e "" viram ""
     # obs_norm = func.coalesce(func.nullif(ItCarrinho.dsobsitcar, ""), "")
     obs_norm = ItCarrinho.dsobsitcar
@@ -751,8 +777,10 @@ def get_itens_carrinho(
 @router.get("/lojas", response_model=list[LojaCarrinhoOut])
 def get_lojas_com_carrinho(
     cliente_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    exigir_cliente_autenticado(usuario, cliente_id)
     limpar_carrinhos_abertos_cliente(db, cliente_id)
     rows = (
         db.query(
@@ -795,7 +823,9 @@ def alterar_participante_itcarrinho(
     itcarrinho_id: int,
     payload: AlterarParticipanteIn,
     db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
 ):
+    _autorizar_item(db, usuario, itcarrinho_id)
     nome = payload.nmparticipante.strip()
     cpf = "".join(ch for ch in payload.cpfparticipante if ch.isdigit())
 

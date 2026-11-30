@@ -20,6 +20,7 @@ from app.schemas.cliente import (
     ExcluirContaClienteRequest,
 )
 from app.core.security import get_usuario_logado, verificar_senha, hash_senha
+from app.services.exclusao_cliente_service import remover_dados_historicos
 
 router = APIRouter(prefix="/clientes", tags=["Clientes"])
 
@@ -79,7 +80,7 @@ def alterar_minha_senha(
             status_code=400,
             detail="A nova senha deve conter pelo menos 6 caracteres.",
         )
-        
+
     cliente.senhahashcli = hash_senha(payload.nova_senha)
 
     db.commit()
@@ -228,6 +229,7 @@ def excluir_minha_conta(
         # Mantém compatibilidade com as versões antigas já instaladas.
         raise HTTPException(status_code=400, detail="A confirmação informada está incorreta.")
 
+    remover_dados_historicos(db, cliente)
     vendas_cliente = select(Venda.venda_id).where(Venda.cliente_id == cliente_id)
     # Invalida os itens ainda não utilizados sem criar estorno financeiro.
     db.query(ItVenda).filter(
@@ -266,6 +268,9 @@ def excluir_minha_conta(
     cliente.cidadecliente = None
     cliente.ufcliente = None
     cliente.idcidadeibge = None
+    cliente.recebe_email_promocoes = False
+    cliente.recebe_push_promocoes = False
+    cliente.recebe_novidades_email = False
     db.commit()
 
     return Response(status_code=204)
