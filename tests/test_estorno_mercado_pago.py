@@ -18,13 +18,60 @@ def _cliente(monkeypatch, resposta):
 
 
 def test_estorno_integral_sem_corpo_e_com_chave_idempotente(monkeypatch):
-    cliente = _cliente(monkeypatch, httpx.Response(201, json={'id': 42, 'status': 'approved'}))
+    cliente = _cliente(monkeypatch, httpx.Response(201, json={'id': 42, 'payment_id': 123, 'amount': 2.34, 'status': 'approved'}))
     resultado = asyncio.run(service.estornar_pagamento_mercado_pago(access_token='segredo', payment_id='123', venda_id=7))
     assert resultado['id'] == 42
     chamada = cliente.post.call_args
     assert chamada.args[0].endswith('/v1/payments/123/refunds')
     assert 'json' not in chamada.kwargs and 'content' not in chamada.kwargs
     assert chamada.kwargs['headers']['X-Idempotency-Key']
+
+
+def test_estorno_parcial_usa_valor_e_chave_estavel_por_item(monkeypatch):
+    from decimal import Decimal
+    cliente = _cliente(monkeypatch, httpx.Response(201, json={'id': 42, 'payment_id': 123, 'amount': 2.34, 'status': 'approved'}))
+    for item in (8, 8, 9):
+        asyncio.run(service.estornar_pagamento_mercado_pago(
+            access_token='segredo', payment_id='123', venda_id=7,
+            valor=Decimal('2.34'), itvenda_id=item,
+        ))
+    chamadas = cliente.post.call_args_list
+    assert all(chamada.kwargs['json'] == {'amount': 2.34} for chamada in chamadas)
+    chaves = [chamada.kwargs['headers']['X-Idempotency-Key'] for chamada in chamadas]
+    assert chaves[0] == chaves[1]
+    assert chaves[0] != chaves[2]
+
+
+def test_consulta_reembolso_especifico(monkeypatch):
+    cliente = _cliente(monkeypatch, httpx.Response(200))
+    cliente.get = AsyncMock(return_value=httpx.Response(200, json={
+        'id': 42, 'payment_id': 123, 'status': 'approved', 'amount': 2.34,
+    }))
+    resultado = asyncio.run(service.consultar_reembolso_mercado_pago(
+        access_token='segredo', payment_id='123', refund_id='42',
+    ))
+    assert resultado['id'] == 42
+    assert cliente.get.call_args.args[0].endswith('/v1/payments/123/refunds/42')
+
+
+def test_consulta_reembolso_recusa_identificador_invalido(monkeypatch):
+    with pytest.raises(HTTPException):
+        asyncio.run(service.consultar_reembolso_mercado_pago(
+            access_token='segredo', payment_id='../123', refund_id='42',
+        ))
+
+
+def test_pix_em_processamento_preserva_identificador_para_consulta(monkeypatch):
+    from decimal import Decimal
+    cliente = _cliente(monkeypatch, httpx.Response(201, json={
+        'id': 42, 'payment_id': 123, 'amount': 2.34, 'status': 'in_process',
+    }))
+    resultado = asyncio.run(service.estornar_pagamento_mercado_pago(
+        access_token='segredo', payment_id='123', venda_id=7,
+        valor=Decimal('2.34'), itvenda_id=8,
+    ))
+    assert resultado['status'] == 'in_process'
+    assert cliente.post.call_args.kwargs['headers']['X-Render-In-Process-Refunds'] == 'true'
 
 
 def test_recusa_registra_diagnostico_sem_credencial(monkeypatch, caplog):

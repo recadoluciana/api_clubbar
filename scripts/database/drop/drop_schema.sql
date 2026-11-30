@@ -17,6 +17,7 @@ DROP TABLE IF EXISTS checkout_asaas;
 DROP TABLE IF EXISTS pagvenda;
 DROP TABLE IF EXISTS reserva_ingresso_participante;
 DROP TABLE IF EXISTS reserva_ingresso;
+DROP TABLE IF EXISTS reembolso_produto;
 DROP TABLE IF EXISTS itvenda;
 DROP TABLE IF EXISTS venda;
 DROP TABLE IF EXISTS itcarrinho;

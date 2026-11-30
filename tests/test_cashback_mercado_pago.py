@@ -22,7 +22,7 @@ from app.models.loja import Loja
 from app.models import reserva_ingresso, lojamercadopago  # Registra as tabelas referenciadas.
 from app.routers import pagamentos
 from app.schemas.pagamentos import PagarNovoIn
-from app.services.cashback_service import reservar_uso, vincular_uso_ao_checkout, confirmar_uso, cancelar_uso_pendente
+from app.services.cashback_service import reservar_uso, vincular_uso_ao_checkout, confirmar_uso, cancelar_uso_pendente, reservar_reversao_cashback_produto, concluir_reversao_cashback_produto, devolver_cashback_usado_produto, atualizar_estados
 
 
 @compiles(BigInteger, 'sqlite')
@@ -64,6 +64,80 @@ def _reservar(db):
     vincular_uso_ao_checkout(db, debitos, checkout)
     db.commit()
     return checkout
+
+
+def test_reserva_reversao_cashback_e_idempotente(db):
+    argumentos = dict(cliente_id=2, organizacao_id=1, loja_id=1, venda_id=8, itvenda_id=70, valor=Decimal('3.00'))
+    primeiro = reservar_reversao_cashback_produto(db, **argumentos)
+    db.commit()
+    segundo = reservar_reversao_cashback_produto(db, **argumentos)
+    assert primeiro[0].cashback_movimento_id == segundo[0].cashback_movimento_id
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('7.00')
+
+
+def test_reserva_reversao_insuficiente_deve_ser_revertida(db):
+    with pytest.raises(ValueError, match='insuficiente'):
+        reservar_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                          venda_id=8, itvenda_id=70, valor=Decimal('11.00'))
+    db.rollback()
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('10.00')
+    assert db.query(CashbackMovimento).filter_by(tipomovimento='DEBITO').count() == 0
+
+
+def test_recusa_libera_reserva_uma_unica_vez(db):
+    reservar_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                      venda_id=8, itvenda_id=70, valor=Decimal('3.00'))
+    db.commit()
+    for _ in range(2):
+        concluir_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                          itvenda_id=70, confirmada=False)
+        db.commit()
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('10.00')
+    assert db.query(CashbackMovimento).filter_by(tipomovimento='DEBITO').one().sitcashback == 'CANCELADO'
+
+
+def test_confirmacao_mantem_credito_reservado_como_utilizado(db):
+    reservar_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                      venda_id=8, itvenda_id=70, valor=Decimal('3.00'))
+    db.commit()
+    concluir_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                      itvenda_id=70, confirmada=True)
+    db.commit()
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('7.00')
+    assert db.query(CashbackMovimento).filter_by(tipomovimento='DEBITO').one().sitcashback == 'UTILIZADO'
+
+
+def test_devolucao_do_cashback_usado_e_idempotente_e_limitada(db):
+    credito_original = db.query(CashbackMovimento).filter_by(tipomovimento='CREDITO').one()
+    db.add(CashbackMovimento(cliente_id=2, organizacao_id=1, loja_id=1, venda_uso_id=8,
+                             cashback_movimento_origem_id=credito_original.cashback_movimento_id,
+                             tipomovimento='DEBITO', sitcashback='UTILIZADO', vrbase=10, vrcashback=2))
+    db.query(CashbackSaldo).one().vrdisponivel = Decimal('8.00')
+    db.commit()
+    argumentos = dict(cliente_id=2, organizacao_id=1, loja_id=1, venda_id=8, itvenda_id=70, valor=Decimal('1.50'))
+    primeiro = devolver_cashback_usado_produto(db, **argumentos)
+    db.commit()
+    assert devolver_cashback_usado_produto(db, **argumentos).cashback_movimento_id == primeiro.cashback_movimento_id
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('9.50')
+    with pytest.raises(ValueError, match='não confere'):
+        devolver_cashback_usado_produto(db, **{**argumentos, 'itvenda_id': 71, 'valor': Decimal('0.51')})
+
+
+def test_reserva_credito_pendente_nao_libera_parte_reservada(db):
+    credito = CashbackMovimento(cliente_id=2, organizacao_id=1, loja_id=1, venda_origem_id=8,
+        tipomovimento='CREDITO', sitcashback='PENDENTE', vrbase=10, vrcashback=2,
+        dtliberacao=datetime.now() - timedelta(seconds=1), dtvalidade=datetime.now() + timedelta(days=10))
+    db.add(credito)
+    saldo = db.query(CashbackSaldo).one()
+    saldo.vrpendente = Decimal('2')
+    db.commit()
+    reservar_reversao_cashback_produto(db, cliente_id=2, organizacao_id=1, loja_id=1,
+                                        venda_id=8, itvenda_id=70, valor=Decimal('1.00'))
+    db.commit()
+    atualizar_estados(db, 2, 1)
+    db.commit()
+    assert saldo.vrpendente == Decimal('0.00')
+    assert saldo.vrdisponivel == Decimal('11.00')
 
 
 def test_pagamento_aprovado_consume_saldo_uma_unica_vez(db):

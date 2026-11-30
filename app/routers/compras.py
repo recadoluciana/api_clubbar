@@ -13,6 +13,7 @@ from app.models.eventosetor import EventoSetor
 from app.models.evento import Evento
 from app.models.itvendaparticipantehistorico import ItVendaParticipanteHistorico
 from app.models.pedidoentrega import PedidoEntrega
+from app.models.pagvenda import PagVenda
 from app.services.localidade_entrega_service import nome_localidade_entrega
 
 from app.utils.datetime_utils import formatar_data_br
@@ -90,6 +91,10 @@ def listar_compras(
         ]
 
     venda_ids = [v.venda_id for v, _, _, _ in vendas]
+    provedores = {}
+    for pagamento in (db.query(PagVenda).filter(PagVenda.venda_id.in_(venda_ids))
+                      .order_by(PagVenda.pagvenda_id.desc()).all()):
+        provedores.setdefault(pagamento.venda_id, str(pagamento.provedor or 'ASAAS').upper())
 
     # 2) Itens + nome do produto + tipo do produto
     itens_rows = (
@@ -162,6 +167,7 @@ def listar_compras(
             "vrunititvenda": float(it.vrunititvenda),
             "vrtaxaitvenda": float(it.vrtaxaitvenda) if it.vrtaxaitvenda is not None else 0.0,
             "identregaitvenda": it.identregaitvenda,
+            "idcontrolebar": it.idcontrolebar,
             "dtentregaitvenda": formatar_data_br(it.dtentregaitvenda),
             "userentregaitvenda": it.userentregaitvenda,
             "nmuserentregaitvenda": it.nmuserentregaitvenda,
@@ -205,6 +211,7 @@ def listar_compras(
             "cliente_id": v.cliente_id,
             "dsplataforma": v.dsplataforma,
             "sitvenda": v.sitvenda,
+            "provedor_pagamento": provedores.get(v.venda_id),
             "totalvenda": float(v.totalvenda),
             "dtcriacao": formatar_data_br(v.dtcriacao),
             "dtultatu": formatar_data_br(v.dtultatu),

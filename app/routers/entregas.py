@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, select
 
 from datetime import datetime, date, timedelta
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 from app.utils.datetime_utils import formatar_data_br, iso_utc, iso_utc_de_horario_brasil
 from sqlalchemy import and_, or_, case
@@ -30,11 +31,17 @@ from app.models.itvendaparticipantehistorico import ItVendaParticipanteHistorico
 from app.models.politicacompra import PoliticaCompra
 from app.models.pagvenda import PagVenda
 from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.cashback_movimento import CashbackMovimento
+from app.models.cashback_saldo import CashbackSaldo
+from app.models.reembolso_produto import ReembolsoProduto
+from app.services.rateio_reembolso import calcular_reembolsos_por_item, ratear_cashback_por_item, validar_saldo_para_reverter_cashback_gerado
 from app.models.pedidoentrega import PedidoEntrega
 from app.services.asaas_service import estornar_pagamento_asaas, consultar_pagamento_asaas
-from app.services.mercado_pago_service import obter_token_loja, estornar_pagamento_mercado_pago
+from app.services.mercado_pago_service import obter_token_loja, estornar_pagamento_mercado_pago, consultar_reembolso_mercado_pago, ReembolsoRecusadoDefinitivo
+from app.services.conciliacao_reembolso_parcial import reembolso_individual_confirmado
 from app.services.asaas_split_service import obter_conta_asaas_da_loja
-from app.services.cashback_service import cancelar_cashback_da_venda
+from app.services.cashback_service import (cancelar_cashback_da_venda, reservar_reversao_cashback_produto,
+    concluir_reversao_cashback_produto, devolver_cashback_usado_produto)
 from app.services.localidade_entrega_service import nome_localidade_entrega
 from app.services.cortesia_evento_service import (
     bloquear_evento_para_cortesia,
@@ -1015,175 +1022,224 @@ async def cancelar_ingresso(
     }
 
 
+@router.get("/itvenda/{itvenda_id}/cancelamento-produto")
+def consultar_cancelamento_produto(
+    itvenda_id: int,
+    payload: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    """Calcula a divisão para confirmação, sem iniciar o estorno."""
+    if payload.get('role') != 'cliente':
+        raise HTTPException(403, 'Acesso exclusivo do cliente.')
+    resultado = (db.query(ItVenda, Venda, PagVenda)
+                 .join(Venda, Venda.venda_id == ItVenda.venda_id)
+                 .join(PagVenda, PagVenda.venda_id == Venda.venda_id)
+                 .filter(ItVenda.itvenda_id == itvenda_id)
+                 .order_by(PagVenda.pagvenda_id.desc()).first())
+    if not resultado:
+        raise HTTPException(404, 'Produto não encontrado.')
+    item, venda, pagamento = resultado
+    if str(venda.cliente_id) != str(payload.get('sub')):
+        raise HTTPException(403, 'Este produto pertence a outro cliente.')
+    if (item.tipoitem or '').upper() != 'PRODUTO':
+        raise HTTPException(400, 'O item informado não é um produto.')
+    if item.sititvenda == 'CANCELAMENTO_SOLICITADO':
+        operacao = db.query(ReembolsoProduto).filter(
+            ReembolsoProduto.itvenda_id == itvenda_id,
+            ReembolsoProduto.situacao == 'SOLICITADO',
+        ).first()
+        if not operacao:
+            raise HTTPException(409, 'Cancelamento precisa de análise pelo suporte.')
+        return {'valor_gateway': float(operacao.valor_gateway),
+                'valor_cashback_usado': float(operacao.valor_cashback_usado),
+                'valor_cashback_gerado': float(operacao.valor_cashback_gerado),
+                'processando': True}
+    if item.sititvenda != 'ATIVO' or venda.sitvenda != 'PAGA' or pagamento.sitpagvenda != 'PAGO':
+        raise HTTPException(409, 'Este produto não está disponível para cancelamento.')
+    if (item.identregaitvenda or 'NAO').upper() == 'SIM' or (item.idcontrolebar or 'PENDENTE').upper() in {'EM_PRODUCAO', 'ENTREGUE'}:
+        raise HTTPException(409, 'Produto já utilizado ou em preparação não pode ser cancelado.')
+    if str(pagamento.provedor or '').upper() != 'MERCADO_PAGO':
+        raise HTTPException(409, 'O cancelamento individual está disponível para pagamentos pelo Mercado Pago.')
+    politica = _politica_vigente(db, 'PRODUTO')
+    dias = int(getattr(politica, 'qtd_dias_cancelamento', None) or 7)
+    if not _cancelamento_produto_permitido(venda.dtcriacao, dias):
+        raise HTTPException(409, f'O prazo de {dias} dias para cancelamento expirou.')
+    checkout = (db.query(CheckoutMercadoPago)
+                .filter(CheckoutMercadoPago.venda_id == venda.venda_id,
+                        CheckoutMercadoPago.payment_id == str(pagamento.idtransacaopagvenda))
+                .first())
+    if not checkout:
+        raise HTTPException(409, 'Dados originais do pagamento não encontrados. Procure o suporte.')
+    itens = db.query(ItVenda).filter(ItVenda.venda_id == venda.venda_id).all()
+    if any((linha.tipoitem or '').upper() != 'PRODUTO' for linha in itens):
+        raise HTTPException(409, 'Esta compra precisa de análise pelo suporte.')
+    if any(getattr(linha, 'sititvenda', None) == 'CANCELAMENTO_SOLICITADO' for linha in itens):
+        raise HTTPException(409, 'Aguarde a conclusão do cancelamento em andamento.')
+    valores = [(int(linha.itvenda_id), Decimal(str(linha.vrunititvenda or 0)) * int(linha.qtitvenda or 1)) for linha in itens]
+    credito = (db.query(CashbackMovimento)
+               .filter(CashbackMovimento.venda_origem_id == venda.venda_id,
+                       CashbackMovimento.tipomovimento == 'CREDITO').first())
+    try:
+        rateio = calcular_reembolsos_por_item(
+            valores, cashback_usado=Decimal(str(checkout.vrcashbackusado or 0)),
+            valor_pago=Decimal(str(pagamento.vrpagvenda or 0)),
+        )
+        gerado = ratear_cashback_por_item(valores, Decimal(str(credito.vrcashback if credito else 0)))
+        if credito:
+            saldo = (db.query(CashbackSaldo)
+                     .filter(CashbackSaldo.cliente_id == venda.cliente_id,
+                             CashbackSaldo.loja_id == venda.loja_id).first())
+            pendente = (Decimal(str(credito.vrcashback or 0))
+                        if credito.sitcashback == 'PENDENTE' else Decimal('0'))
+            validar_saldo_para_reverter_cashback_gerado(
+                valor_a_reverter=gerado[itvenda_id],
+                saldo_disponivel=Decimal(str(saldo.vrdisponivel if saldo else 0)),
+                credito_ainda_pendente=pendente,
+            )
+    except ValueError as erro:
+        detalhe = ('Saldo de cashback insuficiente para cancelar este produto.'
+                   if 'insuficiente' in str(erro) else 'Valores da compra precisam de análise pelo suporte.')
+        raise HTTPException(409, detalhe) from erro
+    valor_gateway, valor_usado = rateio[itvenda_id]
+    return {'valor_gateway': float(valor_gateway), 'valor_cashback_usado': float(valor_usado),
+            'valor_cashback_gerado': float(gerado[itvenda_id])}
+
+
 @router.post("/itvenda/{itvenda_id}/cancelar-produto")
 async def cancelar_produto(
     itvenda_id: int,
     payload: dict = Depends(get_usuario_logado),
     db: Session = Depends(get_db),
 ):
-    if payload.get("role") != "cliente":
-        raise HTTPException(status_code=403, detail="Acesso exclusivo do cliente.")
-
-    raise HTTPException(
-        status_code=410,
-        detail=(
-            "O cancelamento agora é feito por transação completa. "
-            "Acesse Perfil > Cancelar transação e informe o número da venda."
-        ),
-    )
-
-    resultado = (
-        db.query(ItVenda, Venda, PagVenda)
+    """Estorna uma unidade mantendo reserva e chave idempotente até confirmação."""
+    if payload.get('role') != 'cliente':
+        raise HTTPException(403, 'Acesso exclusivo do cliente.')
+    resultado = (db.query(ItVenda, Venda, PagVenda)
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
         .join(PagVenda, PagVenda.venda_id == Venda.venda_id)
         .filter(ItVenda.itvenda_id == itvenda_id)
-        .with_for_update()
-        .first()
-    )
+        .order_by(PagVenda.pagvenda_id.desc()).first())
     if not resultado:
-        raise HTTPException(status_code=404, detail="Produto não encontrado.")
-
+        raise HTTPException(404, 'Produto não encontrado.')
     item, venda, pagamento = resultado
-    if str(venda.cliente_id) != str(payload.get("sub")):
-        raise HTTPException(status_code=403, detail="Este produto pertence a outro cliente.")
-    if (item.tipoitem or "").upper() != "PRODUTO":
-        raise HTTPException(status_code=400, detail="O item informado não é um produto.")
-    if item.sititvenda == "CANCELADO":
-        return {"ok": True, "cancelado": True, "itvenda_id": item.itvenda_id}
-    if pagamento.sitpagvenda != "PAGO":
-        raise HTTPException(status_code=409, detail="O pagamento da venda não está confirmado.")
-    if item.sititvenda == "CANCELAMENTO_SOLICITADO":
-        raise HTTPException(status_code=409, detail="Cancelamento já está sendo processado.")
-    if (item.identregaitvenda or "NAO").upper() == "SIM":
-        raise HTTPException(status_code=409, detail="Produto já retirado não pode ser cancelado.")
-    politica = _politica_vigente(db, "PRODUTO")
-    dias_cancelamento = int(getattr(politica, "qtd_dias_cancelamento", None) or 7)
-    if not _cancelamento_produto_permitido(venda.dtcriacao, dias_cancelamento):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Compra do produto não pode ser cancelada. Compra realizada a mais de "
-                f"{dias_cancelamento} dias."
-            ),
-        )
-
-    payment_id = str(pagamento.idtransacaopagvenda or "").strip()
+    if str(venda.cliente_id) != str(payload.get('sub')):
+        raise HTTPException(403, 'Este produto pertence a outro cliente.')
+    if (pagamento.provedor or '').upper() != 'MERCADO_PAGO':
+        raise HTTPException(409, 'Este pagamento não é do Mercado Pago.')
+    payment_id = str(pagamento.idtransacaopagvenda or '').strip()
     if not payment_id:
-        raise HTTPException(status_code=503, detail="Pagamento Asaas indisponível para estorno.")
-
-    api_key_estorno, _ = obter_conta_asaas_da_loja(db, venda.loja_id)
-    # Para produtos, a taxa do Clubbar é comercial e não é cobrada do
-    # consumidor. Portanto, o estorno é somente o valor pago pelo produto.
-    valor_produto = round(
-        float(item.vrunititvenda or 0) * int(item.qtitvenda or 1),
-        2,
-    )
-    taxas_de_itens_cancelados = (
-        db.query(func.coalesce(func.sum(ItVenda.vrtaxaitvenda), 0))
-        .filter(
-            ItVenda.venda_id == venda.venda_id,
-            ItVenda.sititvenda.in_(("CANCELADO", "CANCELAMENTO_SOLICITADO")),
-        )
-        .scalar()
-        or 0
-    )
-    pagamento_asaas = await consultar_pagamento_asaas(payment_id, api_key_estorno)
-    saldo_disponivel = _saldo_disponivel_para_estorno(
-        pagamento_asaas,
-        float(venda.totalvenda or 0),
-    )
-    valor_ja_reembolsado_no_banco = (
-        db.query(func.coalesce(func.sum(ItVenda.vrreembolso), 0))
-        .filter(
-            ItVenda.venda_id == venda.venda_id,
-            ItVenda.sititvenda == "CANCELADO",
-        )
-        .scalar()
-        or 0
-    )
-    saldo_registrado_na_venda = round(
-        max(
-            0,
-            float(venda.totalvenda or 0)
-            - float(valor_ja_reembolsado_no_banco),
-        ),
-        2,
-    )
-    # Alguns pagamentos antigos nao retornam todos os estornos parciais na
-    # consulta resumida do Asaas. O banco do Clubbar preserva o valor realmente
-    # solicitado em cada cancelamento e funciona como limite adicional.
-    saldo_disponivel = min(saldo_disponivel, saldo_registrado_na_venda)
-    # Vendas antigas podem ter recebido um estorno acima do valor do primeiro
-    # item porque a taxa comercial foi somada por engano. Nesses casos, o
-    # ultimo item recebe exatamente o saldo restante da cobrança. A soma dos
-    # estornos continua igual ao total originalmente pago pelo cliente.
-    valor_reembolso = min(valor_produto, saldo_disponivel)
-    if valor_reembolso <= 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Esta compra já teve todo o valor pago devolvido.",
-        )
-    split_refunds = _estornos_do_split_clubbar(
-        pagamento_asaas,
-        float(taxas_de_itens_cancelados) + float(item.vrtaxaitvenda or 0),
-    )
-    item.sititvenda = "CANCELAMENTO_SOLICITADO"
-    db.commit()
-
+        raise HTTPException(409, 'Pagamento indisponível para reembolso.')
+    loja_id, venda_id, cliente_id = venda.loja_id, venda.venda_id, venda.cliente_id
+    organizacao_id = venda.organizacao_id
+    conta_id = _conta_original_mercado_pago(db, venda, pagamento, payment_id)
+    # Renovar o token pode executar commit; os bloqueios devem ser adquiridos depois.
+    token, _ = await obter_token_loja(db, loja_id, conta_id)
+    venda = db.query(Venda).filter(Venda.venda_id == venda_id).with_for_update().first()
+    item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).with_for_update().first()
+    operacao = db.query(ReembolsoProduto).filter(ReembolsoProduto.itvenda_id == itvenda_id).with_for_update().first()
+    if item.sititvenda == 'CANCELADO':
+        return {'ok': True, 'cancelado': True, 'mensagem': 'Produto já cancelado.'}
+    if operacao and operacao.situacao == 'SOLICITADO':
+        if item.sititvenda != 'CANCELAMENTO_SOLICITADO' or operacao.pagamento_id != payment_id:
+            raise HTTPException(409, 'Cancelamento precisa de análise pelo suporte.')
+    else:
+        resumo = consultar_cancelamento_produto(itvenda_id, payload, db)
+        if operacao and operacao.situacao not in {'RECUSADO'}:
+            raise HTTPException(409, 'Cancelamento precisa de análise pelo suporte.')
+        if not operacao:
+            operacao = ReembolsoProduto(itvenda_id=itvenda_id, venda_id=venda_id,
+                pagamento_id=payment_id, valor_gateway=resumo['valor_gateway'],
+                valor_cashback_usado=resumo['valor_cashback_usado'],
+                valor_cashback_gerado=resumo['valor_cashback_gerado'], situacao='SOLICITADO')
+            db.add(operacao)
+        else:
+            operacao.situacao = 'SOLICITADO'
+            operacao.tentativa = int(operacao.tentativa or 1) + 1
+            operacao.id_reembolso_gateway = None
+            operacao.dtcriacao = _agora_brasil()
+            operacao.valor_gateway = resumo['valor_gateway']
+            operacao.valor_cashback_usado = resumo['valor_cashback_usado']
+            operacao.valor_cashback_gerado = resumo['valor_cashback_gerado']
+        try:
+            reservar_reversao_cashback_produto(db, cliente_id=cliente_id,
+                organizacao_id=organizacao_id, loja_id=loja_id, venda_id=venda_id,
+                itvenda_id=itvenda_id, valor=operacao.valor_cashback_gerado)
+        except ValueError as erro:
+            db.rollback()
+            raise HTTPException(409, str(erro)) from erro
+        item.sititvenda = 'CANCELAMENTO_SOLICITADO'
+        db.commit()
+    valor_gateway = Decimal(str(operacao.valor_gateway))
+    refund_id = operacao.id_reembolso_gateway
+    tentativa = int(operacao.tentativa or 1)
+    if valor_gateway > 0 and not refund_id and operacao.dtcriacao and _agora_brasil() - operacao.dtcriacao > timedelta(hours=12):
+        raise HTTPException(409, 'Cancelamento pendente de conciliação. Procure o suporte antes de tentar novamente.')
     try:
-        estorno = await estornar_pagamento_asaas(
-            payment_id=payment_id,
-            valor=valor_reembolso,
-            descricao=f"Cancelamento produto Clubbar item {item.itvenda_id}",
-            api_key=api_key_estorno,
-            split_refunds=split_refunds,
-        )
-    except HTTPException as exc:
+        if valor_gateway <= 0:
+            estorno = {}
+        elif refund_id:
+            estorno = await consultar_reembolso_mercado_pago(access_token=token, payment_id=payment_id, refund_id=refund_id)
+        else:
+            estorno = await estornar_pagamento_mercado_pago(access_token=token,
+                payment_id=payment_id, venda_id=venda_id, valor=valor_gateway,
+                itvenda_id=itvenda_id, tentativa=tentativa)
+    except HTTPException as erro:
         db.rollback()
-        if exc.status_code < 500:
-            item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).first()
-            if item and item.sititvenda == "CANCELAMENTO_SOLICITADO":
-                item.sititvenda = "ATIVO"
+        if isinstance(erro, ReembolsoRecusadoDefinitivo):
+            venda = db.query(Venda).filter(Venda.venda_id == venda_id).with_for_update().first()
+            item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).with_for_update().first()
+            operacao = db.query(ReembolsoProduto).filter(ReembolsoProduto.itvenda_id == itvenda_id).with_for_update().first()
+            if operacao and operacao.situacao == 'SOLICITADO':
+                concluir_reversao_cashback_produto(db, cliente_id=cliente_id, organizacao_id=organizacao_id,
+                    loja_id=loja_id, itvenda_id=itvenda_id, confirmada=False)
+                operacao.situacao = 'RECUSADO'
+                item.sititvenda = 'ATIVO'
                 db.commit()
-        mensagem_amigavel = _mensagem_amigavel_estorno_parcial(exc)
-        if mensagem_amigavel:
-            raise HTTPException(status_code=409, detail=mensagem_amigavel) from exc
         raise
-    except Exception as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "O Asaas ainda não confirmou o cancelamento. A solicitação foi "
-                "mantida em processamento para evitar reembolso duplicado."
-            ),
-        ) from exc
-
-    item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).first()
-    item.sititvenda = "CANCELADO"
-    item.dtcancelamento = datetime.now()
-    item.vrreembolso = valor_reembolso
-    item.idreembolso = str(estorno.get("id") or "")
-    itens_ativos = (
-        db.query(func.count(ItVenda.itvenda_id))
-        .filter(
-            ItVenda.venda_id == venda.venda_id,
-            ItVenda.sititvenda != "CANCELADO",
-        )
-        .scalar()
-        or 0
-    )
-    if itens_ativos == 0:
-        venda.sitvenda = "CANCELADA"
-        pagamento.sitpagvenda = "CANCELADO"
-        cancelar_cashback_da_venda(db, venda.venda_id)
+    if valor_gateway > 0:
+        refund_id = str(estorno.get('id') or '')
+        if not refund_id or not reembolso_individual_confirmado(
+            {**estorno, 'status': 'approved'}, identificador=refund_id,
+            pagamento_id=payment_id, valor=valor_gateway,
+        ):
+            raise HTTPException(503, 'Reembolso não confirmado. Procure o suporte.')
+        operacao = db.query(ReembolsoProduto).filter(ReembolsoProduto.itvenda_id == itvenda_id).with_for_update().first()
+        if operacao.id_reembolso_gateway and operacao.id_reembolso_gateway != refund_id:
+            raise HTTPException(409, 'Reembolso divergente. Procure o suporte.')
+        operacao.id_reembolso_gateway = refund_id
+        db.commit()
+        if str(estorno.get('status') or '').lower() != 'approved':
+            return {'ok': True, 'cancelado': False, 'processando': True,
+                    'mensagem': 'Cancelamento em processamento. Verifique novamente mais tarde.'}
+    venda = db.query(Venda).filter(Venda.venda_id == venda_id).with_for_update().first()
+    item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).with_for_update().first()
+    operacao = db.query(ReembolsoProduto).filter(ReembolsoProduto.itvenda_id == itvenda_id).with_for_update().first()
+    if operacao.situacao == 'CONCLUIDO':
+        return {'ok': True, 'cancelado': True, 'mensagem': 'Produto já cancelado.'}
+    if operacao.situacao != 'SOLICITADO' or item.sititvenda != 'CANCELAMENTO_SOLICITADO':
+        raise HTTPException(409, 'Reembolso confirmado; procure o suporte para concluir o cancelamento.')
+    concluir_reversao_cashback_produto(db, cliente_id=cliente_id, organizacao_id=organizacao_id,
+        loja_id=loja_id, itvenda_id=itvenda_id, confirmada=True)
+    devolver_cashback_usado_produto(db, cliente_id=cliente_id, organizacao_id=organizacao_id,
+        loja_id=loja_id, venda_id=venda_id, itvenda_id=itvenda_id, valor=operacao.valor_cashback_usado)
+    operacao.situacao = 'CONCLUIDO'
+    operacao.id_reembolso_gateway = str(estorno.get('id') or '') or None
+    operacao.dtconclusao = _agora_brasil()
+    item.sititvenda = 'CANCELADO'
+    item.dtcancelamento = operacao.dtconclusao
+    item.vrreembolso = operacao.valor_gateway
+    item.idreembolso = operacao.id_reembolso_gateway
+    db.flush()
+    ativos = db.query(func.count(ItVenda.itvenda_id)).filter(ItVenda.venda_id == venda_id,
+        ItVenda.sititvenda != 'CANCELADO').scalar() or 0
+    if not ativos:
+        venda.sitvenda = 'CANCELADA'
+        pagamento = db.query(PagVenda).filter(PagVenda.venda_id == venda_id).order_by(PagVenda.pagvenda_id.desc()).first()
+        pagamento.sitpagvenda = 'CANCELADO'
     db.commit()
-    return {
-        "ok": True,
-        "cancelado": True,
-        "itvenda_id": item.itvenda_id,
-        "valor_reembolso": valor_reembolso,
-    }
+    return {'ok': True, 'cancelado': True, 'valor_reembolso': float(operacao.valor_gateway),
+        'valor_cashback': float(operacao.valor_cashback_usado),
+        'mensagem': 'Produto cancelado e reembolso confirmado.'}
 
 
 @router.get("/vendas/{venda_id}/cancelamento")
