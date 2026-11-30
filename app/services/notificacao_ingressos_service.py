@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.models.cliente import Cliente
 from app.models.evento import Evento
 from app.models.eventolote import EventoLote
+from app.models.eventoloteglobal import EventoLoteGlobal
 from app.models.eventolotepreco import EventoLotePreco
 from app.models.itvenda import ItVenda
 from app.models.loja import Loja
@@ -21,12 +22,14 @@ def enviar_ingressos_confirmados_da_venda(db: Session, venda_id: int) -> bool:
     """Envia uma única mensagem com todos os ingressos recém-confirmados."""
     registros = (
         db.query(ItVenda, Cliente, Evento, Loja, EventoLote, EventoLotePreco)
+        .select_from(ItVenda)
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
         .join(Cliente, Cliente.cliente_id == Venda.cliente_id)
         .join(Loja, Loja.loja_id == Venda.loja_id)
         .join(EventoLote, EventoLote.lote_id == ItVenda.lote_id)
+        .join(EventoLoteGlobal, EventoLoteGlobal.loteglobal_id == EventoLote.loteglobal_id)
         .outerjoin(EventoLotePreco, EventoLotePreco.lotepreco_id == ItVenda.lotepreco_id)
-        .join(Evento, Evento.evento_id == EventoLote.evento_id)
+        .join(Evento, Evento.evento_id == EventoLoteGlobal.evento_id)
         .filter(
             ItVenda.venda_id == venda_id,
             ItVenda.tipoitem == "INGRESSO",
@@ -39,7 +42,7 @@ def enviar_ingressos_confirmados_da_venda(db: Session, venda_id: int) -> bool:
     if not registros:
         return False
 
-    primeiro_item, cliente, _, _, _ = registros[0]
+    _, cliente, _, _, _, _ = registros[0]
     if not (cliente.emailcliente or "").strip():
         return False
 

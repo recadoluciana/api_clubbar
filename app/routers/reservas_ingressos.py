@@ -942,11 +942,8 @@ async def status_reserva(reserva_id: int, cliente_id: int, db: Session = Depends
             db.commit()
             if resultado.get('estornado'):
                 return {**_saida(db, reserva), **resultado, 'status_pagamento': 'ESTORNADO'}
-            if not resultado.get('already_processed'):
-                try:
-                    enviar_ingressos_confirmados_da_venda(db, int(resultado['venda_id']))
-                except Exception as exc:
-                    print('[INGRESSO] Não foi possível enviar e-mail:', repr(exc))
+            from app.routers.pagamentos import _notificar_confirmacao_mercado_pago
+            _notificar_confirmacao_mercado_pago(db, checkout_mp)
             return {**_saida(db, reserva), **resultado, 'status_pagamento': 'PAGO'}
         if reserva.dtexpiracao <= datetime.now():
             checkout_mp.status = 'EXPIRED'; reserva.sitreserva = 'EXPIRADA'; db.commit()

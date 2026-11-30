@@ -48,6 +48,7 @@ from app.services.localidade_entrega_service import resolver_localidade_entrega
 from app.services.venda_service import criar_ou_obter_venda_idempotente, gerar_token_qr
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.services.notificacao_produtos_service import enviar_produtos_confirmados_da_venda
+from app.services.notificacao_ingressos_service import enviar_ingressos_confirmados_da_venda
 
 from app.routers.produtos import calcular_preco_final, _itens_cardapio_em_exibicao
 from app.services.cortesia_produto_service import (
@@ -141,9 +142,10 @@ def _notificar_confirmacao_mercado_pago(
     if not checkout.venda_id or checkout.dtemailconfirmacao:
         return False
     try:
-        enviado = enviar_produtos_confirmados_da_venda(
-            db, int(checkout.venda_id)
-        )
+        enviar = (enviar_ingressos_confirmados_da_venda
+                  if checkout.reserva_ingresso_id is not None
+                  else enviar_produtos_confirmados_da_venda)
+        enviado = enviar(db, int(checkout.venda_id))
         if not enviado:
             return False
         checkout.dtemailconfirmacao = datetime.now()
