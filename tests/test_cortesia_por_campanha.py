@@ -57,7 +57,7 @@ def test_resgate_uma_vez_mesmo_apos_retirada_e_permite_outra_campanha():
         for campanha_id in (1, 2):
             db.add(BeneficioProdutoCampanha(beneficioprodutocampanha_id=campanha_id, organizacao_id=1, loja_id=1, produto_id=3, tipo='CORTESIA', nmcampanha='Promoção', dthrinicio=datetime(2025, 1, 1), situacao='ATIVA'))
         db.commit()
-        with patch.object(router, 'exigir_cliente_autenticado'):
+        with patch.object(router, 'exigir_cliente_autenticado'), patch.object(router, 'enviar_confirmacao_produtos_sem_bloquear') as enviar:
             primeiro = router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
             item = db.query(ItVenda).filter_by(venda_id=primeiro['venda_id']).one()
             item.identregaitvenda = 'SIM'
@@ -67,6 +67,7 @@ def test_resgate_uma_vez_mesmo_apos_retirada_e_permite_outra_campanha():
             assert erro.value.status_code == 409
             outro = router.resgatar_cortesia(2, router.GiroIn(cliente_id=2), {}, db)
             terceiro = router.resgatar_cortesia(1, router.GiroIn(cliente_id=3), {}, db)
+        assert [chamada.args[1] for chamada in enviar.call_args_list] == [primeiro['venda_id'], outro['venda_id'], terceiro['venda_id']]
         assert len({primeiro['venda_id'], outro['venda_id'], terceiro['venda_id']}) == 3
         assert db.query(ItVenda).count() == 3
     engine.dispose()

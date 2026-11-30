@@ -30,6 +30,10 @@ class EmailServiceTest(unittest.TestCase):
                     'loja': 'Remelexo Brasil',
                     'qr_url': 'https://api.clubbar.com.br/publico/produtos/token/qr.png',
                     'dados_qr': dados_qr_produto('token'),
+                    'foto_url': 'https://api.clubbar.com.br/uploads/produtos/agua.png',
+                    'descricao': 'Água mineral & fresca',
+                    'quantidade': '1',
+                    'validade': '31/12/2026',
                 }
             ],
         )
@@ -42,6 +46,10 @@ class EmailServiceTest(unittest.TestCase):
         self.assertNotIn('Retirada em:', html)
         self.assertIn('text-align:justify', html)
         self.assertIn('/publico/produtos/token/qr.png', html)
+        self.assertIn('/uploads/produtos/agua.png', html)
+        self.assertIn('Água mineral &amp; fresca', html)
+        self.assertIn('Quantidade: 1', html)
+        self.assertIn('Válido até: 31/12/2026', html)
         self.assertIn('/static/logo_coruja_clubbar.png', html)
         self.assertIn('width="150"', html)
         self.assertIn('Venda digital para bares, casas noturnas e eventos.', html)

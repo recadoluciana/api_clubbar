@@ -25,6 +25,7 @@ from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
 from app.services.venda_service import gerar_token_qr
 from app.services.pagamento_status_service import set_venda_como_paga
+from app.services.notificacao_produtos_service import enviar_confirmacao_produtos_sem_bloquear
 from app.utils.datetime_utils import FUSO_BRASIL
 
 router = APIRouter(prefix="/beneficios-produtos", tags=["Benefícios de produtos"])
@@ -637,4 +638,5 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
     resgate.situacao = "USADO"
     resgate.venda_id = venda.venda_id
     db.commit()
+    enviar_confirmacao_produtos_sem_bloquear(db, int(venda.venda_id))
     return {"ok": True, "venda_id": int(venda.venda_id), "mensagem": "Cortesia resgatada e disponível na sua carteira."}
