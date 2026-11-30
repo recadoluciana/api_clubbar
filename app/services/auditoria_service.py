@@ -154,6 +154,11 @@ def registrar_eventos_auditoria() -> None:
                 objeto, include_collections=False
             ):
                 continue
+            # Não registrar os valores anteriores de identificação ao anonimizar
+            # uma conta: isso recriaria os dados que acabaram de ser removidos.
+            if (inspect(objeto).mapper.local_table.name == 'cliente'
+                    and getattr(objeto, 'sitcliente', None) == 'EXCLUIDO'):
+                continue
             anteriores, novos = _alteracoes(objeto)
             if novos:
                 pendentes.append(("ALTERACAO", objeto, anteriores, novos))

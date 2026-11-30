@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.core.security import criar_jwt
+from app.models.cliente import Cliente
 from app.database import get_db
 from app.routers.pagamentos import router as pagamentos_router
 from app.routers.reservas_ingressos import router as reservas_router
@@ -18,6 +19,12 @@ class AutorizacaoPagamentosTest(unittest.TestCase):
         app.include_router(pagamentos_router)
         app.include_router(reservas_router)
         self.db = MagicMock()
+        consulta_cliente = MagicMock()
+        consulta_cliente.filter.return_value.first.return_value = (42,)
+        consulta_padrao = self.db.query.return_value
+        self.db.query.side_effect = lambda entidade, *args: (
+            consulta_cliente if entidade is Cliente.cliente_id else consulta_padrao
+        )
         app.dependency_overrides[get_db] = lambda: self.db
         self.client = TestClient(app)
         self.cliente = {"Authorization": "Bearer " + criar_jwt({"sub": "42", "role": "cliente"})}
@@ -59,7 +66,7 @@ class AutorizacaoPagamentosTest(unittest.TestCase):
 
     def test_mercado_pago_nao_exige_aprovacao_asaas(self):
         self.db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-            provedor_pagamento="MERCADO_PAGO", permiteentrega="N"
+            provedor_pagamento="MERCADO_PAGO", permiteentrega="N", organizacao_id=1
         )
         with patch("app.routers.pagamentos.validar_publicacao_loja", side_effect=AssertionError("Asaas não deve ser consultado")), patch(
             "app.routers.pagamentos.get_carrinho", return_value=None
@@ -101,7 +108,7 @@ class AutorizacaoPagamentosTest(unittest.TestCase):
             headers=self.cliente,
         )
         self.assertEqual  (422, resposta.status_code)
-        self.db.query.assert_not_called()
+        self.assertTrue(all(chamada.args[0] is Cliente.cliente_id for chamada in self.db.query.call_args_list))
 
     def test_status_checkout_nao_expoe_compra_de_outro_cliente(self):
         self.db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(cliente_id=42)

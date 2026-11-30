@@ -12,6 +12,7 @@ from app.models.loja import Loja
 from app.services.cashback_service import atualizar_estados, dinheiro, obter_ou_criar_config
 from app.utils.datetime_utils import formatar_data_br
 from app.core.security import get_usuario_logado
+from app.core.cliente_auth import exigir_cliente_autenticado
 from app.core.permissoes_loja import validar_mutacao_loja
 
 router = APIRouter(prefix="/cashback", tags=["Cashback"])
@@ -103,7 +104,8 @@ def atualizar_configuracao(
 
 
 @router.get("/carteira")
-def carteira(cliente_id: int, db: Session = Depends(get_db)):
+def carteira(cliente_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, cliente_id)
     saldos = db.query(CashbackSaldo).filter(CashbackSaldo.cliente_id == cliente_id).all()
     for saldo in saldos:
         atualizar_estados(db, cliente_id, saldo.loja_id)
@@ -120,7 +122,8 @@ def carteira(cliente_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/resumo")
-def resumo(cliente_id: int, loja_id: int, db: Session = Depends(get_db)):
+def resumo(cliente_id: int, loja_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, cliente_id)
     config = db.query(CashbackConfig).filter(CashbackConfig.loja_id == loja_id).first()
     saldo = atualizar_estados(db, cliente_id, loja_id)
     if saldo:
@@ -137,7 +140,8 @@ def resumo(cliente_id: int, loja_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/disponivel")
-def disponivel(cliente_id: int, loja_id: int, total_compra: float, db: Session = Depends(get_db)):
+def disponivel(cliente_id: int, loja_id: int, total_compra: float, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, cliente_id)
     config = db.query(CashbackConfig).filter(CashbackConfig.loja_id == loja_id, CashbackConfig.sitcashback == "ATIVO").first()
     saldo = atualizar_estados(db, cliente_id, loja_id)
     if saldo: db.commit(); db.refresh(saldo)

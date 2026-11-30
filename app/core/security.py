@@ -9,6 +9,9 @@ from jose import jwt
 from jose.exceptions import ExpiredSignatureError, JWTError
 
 from app.core.config import JWT_SECRET, JWT_EXPIRES_MIN
+from app.database import get_db
+from app.models.cliente import Cliente
+from sqlalchemy.orm import Session
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
@@ -46,8 +49,23 @@ def verificar_jwt(token: str) -> dict:
         raise HTTPException(status_code=401, detail="Token inválido")
 
 
+def _validar_cliente_ativo(payload: dict, db: Session) -> None:
+    if payload.get("role") != "cliente":
+        return
+    try:
+        cliente_id = int(payload["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    ativo = db.query(Cliente.cliente_id).filter(
+        Cliente.cliente_id == cliente_id, Cliente.sitcliente == "ATIVO"
+    ).first()
+    if not ativo:
+        raise HTTPException(status_code=401, detail="Sessão encerrada")
+
+
 def get_usuario_logado(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ) -> dict:
     if not credentials or not credentials.credentials:
         raise HTTPException(status_code=403, detail="Não autenticado")
@@ -59,16 +77,20 @@ def get_usuario_logado(
     if "sub" not in payload:
         raise HTTPException(status_code=404, detail="Token sem 'sub'")
 
+    _validar_cliente_ativo(payload, db)
     return payload
 
 
 def get_usuario_opcional(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ) -> dict | None:
     """Retorna o usuário quando houver sessão, sem bloquear consultas públicas."""
     if not credentials or not credentials.credentials:
         return None
-    return verificar_jwt(credentials.credentials)
+    payload = verificar_jwt(credentials.credentials)
+    _validar_cliente_ativo(payload, db)
+    return payload
 
 
 def get_operador_logado(payload: dict = Depends(get_usuario_logado)) -> dict:
