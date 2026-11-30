@@ -1089,15 +1089,24 @@ def consultar_cancelamento_produto(
             saldo = (db.query(CashbackSaldo)
                      .filter(CashbackSaldo.cliente_id == venda.cliente_id,
                              CashbackSaldo.loja_id == venda.loja_id).first())
-            pendente = (Decimal(str(credito.vrcashback or 0))
-                        if credito.sitcashback == 'PENDENTE' else Decimal('0'))
+            pendente = Decimal('0')
+            if credito.sitcashback == 'PENDENTE':
+                comprometido = db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(
+                    CashbackMovimento.cashback_movimento_origem_id == credito.cashback_movimento_id,
+                    CashbackMovimento.tipomovimento == 'DEBITO',
+                    CashbackMovimento.sitcashback.in_(['PENDENTE', 'UTILIZADO']),
+                ).scalar() or 0
+                pendente = min(
+                    max(Decimal('0'), Decimal(str(credito.vrcashback or 0)) - Decimal(str(comprometido))),
+                    Decimal(str(saldo.vrpendente if saldo else 0)),
+                )
             validar_saldo_para_reverter_cashback_gerado(
                 valor_a_reverter=gerado[itvenda_id],
                 saldo_disponivel=Decimal(str(saldo.vrdisponivel if saldo else 0)),
                 credito_ainda_pendente=pendente,
             )
     except ValueError as erro:
-        detalhe = ('Saldo de cashback insuficiente para cancelar este produto.'
+        detalhe = (str(erro)
                    if 'insuficiente' in str(erro) else 'Valores da compra precisam de análise pelo suporte.')
         raise HTTPException(409, detalhe) from erro
     valor_gateway, valor_usado = rateio[itvenda_id]

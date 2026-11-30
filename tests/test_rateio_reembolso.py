@@ -32,7 +32,7 @@ def test_totais_historicos_incoerentes_impedem_reembolso():
 
 
 def test_bloqueia_quando_saldo_nao_cobre_cashback_gerado():
-    with pytest.raises(ValueError, match='insuficiente'):
+    with pytest.raises(ValueError, match=r'R\$ 0,50'):
         validar_saldo_para_reverter_cashback_gerado(
             valor_a_reverter=Decimal('1.00'), saldo_disponivel=Decimal('0.49'),
             credito_ainda_pendente=Decimal('0.50'),
