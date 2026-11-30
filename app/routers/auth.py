@@ -312,7 +312,16 @@ def login_social(data: ClienteLoginSocial, db: Session = Depends(get_db)):
         cli = db.query(Cliente).filter(Cliente.cliente_id == identidade.cliente_id).first()
         if not cli:
             raise HTTPException(status_code=401, detail='Conta social sem cliente vinculado.')
-    else:
+        if cli.sitcliente == 'EXCLUIDO':
+            # Versões antigas não removiam esse vínculo ao excluir a conta.
+            # Só o descartamos após uma autenticação social válida e com email
+            # verificado, para criar uma conta nova sem reativar a anterior.
+            if not email:
+                raise HTTPException(status_code=409, detail='Não foi possível obter o e-mail da conta social. Tente novamente ou procure o suporte.')
+            db.delete(identidade)
+            db.flush()
+            identidade = None
+    if not identidade:
         if not email:
             raise HTTPException(
                 status_code=409,
@@ -323,6 +332,8 @@ def login_social(data: ClienteLoginSocial, db: Session = Depends(get_db)):
                 ),
             )
         cli = db.query(Cliente).filter(Cliente.emailcliente == email).first()
+        if cli and cli.sitcliente != 'ATIVO':
+            raise HTTPException(status_code=403, detail='Cliente inativo')
         if not cli:
             nome_social = email.split('@', 1)[0].replace('.', ' ').replace('_', ' ').strip()
             cli = Cliente(
@@ -340,6 +351,8 @@ def login_social(data: ClienteLoginSocial, db: Session = Depends(get_db)):
                 cli = db.query(Cliente).filter(Cliente.emailcliente == email).first()
                 if not cli:
                     raise HTTPException(status_code=409, detail='Não foi possível criar o cliente social.')
+                if cli.sitcliente != 'ATIVO':
+                    raise HTTPException(status_code=403, detail='Cliente inativo')
         identidade = ClienteIdentidadeSocial(
             cliente_id=cli.cliente_id,
             provedor=data.provedor,
