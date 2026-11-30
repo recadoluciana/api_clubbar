@@ -62,8 +62,14 @@ def atualizar_estados(db: Session, cliente_id: int, loja_id: int) -> CashbackSal
     liberar = db.query(CashbackMovimento).filter(CashbackMovimento.cliente_id == cliente_id, CashbackMovimento.loja_id == loja_id, CashbackMovimento.tipomovimento == "CREDITO", CashbackMovimento.sitcashback == "PENDENTE", CashbackMovimento.dtliberacao <= agora).with_for_update().all()
     for movimento in liberar:
         movimento.sitcashback = "DISPONIVEL"
-        saldo.vrpendente = max(dinheiro(saldo.vrpendente) - dinheiro(movimento.vrcashback), Decimal("0"))
-        saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) + dinheiro(movimento.vrcashback)
+        comprometido = dinheiro(db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(
+            CashbackMovimento.cashback_movimento_origem_id == movimento.cashback_movimento_id,
+            CashbackMovimento.tipomovimento == 'DEBITO',
+            CashbackMovimento.sitcashback.in_(['PENDENTE', 'UTILIZADO']),
+        ).scalar())
+        liberado = max(dinheiro(movimento.vrcashback) - comprometido, Decimal('0'))
+        saldo.vrpendente = max(dinheiro(saldo.vrpendente) - liberado, Decimal('0'))
+        saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) + liberado
     expirar = db.query(CashbackMovimento).filter(CashbackMovimento.cliente_id == cliente_id, CashbackMovimento.loja_id == loja_id, CashbackMovimento.tipomovimento == "CREDITO", CashbackMovimento.sitcashback == "DISPONIVEL", CashbackMovimento.dtvalidade <= agora).with_for_update().all()
     for credito in expirar:
         usado = dinheiro(db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(CashbackMovimento.cashback_movimento_origem_id == credito.cashback_movimento_id, CashbackMovimento.sitcashback.in_(["PENDENTE", "UTILIZADO"])).scalar())
@@ -98,6 +104,156 @@ def reservar_uso(db: Session, *, cliente_id: int, organizacao_id: int, loja_id: 
     usado = usar - restante
     saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) - usado
     return usado, debitos
+
+
+def reservar_reversao_cashback_produto(
+    db: Session, *, cliente_id: int, organizacao_id: int, loja_id: int,
+    venda_id: int, itvenda_id: int, valor,
+) -> list[CashbackMovimento]:
+    """Reserva crédito gerado antes do estorno; o chamador controla a transação."""
+    valor = dinheiro(valor)
+    if valor < 0:
+        raise ValueError('Valor de cashback inválido')
+    if valor == 0:
+        return []
+    marcador = f'REEMBOLSO_PRODUTO:{itvenda_id}'
+    saldo = obter_ou_criar_saldo(db, cliente_id, organizacao_id, loja_id, bloquear=True)
+    existentes = db.query(CashbackMovimento).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.observacao == marcador,
+        CashbackMovimento.tipomovimento == 'DEBITO',
+        CashbackMovimento.sitcashback.in_(['PENDENTE', 'UTILIZADO']),
+    ).with_for_update().all()
+    if existentes:
+        if sum((dinheiro(m.vrcashback) for m in existentes), Decimal('0')) != valor:
+            raise ValueError('Reserva de cashback inconsistente')
+        return existentes
+    creditos = db.query(CashbackMovimento).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.tipomovimento == 'CREDITO',
+        CashbackMovimento.sitcashback.in_(['PENDENTE', 'DISPONIVEL']),
+    ).order_by(CashbackMovimento.cashback_movimento_id).with_for_update().all()
+    agora = datetime.now()
+    creditos.sort(key=lambda c: (0 if c.sitcashback == 'PENDENTE' and c.venda_origem_id == venda_id else 1, c.cashback_movimento_id))
+    restante, reservas = valor, []
+    for credito in creditos:
+        pendente_original = credito.sitcashback == 'PENDENTE' and credito.venda_origem_id == venda_id
+        if not pendente_original and (credito.sitcashback != 'DISPONIVEL' or not credito.dtvalidade or credito.dtvalidade <= agora):
+            continue
+        comprometido = dinheiro(db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(
+            CashbackMovimento.cashback_movimento_origem_id == credito.cashback_movimento_id,
+            CashbackMovimento.tipomovimento == 'DEBITO',
+            CashbackMovimento.sitcashback.in_(['PENDENTE', 'UTILIZADO']),
+        ).scalar())
+        teto_saldo = dinheiro(saldo.vrpendente if pendente_original else saldo.vrdisponivel)
+        parte = min(restante, teto_saldo, max(dinheiro(credito.vrcashback) - comprometido, Decimal('0')))
+        if parte <= 0:
+            continue
+        movimento = CashbackMovimento(cliente_id=cliente_id, organizacao_id=organizacao_id, loja_id=loja_id,
+            cashback_movimento_origem_id=credito.cashback_movimento_id, tipomovimento='DEBITO',
+            sitcashback='PENDENTE', vrbase=0, vrcashback=parte,
+            descricao='Reserva de cashback para cancelamento de produto', observacao=marcador)
+        db.add(movimento)
+        reservas.append(movimento)
+        if pendente_original:
+            saldo.vrpendente = dinheiro(saldo.vrpendente) - parte
+        else:
+            saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) - parte
+        restante -= parte
+        if restante == 0:
+            break
+    if restante > 0:
+        raise ValueError('Saldo de cashback insuficiente para cancelar este produto')
+    db.flush()
+    return reservas
+
+
+def concluir_reversao_cashback_produto(
+    db: Session, *, cliente_id: int, organizacao_id: int, loja_id: int,
+    itvenda_id: int, confirmada: bool,
+) -> None:
+    """Confirma ou libera uma reserva, sem liberar crédito vencido."""
+    marcador = f'REEMBOLSO_PRODUTO:{itvenda_id}'
+    saldo = obter_ou_criar_saldo(db, cliente_id, organizacao_id, loja_id, bloquear=True)
+    reservas = db.query(CashbackMovimento).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.observacao == marcador,
+        CashbackMovimento.tipomovimento == 'DEBITO',
+        CashbackMovimento.sitcashback == 'PENDENTE',
+    ).with_for_update().all()
+    agora = datetime.now()
+    for reserva in reservas:
+        credito = db.query(CashbackMovimento).filter(
+            CashbackMovimento.cashback_movimento_id == reserva.cashback_movimento_origem_id,
+        ).with_for_update().first()
+        if not credito:
+            raise ValueError('Crédito de cashback da reserva não encontrado')
+        if confirmada:
+            reserva.sitcashback = 'UTILIZADO'
+            reserva.dtutilizacao = agora
+        else:
+            reserva.sitcashback = 'CANCELADO'
+            if credito.sitcashback == 'PENDENTE':
+                saldo.vrpendente = dinheiro(saldo.vrpendente) + dinheiro(reserva.vrcashback)
+            elif credito.sitcashback == 'DISPONIVEL' and credito.dtvalidade and credito.dtvalidade > agora:
+                saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) + dinheiro(reserva.vrcashback)
+    db.flush()
+
+
+def devolver_cashback_usado_produto(
+    db: Session, *, cliente_id: int, organizacao_id: int, loja_id: int,
+    venda_id: int, itvenda_id: int, valor,
+) -> CashbackMovimento | None:
+    """Cria um crédito disponível após o estorno, uma vez por produto."""
+    valor = dinheiro(valor)
+    if valor < 0:
+        raise ValueError('Valor de cashback inválido')
+    if valor == 0:
+        return None
+    marcador = f'REEMBOLSO_PRODUTO_USADO:{itvenda_id}'
+    saldo = obter_ou_criar_saldo(db, cliente_id, organizacao_id, loja_id, bloquear=True)
+    existente = db.query(CashbackMovimento).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.tipomovimento == 'CREDITO',
+        CashbackMovimento.observacao == marcador,
+    ).with_for_update().first()
+    if existente:
+        if dinheiro(existente.vrcashback) != valor:
+            raise ValueError('Devolução de cashback inconsistente')
+        return existente
+    utilizado = dinheiro(db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.venda_uso_id == venda_id,
+        CashbackMovimento.tipomovimento == 'DEBITO',
+        CashbackMovimento.sitcashback == 'UTILIZADO',
+    ).scalar())
+    devolvido = dinheiro(db.query(func.coalesce(func.sum(CashbackMovimento.vrcashback), 0)).filter(
+        CashbackMovimento.cliente_id == cliente_id,
+        CashbackMovimento.loja_id == loja_id,
+        CashbackMovimento.venda_uso_id == venda_id,
+        CashbackMovimento.tipomovimento == 'CREDITO',
+        CashbackMovimento.observacao.like('REEMBOLSO_PRODUTO_USADO:%'),
+    ).scalar())
+    if valor + devolvido > utilizado:
+        raise ValueError('Cashback utilizado na compra não confere')
+    config = db.query(CashbackConfig).filter(CashbackConfig.loja_id == loja_id).first()
+    dias = max(1, int(config.nrdiavalidade or 90)) if config else 90
+    agora = datetime.now()
+    credito = CashbackMovimento(
+        cliente_id=cliente_id, organizacao_id=organizacao_id, loja_id=loja_id,
+        venda_uso_id=venda_id, tipomovimento='CREDITO', sitcashback='DISPONIVEL', vrbase=0,
+        vrcashback=valor, descricao='Cashback devolvido por cancelamento de produto',
+        observacao=marcador, dtliberacao=agora, dtvalidade=agora + timedelta(days=dias),
+    )
+    db.add(credito)
+    saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) + valor
+    db.flush()
+    return credito
 
 
 def _chave_checkout(checkout):

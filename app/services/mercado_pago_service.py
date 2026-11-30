@@ -32,6 +32,10 @@ from app.services.mercado_pago_oauth_service import expira_em, renovar_tokens
 logger = logging.getLogger(__name__)
 
 
+class ReembolsoRecusadoDefinitivo(HTTPException):
+    """Recusa explícita que permite liberar a reserva local."""
+
+
 def pix_em_sandbox() -> bool:
     return APP_ENV not in {"production", "prod"} and MERCADO_PAGO_OAUTH_TEST_TOKEN
 
@@ -113,14 +117,24 @@ def _url_retorno(acao: str, external_reference: str) -> str | None:
     return f"{PUBLIC_CLIENT_BASE_URL}/?{parametros}"
 
 
-async def estornar_pagamento_mercado_pago(*, access_token: str, payment_id: str, venda_id: int) -> dict:
-    """Solicita estorno integral usando sempre a conta que recebeu a venda."""
-    chave = str(uuid.uuid5(uuid.NAMESPACE_URL, f"clubbar:estorno:{venda_id}:{payment_id}"))
+async def estornar_pagamento_mercado_pago(
+    *, access_token: str, payment_id: str, venda_id: int,
+    valor: Decimal | None = None, itvenda_id: int | None = None, tentativa: int = 1,
+) -> dict:
+    """Solicita um estorno integral ou de um item, com chave estável."""
+    if valor is not None and (itvenda_id is None or valor <= 0):
+        raise ValueError("Estorno parcial exige item e valor positivo")
+    chave_base = f"clubbar:estorno:{venda_id}:{payment_id}"
+    if valor is not None:
+        chave_base += f":item:{itvenda_id}:tentativa:{tentativa}"
+    chave = str(uuid.uuid5(uuid.NAMESPACE_URL, chave_base))
     try:
         async with httpx.AsyncClient(timeout=25) as cliente:
             resposta = await cliente.post(
                 f"{MERCADO_PAGO_API_BASE_URL}/v1/payments/{payment_id}/refunds",
-                headers={"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": chave},
+                headers={"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": chave,
+                         "X-Render-In-Process-Refunds": "true"},
+                **({"json": {"amount": float(valor)}} if valor is not None else {}),
             )
     except httpx.RequestError as erro:
         raise HTTPException(502, "Não foi possível confirmar o estorno no Mercado Pago; procure o suporte.") from erro
@@ -149,14 +163,47 @@ async def estornar_pagamento_mercado_pago(*, access_token: str, payment_id: str,
             mensagem, codigos, descricoes, codigo_seguro(resposta.headers.get("x-request-id")),
         )
         if "2031" in codigos or "2030" in codigos:
-            raise HTTPException(409, "O Mercado Pago informou saldo insuficiente para o estorno. O estabelecimento precisa verificar o saldo disponível.")
+            raise ReembolsoRecusadoDefinitivo(409, "O Mercado Pago informou saldo insuficiente para o estorno. O estabelecimento precisa verificar o saldo disponível.")
         raise HTTPException(409, "O Mercado Pago recusou o estorno. Procure o suporte para verificar o motivo.")
     try:
         resultado = resposta.json()
     except ValueError as erro:
         raise HTTPException(502, "Resposta de estorno inválida; procure o suporte.") from erro
+    if valor is not None:
+        from app.services.conciliacao_reembolso_parcial import reembolso_individual_confirmado
+        if str(resultado.get('status') or '').lower() == 'in_process':
+            verificacao = {**resultado, 'status': 'approved'}
+            if reembolso_individual_confirmado(verificacao, identificador=str(resultado.get('id') or ''),
+                                                pagamento_id=payment_id, valor=valor):
+                return resultado
+        if not reembolso_individual_confirmado(resultado, identificador=str(resultado.get('id') or ''),
+                                                 pagamento_id=payment_id, valor=valor):
+            raise HTTPException(503, 'O Mercado Pago retornou dados de reembolso inconsistentes; procure o suporte.')
     if str(resultado.get("status") or "").lower() != "approved":
         raise HTTPException(503, "O estorno ainda não foi confirmado pelo Mercado Pago; procure o suporte.")
+    return resultado
+
+
+async def consultar_reembolso_mercado_pago(*, access_token: str, payment_id: str, refund_id: str) -> dict:
+    """Consulta um estorno específico sem inferir pelo total de estornos da venda."""
+    if not str(payment_id).isdigit() or not str(refund_id).isdigit():
+        raise HTTPException(409, 'Identificador de reembolso inválido.')
+    try:
+        async with httpx.AsyncClient(timeout=25) as cliente:
+            resposta = await cliente.get(
+                f'{MERCADO_PAGO_API_BASE_URL}/v1/payments/{payment_id}/refunds/{refund_id}',
+                headers={'Authorization': f'Bearer {access_token}', 'X-Render-In-Process-Refunds': 'true'},
+            )
+    except httpx.RequestError as erro:
+        raise HTTPException(502, 'Não foi possível consultar o reembolso no Mercado Pago.') from erro
+    if resposta.status_code != 200:
+        raise HTTPException(502, 'Não foi possível confirmar o reembolso no Mercado Pago.')
+    try:
+        resultado = resposta.json()
+    except ValueError as erro:
+        raise HTTPException(502, 'Resposta de reembolso inválida.') from erro
+    if not isinstance(resultado, dict):
+        raise HTTPException(502, 'Resposta de reembolso inválida.')
     return resultado
 
 

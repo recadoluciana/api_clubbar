@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
 
 from app.core.security import get_usuario_logado
@@ -15,6 +15,7 @@ from app.models.itvenda import ItVenda
 from app.models.loja import Loja
 from app.models.pagvenda import PagVenda
 from app.models.venda import Venda
+from app.models.reembolso_produto import ReembolsoProduto
 from app.services.asaas_service import consultar_pagamento_asaas
 from app.services.asaas_split_service import obter_conta_asaas_da_loja
 from app.services.cashback_service import cancelar_cashback_da_venda
@@ -116,6 +117,12 @@ def _venda_em_processamento(
             detail="Esta venda não possui cancelamento aguardando reconciliação.",
         )
 
+    if inspect(db.get_bind()).has_table('reembolso_produto') and db.query(ReembolsoProduto).filter(
+        ReembolsoProduto.venda_id == venda_id,
+        ReembolsoProduto.situacao == 'SOLICITADO',
+    ).first():
+        raise HTTPException(409, 'Esta venda possui cancelamento individual; use a conciliação do produto.')
+
     # A compra é cancelada por transação. Não resolvemos manualmente uma venda
     # parcialmente alterada, pois não há como atribuir um estorno antigo a um
     # item específico com segurança.
@@ -128,6 +135,25 @@ def _venda_em_processamento(
             ),
         )
     return venda, itens, _pagamento_da_venda(db, venda_id)
+
+
+@router.post('/itens/{itvenda_id}/mercado-pago/concluir')
+async def concluir_produto_mercado_pago(
+    itvenda_id: int,
+    payload: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    organizacao_id = _organizacao_administradora(payload)
+    resultado = (db.query(ItVenda, Venda, ReembolsoProduto)
+        .join(Venda, Venda.venda_id == ItVenda.venda_id)
+        .join(ReembolsoProduto, ReembolsoProduto.itvenda_id == ItVenda.itvenda_id)
+        .filter(ItVenda.itvenda_id == itvenda_id, Venda.organizacao_id == organizacao_id,
+                ReembolsoProduto.situacao == 'SOLICITADO').first())
+    if not resultado:
+        raise HTTPException(404, 'Cancelamento individual pendente não encontrado.')
+    _, venda, _ = resultado
+    from app.routers.entregas import cancelar_produto
+    return await cancelar_produto(itvenda_id, {'role': 'cliente', 'sub': str(venda.cliente_id)}, db)
 
 
 async def _consultar_estorno(db: Session, venda: Venda, pagamento: PagVenda) -> dict:
