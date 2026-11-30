@@ -5,14 +5,14 @@ from app.core.responses import datas_operacionais_no_fuso_local
 
 
 class DatasOperacionaisResponseTests(unittest.TestCase):
-    def test_converte_datas_automaticas_utc_para_horario_de_sao_paulo(self):
+    def test_preserva_datas_sem_fuso_gravadas_no_horario_de_sao_paulo(self):
         resposta = datas_operacionais_no_fuso_local({
             "dtcriacao": "2026-09-19T00:16:06",
             "dtaceite": datetime(2026, 9, 19, 0, 20, 0),
         })
 
-        self.assertEqual(resposta["dtcriacao"], "2026-09-18T21:16:06")
-        self.assertEqual(resposta["dtaceite"], "2026-09-18T21:20:00")
+        self.assertEqual(resposta["dtcriacao"], "2026-09-19T00:16:06")
+        self.assertEqual(resposta["dtaceite"], "2026-09-19T00:20:00")
 
     def test_nao_altera_datas_de_negocio_informadas_pelo_usuario(self):
         resposta = datas_operacionais_no_fuso_local({
@@ -28,7 +28,17 @@ class DatasOperacionaisResponseTests(unittest.TestCase):
             "itens": [{"dtultatu": "2026-09-19T01:00:00"}],
         })
 
-        self.assertEqual(resposta["itens"][0]["dtultatu"], "2026-09-18T22:00:00")
+        self.assertEqual(resposta["itens"][0]["dtultatu"], "2026-09-19T01:00:00")
+
+    def test_converte_instantes_utc_e_preserva_fuso_nos_prazos(self):
+        resposta = datas_operacionais_no_fuso_local({
+            'dtretirada': '2026-11-29T23:32:05Z',
+            'data_expiracao': '2026-11-30T17:45:00-03:00',
+            'dtexpiracao': '2026-11-30T20:45:00Z',
+        })
+        self.assertEqual(resposta['dtretirada'], '2026-11-29T20:32:05')
+        self.assertEqual(resposta['data_expiracao'], '2026-11-30T17:45:00-03:00')
+        self.assertEqual(resposta['dtexpiracao'], '2026-11-30T17:45:00-03:00')
 
 
 if __name__ == "__main__":

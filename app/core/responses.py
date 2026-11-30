@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from fastapi.responses import JSONResponse
@@ -6,9 +6,8 @@ from fastapi.responses import JSONResponse
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
-# Datas operacionais são gravadas pelo MySQL/Railway em UTC. Datas de negócio,
-# como início de evento e período de vendas, não entram nesta lista porque são
-# informadas diretamente no horário local pelo usuário.
+# Datas sem offset geradas pela API e pela sessão MySQL são horários civis de
+# Brasília. Datas com offset explícito devem ser convertidas para esse fuso.
 _CAMPOS_DATA_OPERACIONAL = {
     "criado_em",
     "atualizado_em",
@@ -44,7 +43,7 @@ _CAMPOS_DATA_OPERACIONAL = {
 }
 
 
-def _data_local_sem_fuso(valor: Any) -> Any:
+def _data_local_sem_fuso(valor: Any, *, manter_fuso: bool = False) -> Any:
     if isinstance(valor, datetime):
         data = valor
     elif isinstance(valor, str):
@@ -56,8 +55,10 @@ def _data_local_sem_fuso(valor: Any) -> Any:
         return valor
 
     if data.tzinfo is None:
-        data = data.replace(tzinfo=timezone.utc)
-    local = data.astimezone(FUSO_BRASIL).replace(tzinfo=None)
+        data = data.replace(tzinfo=FUSO_BRASIL)
+    local = data.astimezone(FUSO_BRASIL)
+    if not manter_fuso:
+        local = local.replace(tzinfo=None)
     return local.isoformat(timespec="seconds")
 
 
@@ -72,7 +73,11 @@ def datas_operacionais_no_fuso_local(conteudo: Any) -> Any:
     convertido = {}
     for chave, valor in conteudo.items():
         if str(chave).lower() in _CAMPOS_DATA_OPERACIONAL and valor is not None:
-            convertido[chave] = _data_local_sem_fuso(valor)
+            # Algumas versões do app interpretam prazos sem offset como UTC.
+            # Sempre identificar o fuso dos prazos evita antecipar o vencimento.
+            convertido[chave] = _data_local_sem_fuso(
+                valor, manter_fuso=str(chave).lower() in {'data_expiracao', 'dtexpiracao'}
+            )
         else:
             convertido[chave] = datas_operacionais_no_fuso_local(valor)
     return convertido
