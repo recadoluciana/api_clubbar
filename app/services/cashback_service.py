@@ -13,6 +13,7 @@ from app.models.itvenda import ItVenda
 from app.models.produto import Produto
 from app.models.cardapio import CardapioItem
 from app.models.venda import Venda
+from app.services.rateio_reembolso import mensagem_saldo_insuficiente
 
 
 CENTAVOS = Decimal("0.01")
@@ -138,6 +139,7 @@ def reservar_reversao_cashback_produto(
     agora = datetime.now()
     creditos.sort(key=lambda c: (0 if c.sitcashback == 'PENDENTE' and c.venda_origem_id == venda_id else 1, c.cashback_movimento_id))
     restante, reservas = valor, []
+    necessario_disponivel = valor
     for credito in creditos:
         pendente_original = credito.sitcashback == 'PENDENTE' and credito.venda_origem_id == venda_id
         if not pendente_original and (credito.sitcashback != 'DISPONIVEL' or not credito.dtvalidade or credito.dtvalidade <= agora):
@@ -159,13 +161,14 @@ def reservar_reversao_cashback_produto(
         reservas.append(movimento)
         if pendente_original:
             saldo.vrpendente = dinheiro(saldo.vrpendente) - parte
+            necessario_disponivel -= parte
         else:
             saldo.vrdisponivel = dinheiro(saldo.vrdisponivel) - parte
         restante -= parte
         if restante == 0:
             break
     if restante > 0:
-        raise ValueError('Saldo de cashback insuficiente para cancelar este produto')
+        raise ValueError(mensagem_saldo_insuficiente(necessario_disponivel))
     db.flush()
     return reservas
 

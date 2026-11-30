@@ -18,7 +18,7 @@ def _db():
     venda = SimpleNamespace(venda_id=9, cliente_id=3, loja_id=4, sitvenda='PAGA', dtcriacao=datetime.now())
     pagamento = SimpleNamespace(sitpagvenda='PAGO', provedor='MERCADO_PAGO', idtransacaopagvenda='123', vrpagvenda=Decimal('8.00'))
     checkout = SimpleNamespace(vrcashbackusado=Decimal('2.00'))
-    credito = SimpleNamespace(vrcashback=Decimal('1.00'), sitcashback='PENDENTE')
+    credito = SimpleNamespace(cashback_movimento_id=12, vrcashback=Decimal('1.00'), sitcashback='PENDENTE')
     db = MagicMock()
     def query(*modelos):
         q = MagicMock()
@@ -32,7 +32,9 @@ def _db():
         elif modelos[0] is entregas.ItVenda:
             q.all.return_value = [item, outro]
         elif modelos[0] is entregas.CashbackSaldo:
-            q.first.return_value = SimpleNamespace(vrdisponivel=Decimal('0'))
+            q.first.return_value = SimpleNamespace(vrdisponivel=Decimal('0'), vrpendente=Decimal('1.00'))
+        elif modelos[0] is not entregas.CashbackMovimento:
+            q.scalar.return_value = 0
         else:
             q.first.return_value = credito
         return q

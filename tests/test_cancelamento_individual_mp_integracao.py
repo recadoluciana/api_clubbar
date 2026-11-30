@@ -215,6 +215,23 @@ def test_cashback_gerado_ja_gasto_sem_saldo_bloqueia_estorno(db, monkeypatch):
         _executar(db)
     assert erro.value.status_code == 409
     assert 'insuficiente' in erro.value.detail
+    assert 'R$ 0,70' in erro.value.detail
+    estorno.assert_not_awaited()
+
+
+def test_mensagem_considera_cashback_pendente_ja_comprometido(db, monkeypatch):
+    db.add(CashbackMovimento(cliente_id=3, loja_id=4, organizacao_id=1,
+                             cashback_movimento_origem_id=12, tipomovimento='DEBITO',
+                             sitcashback='PENDENTE', vrcashback=Decimal('0.60')))
+    saldo = db.query(CashbackSaldo).one()
+    saldo.vrpendente = Decimal('0.40')
+    saldo.vrdisponivel = Decimal('0.20')
+    db.commit()
+    estorno = AsyncMock()
+    monkeypatch.setattr(entregas, 'estornar_pagamento_mercado_pago', estorno)
+    with pytest.raises(HTTPException) as erro:
+        _executar(db)
+    assert 'R$ 0,30' in erro.value.detail
     estorno.assert_not_awaited()
 
 

@@ -2,6 +2,12 @@
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 
 
+def mensagem_saldo_insuficiente(valor_necessario: Decimal) -> str:
+    valor = f'{valor_necessario:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.')
+    return (f'Saldo de cashback insuficiente. Para cancelar este produto, '
+            f'é necessário ter R$ {valor} de cashback disponível.')
+
+
 def ratear_cashback_por_item(itens: list[tuple[int, Decimal]], cashback: Decimal) -> dict[int, Decimal]:
     """Distribui o cashback da venda proporcionalmente ao preço pago por item.
 
@@ -54,5 +60,6 @@ def validar_saldo_para_reverter_cashback_gerado(
     if any(not valor.is_finite() or valor < 0 for valor in valores):
         raise ValueError('Valores de cashback inválidos')
     reverter, disponivel, pendente = valores
-    if max(Decimal('0'), reverter - pendente) > disponivel:
-        raise ValueError('Saldo de cashback insuficiente para cancelar este produto')
+    necessario = max(Decimal('0'), reverter - pendente)
+    if necessario > disponivel:
+        raise ValueError(mensagem_saldo_insuficiente(necessario))
