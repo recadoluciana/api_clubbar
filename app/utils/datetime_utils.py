@@ -6,7 +6,10 @@ FUSO_BRASIL = ZoneInfo("America/Sao_Paulo")
 
 
 def inicio_dia_brasil_em_utc(data: date) -> datetime:
-    """Início do dia civil em Brasília, em UTC sem fuso como no banco."""
+    """Converte o início do dia de Brasília para integração que exige UTC.
+
+    Não usar para consultar datas civis de Brasília armazenadas no banco.
+    """
     return datetime.combine(data, time.min, tzinfo=FUSO_BRASIL).astimezone(
         timezone.utc
     ).replace(tzinfo=None)
