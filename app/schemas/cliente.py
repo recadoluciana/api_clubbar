@@ -32,7 +32,8 @@ class AlterarSenhaClienteRequest(BaseModel):
 
 
 class ExcluirContaClienteRequest(BaseModel):
-    senha_atual: str = Field(min_length=1, max_length=100)
+    primeiro_nome: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    senha_atual: Optional[str] = Field(default=None, min_length=1, max_length=100)
 
 
 class EsqueciSenhaRequest(BaseModel):

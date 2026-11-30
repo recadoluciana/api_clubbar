@@ -1,13 +1,18 @@
 import secrets
+import unicodedata
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy import select
+from datetime import datetime
 
 from app.database import get_db
 from app.models.carrinho import Carrinho
 from app.models.cliente import Cliente
 from app.models.clienteasaas import ClienteAsaas
+from app.models.venda import Venda
+from app.models.itvenda import ItVenda
 from app.schemas.cliente import (
     AlterarSenhaClienteRequest,
     ClienteEnderecoCobrancaUpdate,
@@ -208,13 +213,27 @@ def excluir_minha_conta(
         raise HTTPException(status_code=403, detail="Acesso permitido apenas para cliente")
 
     cliente_id = int(usuario.get("sub") or 0)
-    cliente = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).first()
+    cliente = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).with_for_update().first()
     if not cliente:
         raise HTTPException(status_code=404, detail="Cliente não encontrado")
     if cliente.sitcliente != "ATIVO":
         raise HTTPException(status_code=403, detail="Cliente inativo")
-    if not verificar_senha(payload.senha_atual, cliente.senhahashcli):
-        raise HTTPException(status_code=400, detail="A senha informada está incorreta.")
+    if payload.primeiro_nome is not None:
+        nome_informado = unicodedata.normalize('NFKC', payload.primeiro_nome).strip().casefold()
+        partes_nome = unicodedata.normalize('NFKC', cliente.nmcliente or '').split()
+        nome_cadastrado = partes_nome[0].casefold() if partes_nome else ''
+        if not nome_cadastrado or nome_informado != nome_cadastrado:
+            raise HTTPException(status_code=400, detail="O primeiro nome informado não corresponde ao cadastro.")
+    elif not payload.senha_atual or not verificar_senha(payload.senha_atual, cliente.senhahashcli):
+        # Mantém compatibilidade com as versões antigas já instaladas.
+        raise HTTPException(status_code=400, detail="A confirmação informada está incorreta.")
+
+    vendas_cliente = select(Venda.venda_id).where(Venda.cliente_id == cliente_id)
+    # Invalida os itens ainda não utilizados sem criar estorno financeiro.
+    db.query(ItVenda).filter(
+        ItVenda.venda_id.in_(vendas_cliente), ItVenda.sititvenda == 'ATIVO',
+        (ItVenda.identregaitvenda.is_(None)) | (ItVenda.identregaitvenda != 'SIM'),
+    ).update({ItVenda.sititvenda: 'CANCELADO', ItVenda.dtcancelamento: datetime.now()}, synchronize_session=False)
 
     # Itens pendentes não poderão ser reutilizados após o encerramento.
     db.query(Carrinho).filter(
