@@ -315,7 +315,7 @@ def listar_compras_produtos(
                 "liquido_estimado": float(liquido) if liquido is not None else None,
                 "dtcompra": iso_utc(row.dtcompra),
                 "retirado": retirado,
-                "dtretirada": row.dtentregaitvenda,
+                "dtretirada": iso_utc(row.dtentregaitvenda),
                 "responsavel_retirada": row.nmuserentregaitvenda or "",
                 "cortesia": Decimal(str(row.vrunititvenda or 0)) <= 0,
             }

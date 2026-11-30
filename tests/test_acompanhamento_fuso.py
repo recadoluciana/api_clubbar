@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.routers.acompanhamento_vendas import listar_compras_produtos, _estimar_liquido_produto
+from app.core.responses import ClubbarJSONResponse
+import json
 
 
 def test_estimativa_usa_comissao_historica_e_metodo_de_pagamento():
@@ -28,7 +30,7 @@ def test_compras_filtram_dias_e_informam_fuso_de_brasilia():
         nmcliente="Cliente", emailcliente="", produto_id=1, nmproduto="Água",
         urlfotoproduto=None, quantidade=1, qtitvenda=1, vrunititvenda=3, vrtaxaitvenda=Decimal('0.03'),
         dtcompra=datetime(2026, 11, 16, 0, 53, 57), identregaitvenda="NAO",
-        dtentregaitvenda=None, nmuserentregaitvenda=None,
+        dtentregaitvenda=datetime(2026, 11, 29, 20, 32, 5), nmuserentregaitvenda=None,
     )]
     with patch("app.routers.acompanhamento_vendas._validar_loja"):
         resultado = listar_compras_produtos(
@@ -44,6 +46,9 @@ def test_compras_filtram_dias_e_informam_fuso_de_brasilia():
     ]
     assert valores == [datetime(2026, 9, 1, 0), datetime(2026, 11, 16, 0)]
     assert resultado["itens"][0]["dtcompra"] == "2026-11-16T00:53:57-03:00"
+    assert resultado["itens"][0]["dtretirada"] == "2026-11-29T20:32:05-03:00"
+    resposta = json.loads(ClubbarJSONResponse(content=resultado).body)
+    assert resposta['itens'][0]['dtretirada'] == '2026-11-29T20:32:05'
     assert resultado["itens"][0]["valor_total"] == 3
     assert resultado["itens"][0]["valor_apos_comissao"] == 2.97
     query.offset.assert_called_once_with(0)
