@@ -40,7 +40,8 @@ class CampanhaIn(BaseModel):
     organizacao_id: int
     loja_id: int
     produto_id: int
-    tipo: str = Field(pattern="^(CORTESIA|PERCENTUAL|PACOTE|ROLETA)$")
+    tipo: str = Field(pattern="^(CORTESIA|PERCENTUAL|PACOTE|ROLETA|COMPRE_GANHE)$")
+    produto_brinde_id: int | None = Field(default=None, ge=1)
     nmcampanha: str = Field(min_length=2, max_length=120)
     dthrinicio: datetime
     dthrfim: datetime | None = None
@@ -61,6 +62,10 @@ class CampanhaIn(BaseModel):
     def periodo_valido(self):
         if self.dthrfim is not None and self.dthrfim <= self.dthrinicio:
             raise ValueError("O fim da campanha deve ser posterior ao início.")
+        if self.tipo == "COMPRE_GANHE" and self.produto_brinde_id is None:
+            raise ValueError("Selecione o produto oferecido como brinde.")
+        if self.tipo != "COMPRE_GANHE":
+            self.produto_brinde_id = None
         if self.tipo == "PACOTE":
             if self.qtitenspacote is None or self.vrpacote is None:
                 raise ValueError("Informe a quantidade e o preço da promoção em pacote.")
@@ -158,6 +163,7 @@ def _validar_nao_sobrepoe_campanha(
         "PERCENTUAL": "promoção percentual",
         "PACOTE": "promoção por quantidade",
         "ROLETA": "roleta",
+        "COMPRE_GANHE": "compre e ganhe",
     }
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
@@ -168,11 +174,12 @@ def _validar_nao_sobrepoe_campanha(
     )
 
 
-def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None, nmproduto: str | None = None) -> dict:
+def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None, nmproduto: str | None = None, nmproduto_brinde: str | None = None) -> dict:
     dados = {
         "campanha_id": int(item.beneficioprodutocampanha_id),
         "organizacao_id": int(item.organizacao_id), "loja_id": int(item.loja_id),
         "produto_id": int(item.produto_id), "tipo": item.tipo, "nmcampanha": item.nmcampanha,
+        "produto_brinde_id": int(item.produto_brinde_id) if item.produto_brinde_id is not None else None,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
         "validade_ticket_dias": item.validade_ticket_dias,
         "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
@@ -191,6 +198,8 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         dados["restantes"] = None if item.qtlimite is None else max(0, int(item.qtlimite) - resgates)
     if nmproduto is not None:
         dados["nmproduto"] = nmproduto
+    if nmproduto_brinde is not None:
+        dados["nmproduto_brinde"] = nmproduto_brinde
     return dados
 
 
@@ -325,6 +334,14 @@ def _validar_escopo(db: Session, dados: CampanhaIn, usuario: dict) -> None:
     if not loja or not produto:
         raise HTTPException(404, "Loja ou produto não encontrado.")
     validar_mutacao_loja(usuario, dados.organizacao_id, dados.loja_id)
+    if dados.tipo == "COMPRE_GANHE":
+        brinde = db.query(Produto).filter(
+            Produto.produto_id == dados.produto_brinde_id,
+            Produto.organizacao_id == dados.organizacao_id,
+            Produto.sitproduto == "ATIVO",
+        ).first()
+        if not brinde:
+            raise HTTPException(404, "Produto do brinde não encontrado ou inativo.")
 
 
 @router.get("/lojas/{loja_id}")
@@ -335,7 +352,9 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
         BeneficioProdutoCampanha.organizacao_id == organizacao_id,
         BeneficioProdutoCampanha.situacao == "ATIVA",
     ).order_by(BeneficioProdutoCampanha.dthrinicio.desc()).all()
-    produtos = {int(p.produto_id): p.nmproduto for p in db.query(Produto).filter(Produto.produto_id.in_([i.produto_id for i in itens] or [-1])).all()}
+    ids_produtos = {int(i.produto_id) for i in itens}
+    ids_produtos.update(int(i.produto_brinde_id) for i in itens if i.produto_brinde_id is not None)
+    produtos = {int(p.produto_id): p.nmproduto for p in db.query(Produto).filter(Produto.produto_id.in_(ids_produtos or {-1})).all()}
     return [
         _campanha_out(
             i,
@@ -349,6 +368,7 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
                 else _total_resgates_validos(db, int(i.beneficioprodutocampanha_id))
             ),
             nmproduto=produtos.get(int(i.produto_id), "Produto"),
+            nmproduto_brinde=produtos.get(int(i.produto_brinde_id), "Produto") if i.produto_brinde_id is not None else None,
         )
         for i in itens
     ]
@@ -367,6 +387,8 @@ def criar_campanha(dados: CampanhaIn, usuario: dict = Depends(get_usuario_logado
 def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     item = db.query(BeneficioProdutoCampanha).filter(BeneficioProdutoCampanha.beneficioprodutocampanha_id == campanha_id).first()
     if not item: raise HTTPException(404, "Campanha não encontrada.")
+    if item.organizacao_id != dados.organizacao_id or item.loja_id != dados.loja_id:
+        raise HTTPException(404, "Campanha não encontrada.")
     _validar_escopo(db, dados, usuario)
     _validar_nao_sobrepoe_campanha(
         db,

@@ -12,7 +12,8 @@ class BeneficioProdutoCampanha(Base):
     organizacao_id = Column(BigInteger, ForeignKey("organizacao.organizacao_id"), nullable=False, index=True)
     loja_id = Column(BigInteger, ForeignKey("loja.loja_id"), nullable=False, index=True)
     produto_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=False, index=True)
-    tipo = Column(String(20), nullable=False)  # CORTESIA | PERCENTUAL | PACOTE
+    produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
+    tipo = Column(String(20), nullable=False)  # CORTESIA | PERCENTUAL | PACOTE | ROLETA | COMPRE_GANHE
     nmcampanha = Column(String(120), nullable=False)
     dthrinicio = Column(DateTime, nullable=False)
     # Sem data de fim, a campanha permanece ativa até ser inativada pelo parceiro.

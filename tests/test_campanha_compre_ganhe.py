@@ -1,0 +1,76 @@
+from datetime import datetime
+from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy import BigInteger, create_engine
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session
+
+import main
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.loja import Loja
+from app.models.produto import Produto
+from app.routers import beneficios_produtos as router
+
+@compiles(BigInteger, 'sqlite')
+def _sqlite_bigint(_type, _compiler, **_kwargs):
+    return 'INTEGER'
+
+@pytest.fixture
+def db():
+    engine = create_engine('sqlite://')
+    for model in (Loja, Produto, BeneficioProdutoCampanha, BeneficioProdutoResgate):
+        model.__table__.create(engine)
+    with Session(engine) as session:
+        session.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181'))
+        session.add_all([
+            Produto(produto_id=1, organizacao_id=1, nmproduto='Heineken', sitproduto='ATIVO'),
+            Produto(produto_id=2, organizacao_id=1, nmproduto='Chaveiro', sitproduto='ATIVO'),
+            Produto(produto_id=3, organizacao_id=2, nmproduto='Outra organização', sitproduto='ATIVO'),
+            Produto(produto_id=4, organizacao_id=1, nmproduto='Inativo', sitproduto='INATIVO'),
+        ])
+        session.commit()
+        yield session
+    engine.dispose()
+
+def dados(**mudancas):
+    return dict(organizacao_id=1, loja_id=1, produto_id=1, tipo='COMPRE_GANHE',
+                nmcampanha='Compre e ganhe', dthrinicio=datetime(2025,1,1),
+                **mudancas)
+
+@pytest.mark.parametrize('brinde_id', [1, 2])
+def test_criar_listar_editar_e_nao_publicar_oferta(db, brinde_id):
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=brinde_id)), {}, db)
+        assert criada['produto_brinde_id'] == brinde_id
+        campanha_id = criada['campanha_id']
+        listado = router.listar_campanhas(1, 1, {}, db)
+        assert listado[0]['nmproduto_brinde'] == ('Heineken' if brinde_id == 1 else 'Chaveiro')
+        assert router.ofertas_ativas(1, None, None, db) == []
+        atualizada = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
+        assert atualizada['produto_brinde_id'] == 2
+
+@pytest.mark.parametrize('brinde_id', [3, 4, 999])
+def test_brinde_de_outra_organizacao_inativo_ou_inexistente(db, brinde_id):
+    with patch.object(router, 'validar_mutacao_loja'):
+        with pytest.raises(HTTPException) as erro:
+            router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=brinde_id)), {}, db)
+    assert erro.value.status_code == 404
+
+def test_brinde_obrigatorio_e_nao_aplica_a_outros_tipos():
+    with pytest.raises(ValidationError):
+        router.CampanhaIn(**dados())
+    outros = dict(organizacao_id=1, loja_id=1, produto_id=1, tipo='CORTESIA',
+                  nmcampanha='Cortesia', dthrinicio=datetime(2025,1,1), produto_brinde_id=2)
+    assert router.CampanhaIn(**outros).produto_brinde_id is None
+
+def test_nao_edita_campanha_em_outra_loja(db):
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=1)), {}, db)
+        outra = dict(organizacao_id=2, loja_id=2, produto_id=1, tipo='COMPRE_GANHE',
+                     nmcampanha='Teste', dthrinicio=datetime(2025,1,1), produto_brinde_id=1)
+        with pytest.raises(HTTPException) as erro:
+            router.editar_campanha(criada['campanha_id'], router.CampanhaIn(**outra), {}, db)
+        assert erro.value.status_code == 404
