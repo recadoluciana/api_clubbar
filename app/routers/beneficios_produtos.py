@@ -44,6 +44,7 @@ class CampanhaIn(BaseModel):
     nmcampanha: str = Field(min_length=2, max_length=120)
     dthrinicio: datetime
     dthrfim: datetime | None = None
+    mostrar_fim_cardapio: bool = True
     validade_ticket_dias: int | None = Field(default=None, ge=1, le=36500)
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
@@ -174,6 +175,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "produto_id": int(item.produto_id), "tipo": item.tipo, "nmcampanha": item.nmcampanha,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
         "validade_ticket_dias": item.validade_ticket_dias,
+        "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
         "status_periodo": _status_periodo(item),
         "qtitenspacote": int(item.qtitenspacote) if item.qtitenspacote else None,
@@ -374,6 +376,8 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
     valores = dados.model_dump()
     if "validade_ticket_dias" not in dados.model_fields_set:
         valores.pop("validade_ticket_dias", None)
+    if "mostrar_fim_cardapio" not in dados.model_fields_set:
+        valores.pop("mostrar_fim_cardapio", None)
     for chave, valor in valores.items(): setattr(item, chave, valor)
     db.commit(); db.refresh(item)
     return _campanha_out(item)
