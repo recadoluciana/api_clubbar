@@ -26,6 +26,7 @@ from app.services.cortesia_evento_service import (
     bloquear_evento_para_cortesia,
     validar_cortesia_unica_por_cpf,
     validar_titular_cortesia,
+    buscar_cortesia_existente,
 )
 from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
@@ -48,6 +49,20 @@ from app.services.taxa_processamento_ingresso import cotar_ingressos_mercado_pag
 
 router = APIRouter(prefix="/reservas-ingressos", tags=["Reservas de ingressos"])
 PIX_ASAAS_INGRESSOS_ATIVO = False
+
+
+@router.get('/eventos/{evento_id}/cortesia/status')
+def status_cortesia_evento(evento_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    try:
+        cliente_id = int(usuario.get('sub'))
+    except (TypeError, ValueError):
+        raise HTTPException(403, 'Cliente inválido.')
+    exigir_cliente_autenticado(usuario, cliente_id)
+    cliente = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).first()
+    if not cliente:
+        raise HTTPException(404, 'Cliente não encontrado.')
+    existente = buscar_cortesia_existente(db, evento_id=evento_id, cpf=cliente.nrcpfcliente or '', cliente_id=cliente_id)
+    return {'resgatada': existente is not None}
 
 
 def _eh_cortesia(db: Session, lotepreco_id: int) -> bool:
