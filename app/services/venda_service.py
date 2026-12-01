@@ -222,6 +222,26 @@ def adicionar_itens_produto_venda(
             if em_outra_venda:
                 raise HTTPException(409, "Este desconto já está vinculado a outra compra.")
 
+        produto_brinde_id = item.get("produto_brinde_id")
+        if produto_brinde_id is not None:
+            if not campanha_id or int(produto_brinde_id) <= 0 or Decimal(str(item.get("vrunitario") or 0)) <= 0:
+                raise HTTPException(409, "O conjunto promocional está inválido.")
+            for _ in range(quantidade_linhas):
+                grupo = str(uuid.uuid4())
+                for id_produto, id_cardapio, valor, taxa in (
+                    (produto_id, item.get("cardapioitem_id"), item.get("vrunitario"), item.get("vrtaxaitvenda")),
+                    (int(produto_brinde_id), None, 0, 0),
+                ):
+                    db.add(ItVenda(
+                        venda_id=venda_id, tipoitem="PRODUTO", produto_id=id_produto,
+                        cardapioitem_id=id_cardapio, beneficioprodutocampanha_id=campanha_id,
+                        grupo_compre_ganhe=grupo, qtitvenda=1, vrunititvenda=valor,
+                        dsobsitvenda=item.get("dsobsitcar"), identregaitvenda="NAO",
+                        qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=None,
+                        pctaxaitvenda=item.get("pctaxaitvenda"), vrtaxaitvenda=taxa,
+                    ))
+            continue
+
         if campanha and campanha.tipo == "PACOTE":
             fichas_por_pacote = int(campanha.qtitenspacote or 0)
             if fichas_por_pacote < 2:

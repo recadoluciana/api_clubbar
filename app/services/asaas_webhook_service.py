@@ -9,7 +9,7 @@ from app.core.config import ASAAS_WEBHOOK_TOKEN, PUBLIC_API_BASE_URL
 ASAAS_BASE_URL = os.getenv(
     "ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3"
 ).rstrip("/")
-_EVENTOS_PAGAMENTO = ["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"]
+_EVENTOS_PAGAMENTO = ["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "CHECKOUT_CREATED", "CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"]
 
 
 def _detalhe_erro(response: httpx.Response) -> str:

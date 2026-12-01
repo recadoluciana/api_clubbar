@@ -14,6 +14,7 @@ from app.core.permissoes_loja import validar_mutacao_loja
 from app.core.security import get_usuario_logado, get_usuario_opcional
 from app.database import get_db
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.loja import Loja
 from app.models.produto import Produto
 from app.models.carrinho import Carrinho
@@ -203,6 +204,13 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
     return dados
 
 
+def _total_reservas_compre_ganhe(db: Session, campanha_id: int) -> int:
+    return int(db.query(func.coalesce(func.sum(ReservaCompreGanhe.quantidade), 0)).filter(
+        ReservaCompreGanhe.campanha_id == campanha_id,
+        ReservaCompreGanhe.situacao.in_(("RESERVADA", "CONSUMIDA")),
+    ).scalar() or 0)
+
+
 def _total_resgates_validos(db: Session, campanha_id: int) -> int:
     """Conta somente benefícios que ainda podem ser usados ou já foram usados.
 
@@ -359,7 +367,9 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
         _campanha_out(
             i,
             resgates=(
-                _total_pacotes_vendidos(db, i)
+                _total_reservas_compre_ganhe(db, int(i.beneficioprodutocampanha_id))
+                if i.tipo == "COMPRE_GANHE"
+                else _total_pacotes_vendidos(db, i)
                 if i.tipo == "PACOTE"
                 else _total_unidades_promocionais(db, i)
                 if i.tipo == "PERCENTUAL"
@@ -410,6 +420,10 @@ def excluir_campanha(campanha_id: int, usuario: dict = Depends(get_usuario_logad
     item = db.query(BeneficioProdutoCampanha).filter(BeneficioProdutoCampanha.beneficioprodutocampanha_id == campanha_id).first()
     if not item: raise HTTPException(404, "Campanha não encontrada.")
     validar_mutacao_loja(usuario, int(item.organizacao_id), int(item.loja_id))
+    if item.tipo == "COMPRE_GANHE" and db.query(ReservaCompreGanhe.reserva_compre_ganhe_id).filter(ReservaCompreGanhe.campanha_id == campanha_id).first():
+        item.situacao = "INATIVA"
+        db.commit()
+        return
     if db.query(BeneficioProdutoResgate.beneficioprodutoresgate_id).filter(BeneficioProdutoResgate.campanha_id == campanha_id).first():
         item.situacao = "INATIVA"
         db.commit()
@@ -434,7 +448,7 @@ def ofertas_ativas(
     itens = db.query(BeneficioProdutoCampanha).filter(
         BeneficioProdutoCampanha.loja_id == loja_id,
         BeneficioProdutoCampanha.situacao == "ATIVA",
-        BeneficioProdutoCampanha.tipo.in_(("CORTESIA", "PERCENTUAL", "PACOTE", "ROLETA")),
+        BeneficioProdutoCampanha.tipo.in_(("CORTESIA", "PERCENTUAL", "PACOTE", "ROLETA", "COMPRE_GANHE")),
         BeneficioProdutoCampanha.dthrinicio <= agora,
         or_(
             BeneficioProdutoCampanha.dthrfim.is_(None),
@@ -443,8 +457,19 @@ def ofertas_ativas(
     ).all()
     retorno = []
     for item in itens:
+        brinde = None
+        if item.tipo == "COMPRE_GANHE":
+            brinde = db.query(Produto).filter(
+                Produto.produto_id == item.produto_brinde_id,
+                Produto.organizacao_id == item.organizacao_id,
+                Produto.sitproduto == "ATIVO",
+            ).first()
+            if not brinde:
+                continue
         usados = (
-            _total_pacotes_vendidos(db, item)
+            _total_reservas_compre_ganhe(db, int(item.beneficioprodutocampanha_id))
+            if item.tipo == "COMPRE_GANHE"
+            else _total_pacotes_vendidos(db, item)
             if item.tipo == "PACOTE"
             else _total_unidades_promocionais(db, item)
             if item.tipo == "PERCENTUAL"
@@ -470,7 +495,7 @@ def ofertas_ativas(
                 .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc()).first())
         if item.qtlimite is not None and usados >= item.qtlimite and not ja_resgatada and not resultado_roleta:
             continue
-        oferta = _campanha_out(item, resgates=usados)
+        oferta = _campanha_out(item, resgates=usados, nmproduto_brinde=brinde.nmproduto if brinde else None)
         if item.tipo == "CORTESIA":
             oferta["disponivel_para_cliente"] = not ja_resgatada
             oferta["cortesia_na_carteira"] = cortesia_pendente
