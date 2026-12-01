@@ -476,6 +476,8 @@ def enviar_ingressos_confirmados(
             titulo="Ingresso confirmado",
             subtitulo="Seu QR Code já está disponível.",
             conteudo_html=conteudo,
+            logo_personalizada=f"{url_api_publica()}/static/logo_coruja_clubbar.png",
+            largura_logo=150,
         ),
         anexos,
     )
