@@ -11,9 +11,10 @@ import app.models
 for module in pkgutil.iter_modules(app.models.__path__):
     importlib.import_module(f'app.models.{module.name}')
 
-from app.services.cortesia_evento_service import validar_cortesia_unica_por_cpf, validar_titular_cortesia
+from app.services.cortesia_evento_service import validar_cortesia_unica_por_cpf, validar_titular_cortesia, buscar_cortesia_existente
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from app.routers import reservas_ingressos
 
 
 @pytest.fixture
@@ -65,6 +66,24 @@ def test_cliente_que_ja_resgatou_nao_resgata_com_outro_cpf(db):
     with pytest.raises(HTTPException) as erro:
         validar_cortesia_unica_por_cpf(db, evento_id=10, cpf='52998224725', cliente_id=1)
     assert erro.value.status_code == 409
+
+
+def test_consulta_usa_mesma_regra_do_resgate(db):
+    assert buscar_cortesia_existente(db, evento_id=10, cpf='123.456.789-09', cliente_id=1)
+    assert buscar_cortesia_existente(db, evento_id=10, cpf='', cliente_id=1)
+    assert buscar_cortesia_existente(db, evento_id=10, cpf='', cliente_id=2) is None
+    assert buscar_cortesia_existente(db, evento_id=11, cpf='12345678909', cliente_id=1) is None
+
+
+def test_status_exige_cliente_e_nao_revela_dados_de_terceiros(monkeypatch):
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(nrcpfcliente='12345678909')
+    buscar = MagicMock(return_value=object())
+    monkeypatch.setattr(reservas_ingressos, 'buscar_cortesia_existente', buscar)
+    assert reservas_ingressos.status_cortesia_evento(10, {'role': 'cliente', 'sub': '1'}, db) == {'resgatada': True}
+    assert buscar.call_args.kwargs['cliente_id'] == 1
+    with pytest.raises(HTTPException):
+        reservas_ingressos.status_cortesia_evento(10, {'role': 'usuario', 'sub': '1'}, db)
 
 
 @pytest.mark.parametrize('nome,cpf', [('Outra Pessoa', '12345678909'), ('Maria Silva', '52998224725')])

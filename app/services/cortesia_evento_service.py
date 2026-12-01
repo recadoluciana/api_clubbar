@@ -33,15 +33,17 @@ def bloquear_evento_para_cortesia(db: Session, evento_id: int) -> None:
     ).with_for_update().first()
 
 
-def validar_cortesia_unica_por_cpf(
+def buscar_cortesia_existente(
     db: Session,
     *,
     evento_id: int,
     cpf: str,
     ignorar_itvenda_id: int | None = None,
     cliente_id: int | None = None,
-) -> None:
-    """Impede mais de uma cortesia ativa e resgatada por CPF no evento."""
+    bloquear: bool = False,
+):
+    """Consulta a mesma regra usada para bloquear um novo resgate."""
+    cpf_normalizado = re.sub(r"\D", "", cpf or "")
     query = (
         db.query(ItVenda.itvenda_id, Cliente.nmcliente)
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
@@ -50,7 +52,7 @@ def validar_cortesia_unica_por_cpf(
         .filter(
             EventoLote.evento_id == evento_id,
             or_(
-                func.replace(func.replace(func.replace(ItVenda.cpfparticipante, ".", ""), "-", ""), " ", "") == re.sub(r"\D", "", cpf),
+                func.replace(func.replace(func.replace(ItVenda.cpfparticipante, ".", ""), "-", ""), " ", "") == cpf_normalizado if cpf_normalizado else False,
                 Venda.cliente_id == cliente_id if cliente_id is not None else False,
             ),
             ItVenda.tipoitem == "INGRESSO",
@@ -61,8 +63,15 @@ def validar_cortesia_unica_por_cpf(
     )
     if ignorar_itvenda_id is not None:
         query = query.filter(ItVenda.itvenda_id != ignorar_itvenda_id)
+    return (query.with_for_update() if bloquear else query).first()
+
+
+def validar_cortesia_unica_por_cpf(db: Session, *, evento_id: int, cpf: str,
+                                    ignorar_itvenda_id: int | None = None,
+                                    cliente_id: int | None = None) -> None:
     # Leitura atual sob o lock do evento, inclusive em REPEATABLE READ.
-    ingresso = query.with_for_update().first()
+    ingresso = buscar_cortesia_existente(db, evento_id=evento_id, cpf=cpf,
+        ignorar_itvenda_id=ignorar_itvenda_id, cliente_id=cliente_id, bloquear=True)
     if ingresso:
         nome = (ingresso.nmcliente or '').strip().split()
         identificacao = nome[0] if nome else None
