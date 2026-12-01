@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 import re
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.evento import Evento
@@ -8,6 +8,22 @@ from app.models.eventolote import EventoLote
 from app.models.itvenda import ItVenda
 from app.models.venda import Venda
 from app.models.cliente import Cliente
+from app.utils.documento import validar_cpf_responsavel
+
+
+def validar_titular_cortesia(db: Session, *, cliente_id: int, nome: str, cpf: str) -> None:
+    cliente = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).with_for_update().first()
+    if not cliente:
+        raise HTTPException(404, 'Cliente não encontrado.')
+    try:
+        cpf_cadastro = validar_cpf_responsavel(cliente.nrcpfcliente or '')
+    except ValueError:
+        raise HTTPException(422, 'Cadastre um CPF válido em seus dados pessoais para resgatar a cortesia.')
+    nome_cadastro = ' '.join((cliente.nmcliente or '').split())
+    if len(nome_cadastro) < 3:
+        raise HTTPException(422, 'Complete seu nome nos dados pessoais para resgatar a cortesia.')
+    if re.sub(r'\D', '', cpf or '') != cpf_cadastro or ' '.join((nome or '').split()).casefold() != nome_cadastro.casefold():
+        raise HTTPException(422, 'A cortesia só pode ser resgatada no nome e CPF do cliente logado.')
 
 
 def bloquear_evento_para_cortesia(db: Session, evento_id: int) -> None:
@@ -23,6 +39,7 @@ def validar_cortesia_unica_por_cpf(
     evento_id: int,
     cpf: str,
     ignorar_itvenda_id: int | None = None,
+    cliente_id: int | None = None,
 ) -> None:
     """Impede mais de uma cortesia ativa e resgatada por CPF no evento."""
     query = (
@@ -32,8 +49,10 @@ def validar_cortesia_unica_por_cpf(
         .join(EventoLote, EventoLote.lote_id == ItVenda.lote_id)
         .filter(
             EventoLote.evento_id == evento_id,
-            func.replace(func.replace(func.replace(ItVenda.cpfparticipante, ".", ""), "-", ""), " ", "")
-            == re.sub(r"\D", "", cpf),
+            or_(
+                func.replace(func.replace(func.replace(ItVenda.cpfparticipante, ".", ""), "-", ""), " ", "") == re.sub(r"\D", "", cpf),
+                Venda.cliente_id == cliente_id if cliente_id is not None else False,
+            ),
             ItVenda.tipoitem == "INGRESSO",
             ItVenda.sititvenda.in_(["ATIVO", "CANCELAMENTO_SOLICITADO"]),
             Venda.sitvenda == "PAGA",

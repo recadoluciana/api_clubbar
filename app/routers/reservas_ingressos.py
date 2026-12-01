@@ -25,6 +25,7 @@ from app.services.notificacao_ingressos_service import enviar_ingressos_confirma
 from app.services.cortesia_evento_service import (
     bloquear_evento_para_cortesia,
     validar_cortesia_unica_por_cpf,
+    validar_titular_cortesia,
 )
 from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
@@ -487,7 +488,8 @@ def salvar_participante_individual(reserva_id: int, payload: ParticipanteReserva
         raise HTTPException(422, "Selecione um benefício válido para esta modalidade")
     if Decimal(str(reserva.vrtotal or 0)) == 0:
         bloquear_evento_para_cortesia(db, reserva.evento_id)
-        validar_cortesia_unica_por_cpf(db, evento_id=reserva.evento_id, cpf=payload.cpf)
+        validar_titular_cortesia(db, cliente_id=reserva.cliente_id, nome=nome, cpf=payload.cpf)
+        validar_cortesia_unica_por_cpf(db, evento_id=reserva.evento_id, cpf=payload.cpf, cliente_id=reserva.cliente_id)
     beneficio = beneficios.get(payload.beneficio_id)
     participante = db.query(ReservaIngressoParticipante).filter(
         ReservaIngressoParticipante.reserva_ingresso_id == reserva_id,
@@ -523,13 +525,26 @@ def informar_participantes(reserva_id: int, payload: ParticipantesReservaUpdate,
     cpfs = [p.cpf for p in payload.participantes]
     if len(set(cpfs)) != len(cpfs):
         raise HTTPException(422, "Cada participante deve possuir um CPF distinto")
-    if Decimal(str(reserva.vrtotal or 0)) == 0:
+    cortesias = []
+    indice = 0
+    for item in reservas_grupo:
+        participantes_item = payload.participantes[indice:indice + item.qtreservada]
+        if Decimal(str(item.vrtotal or 0)) == 0:
+            cortesias.extend(participantes_item)
+        indice += item.qtreservada
+    if cortesias:
+        if len(cortesias) != 1:
+            raise HTTPException(422, 'Cada cliente pode resgatar apenas uma cortesia por evento.')
+        if any(Decimal(str(item.vrtotal or 0)) > 0 for item in reservas_grupo):
+            raise HTTPException(422, 'Resgate a cortesia separadamente dos ingressos pagos.')
         bloquear_evento_para_cortesia(db, reserva.evento_id)
-        for cpf in cpfs:
+        for participante in cortesias:
+            validar_titular_cortesia(db, cliente_id=reserva.cliente_id, nome=participante.nome, cpf=participante.cpf)
             validar_cortesia_unica_por_cpf(
                 db,
                 evento_id=reserva.evento_id,
-                cpf=cpf,
+                cpf=participante.cpf,
+                cliente_id=reserva.cliente_id,
             )
     db.query(ReservaIngressoParticipante).filter(ReservaIngressoParticipante.reserva_ingresso_id.in_([r.reserva_ingresso_id for r in reservas_grupo])).delete(synchronize_session=False)
     posicao = 0
@@ -623,6 +638,8 @@ def _reserva_para_pagamento(db: Session, reserva_id: int, cliente_id: int) -> Re
         if reserva.sitreserva != "CONFIRMADA":
             reserva.sitreserva = "EXPIRADA"
         raise HTTPException(409, "A reserva não está disponível para pagamento")
+    if any(Decimal(str(item.vrtotal or 0)) == 0 for item in _grupo(db, reserva)):
+        raise HTTPException(422, "Resgate a cortesia separadamente dos ingressos pagos.")
     return reserva
 
 

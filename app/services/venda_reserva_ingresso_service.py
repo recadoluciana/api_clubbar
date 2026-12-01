@@ -16,7 +16,7 @@ from app.models.venda import Venda
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.services.venda_service import gerar_token_qr
 from app.services.taxa_processamento_ingresso import distribuir_processamento
-from app.services.cortesia_evento_service import bloquear_evento_para_cortesia, validar_cortesia_unica_por_cpf
+from app.services.cortesia_evento_service import bloquear_evento_para_cortesia, validar_cortesia_unica_por_cpf, validar_titular_cortesia
 
 
 def _grupo(db: Session, reserva: ReservaIngresso) -> list[ReservaIngresso]:
@@ -168,12 +168,16 @@ def finalizar_reserva_gratuita(db: Session, *, reserva_id: int) -> dict:
     ).all()
     if len(participantes) != sum(item.qtreservada for item in grupo):
         raise HTTPException(409, "Participantes da reserva estão incompletos")
+    if len(participantes) != 1:
+        raise HTTPException(422, "Cada cliente pode resgatar apenas uma cortesia por evento.")
     bloquear_evento_para_cortesia(db, reserva.evento_id)
     for participante in participantes:
+        validar_titular_cortesia(db, cliente_id=reserva.cliente_id, nome=participante.nmparticipante, cpf=participante.cpfparticipante)
         validar_cortesia_unica_por_cpf(
             db,
             evento_id=reserva.evento_id,
             cpf=participante.cpfparticipante,
+            cliente_id=reserva.cliente_id,
         )
     lotes = {
         item.lote_id: db.query(EventoLote).filter(

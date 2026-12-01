@@ -11,7 +11,9 @@ import app.models
 for module in pkgutil.iter_modules(app.models.__path__):
     importlib.import_module(f'app.models.{module.name}')
 
-from app.services.cortesia_evento_service import validar_cortesia_unica_por_cpf
+from app.services.cortesia_evento_service import validar_cortesia_unica_por_cpf, validar_titular_cortesia
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 
 @pytest.fixture
@@ -57,3 +59,26 @@ def test_cancelamento_pendente_ainda_impede_novo_resgate(db):
     db.execute(text("UPDATE itvenda SET sititvenda='CANCELAMENTO_SOLICITADO' WHERE itvenda_id=1"))
     with pytest.raises(HTTPException):
         validar_cortesia_unica_por_cpf(db, evento_id=10, cpf='12345678909')
+
+
+def test_cliente_que_ja_resgatou_nao_resgata_com_outro_cpf(db):
+    with pytest.raises(HTTPException) as erro:
+        validar_cortesia_unica_por_cpf(db, evento_id=10, cpf='52998224725', cliente_id=1)
+    assert erro.value.status_code == 409
+
+
+@pytest.mark.parametrize('nome,cpf', [('Outra Pessoa', '12345678909'), ('Maria Silva', '52998224725')])
+def test_cortesia_rejeita_nome_ou_cpf_de_outra_pessoa(nome, cpf):
+    db = MagicMock()
+    db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = SimpleNamespace(nmcliente='Maria Silva', nrcpfcliente='123.456.789-09')
+    with pytest.raises(HTTPException) as erro:
+        validar_titular_cortesia(db, cliente_id=1, nome=nome, cpf=cpf)
+    assert erro.value.status_code == 422
+
+
+def test_titular_exige_cpf_cadastrado_valido():
+    db = MagicMock()
+    db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = SimpleNamespace(nmcliente='Maria Silva', nrcpfcliente=None)
+    with pytest.raises(HTTPException) as erro:
+        validar_titular_cortesia(db, cliente_id=1, nome='Maria Silva', cpf='12345678909')
+    assert 'dados pessoais' in erro.value.detail
