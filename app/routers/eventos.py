@@ -434,6 +434,37 @@ def listar_eventos_do_dia_para_ticketman(
     return [_resumo_leitor_ingressos(db, evento, loja) for evento, loja in eventos]
 
 
+@router.get("/leitor-ingressos/proximos")
+def listar_proximos_eventos_para_ticketman(
+    payload: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    """Eventos futuros e em andamento do estabelecimento do Ticketman."""
+    usuario = _ticketman_logado(db, payload)
+    agora = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+    fim_atracao = (
+        db.query(func.max(EventoAtracao.dtfimatracao))
+        .filter(EventoAtracao.evento_id == Evento.evento_id)
+        .correlate(Evento)
+        .scalar_subquery()
+    )
+    eventos = (
+        db.query(Evento, Loja)
+        .join(Loja, Loja.loja_id == Evento.loja_id)
+        .filter(Evento.loja_id == usuario.loja_id, Evento.statusevento == "ATIVO")
+        .filter(or_(
+            Evento.dtinicioevento >= agora,
+            Evento.dtfimevento > agora,
+            and_(Evento.dtfimevento.is_(None), fim_atracao.is_not(None), fim_atracao > agora),
+            and_(Evento.dtfimevento.is_(None), fim_atracao.is_(None),
+                 Evento.dtinicioevento >= agora - timedelta(hours=6)),
+        ))
+        .order_by(Evento.dtinicioevento.asc())
+        .all()
+    )
+    return [_resumo_leitor_ingressos(db, evento, loja) for evento, loja in eventos]
+
+
 @router.get("/{evento_id}/leitor-ingressos/resumo")
 def resumo_evento_para_ticketman(
     evento_id: int,

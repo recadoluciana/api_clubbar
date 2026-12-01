@@ -547,12 +547,7 @@ def _fim_efetivo_evento(db: Session, evento: Evento | None) -> datetime | None:
 
 
 def _validar_data_do_ingresso(db: Session, evento: Evento | None, item: ItVenda) -> None:
-    """Garante que o ingresso seja validado durante a realização do evento.
-
-    Eventos iniciados à noite podem terminar após meia-noite. Por isso, além
-    do próprio dia de início, a validação permanece liberada até o término
-    efetivo configurado do evento (ou o término estimado quando necessário).
-    """
+    """Permite a entrada de três horas antes até o término efetivo do evento."""
     if (item.tipoitem or "").upper() != "INGRESSO" or not evento:
         return
     if not evento.dtinicioevento:
@@ -566,21 +561,17 @@ def _validar_data_do_ingresso(db: Session, evento: Evento | None, item: ItVenda)
             detail="Este ingresso pertence a um evento já encerrado e não pode mais ser utilizado.",
         )
 
-    # Mantém a operação normal no próprio dia do evento e, se ele avançar
-    # pela madrugada, continua aceitando até o horário de encerramento.
-    if agora.date() == evento.dtinicioevento.date():
-        return
-    if agora > evento.dtinicioevento and (
-        fim_evento is None or agora < fim_evento
-    ):
+    abertura = evento.dtinicioevento - timedelta(hours=3)
+    if agora >= abertura:
         return
 
     data_formatada = evento.dtinicioevento.strftime("%d/%m/%Y às %H:%M")
+    abertura_formatada = abertura.strftime("%d/%m/%Y às %H:%M")
     raise HTTPException(
         status_code=409,
         detail=(
             "Este ingresso é válido para o evento em "
-            f"{data_formatada}. A validação só pode ocorrer na data do evento."
+            f"{data_formatada}. A validação estará disponível a partir de {abertura_formatada}."
         ),
     )
 
