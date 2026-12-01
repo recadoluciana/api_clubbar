@@ -28,6 +28,7 @@ def preparar(monkeypatch, gratuito=False):
     monkeypatch.setattr(router, 'beneficios_validos_para_reserva', lambda *args: {})
     monkeypatch.setattr(router, 'bloquear_evento_para_cortesia', MagicMock())
     monkeypatch.setattr(router, 'validar_cortesia_unica_por_cpf', MagicMock())
+    monkeypatch.setattr(router, 'validar_titular_cortesia', MagicMock())
     monkeypatch.setattr(router, 'finalizar_reserva_gratuita', MagicMock())
     return db, reserva, consulta_participante
 

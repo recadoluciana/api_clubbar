@@ -66,6 +66,7 @@ def test_resgate_apos_exclusao_emite_apenas_ingresso_ativo(monkeypatch):
         monkeypatch.setattr(svc, 'gerar_token_qr', lambda: 'token')
         monkeypatch.setattr(svc, 'bloquear_evento_para_cortesia', MagicMock())
         monkeypatch.setattr(svc, 'validar_cortesia_unica_por_cpf', MagicMock())
+        monkeypatch.setattr(svc, 'validar_titular_cortesia', MagicMock())
 
         resultado = svc.finalizar_reserva_gratuita(db, reserva_id=1)
 
