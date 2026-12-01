@@ -25,6 +25,8 @@ from app.models.cliente import Cliente
 from app.models.cobrancaimplantacao import CobrancaImplantacao
 from app.services.implantacao_service import reconciliar_cobranca_implantacao
 from app.services.asaas_service import buscar_customer_asaas
+from app.services.compre_ganhe_reserva_service import liberar_reserva
+from app.services.cashback_service import cancelar_uso_pendente
 from app.services.asaas_split_service import obter_conta_asaas_da_loja
 from app.services.venda_reserva_ingresso_service import finalizar_reserva_paga
 from app.services.notificacao_ingressos_service import enviar_ingressos_confirmados_da_venda
@@ -315,8 +317,31 @@ async def asaas_webhook(
 
         external_reference = referencia_registrada or external_reference
 
+        if evento in {"CHECKOUT_CREATED", "CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"} and carrinho_id is not None and reserva_ingresso_id is None:
+            registro_checkout = db.query(CheckoutAsaas).filter(
+                CheckoutAsaas.checkout_asaas_id == registro_checkout.checkout_asaas_id
+            ).with_for_update().first()
+            if not registro_checkout:
+                raise HTTPException(404, "Checkout não encontrado")
+            id_recebido = str(checkout.get("id") or "").strip()
+            id_registrado = str(registro_checkout.checkout_id or "").strip()
+            em_criacao = str(registro_checkout.status or "").upper() == "CREATING"
+            if not id_recebido or (id_registrado != id_recebido and not (em_criacao and external_reference)):
+                raise HTTPException(409, "Identificação do checkout divergente")
+            if em_criacao:
+                registro_checkout.checkout_id = id_recebido
+                if evento == "CHECKOUT_CREATED":
+                    registro_checkout.status = "ACTIVE"
+            if evento in {"CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"} and not registro_checkout.venda_id:
+                registro_checkout.status = "CANCELLED" if evento == "CHECKOUT_CANCELED" else "EXPIRED"
+                cancelar_uso_pendente(db, registro_checkout)
+                liberar_reserva(db, referencia=external_reference)
+            db.commit()
+            return {"ok": True, "event": evento, "status": registro_checkout.status}
+
         pix_direto = bool(
             registro_checkout.payment_id or registro_checkout.pix_qr_code_id
+            or str(registro_checkout.status or '').upper() == 'CREATING_PIX'
         )
         if not evento_confirma_pagamento_asaas(
             evento,

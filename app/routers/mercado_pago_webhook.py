@@ -18,6 +18,7 @@ from app.services.mercado_pago_service import buscar_pagamento_por_id, obter_tok
 from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
 from app.services.reserva_mercado_pago_service import confirmar_pagamento_reserva_mp
 from app.services.cashback_service import cancelar_uso_pendente
+from app.services.compre_ganhe_reserva_service import liberar_reserva
 from app.routers.pagamentos import _notificar_confirmacao_mercado_pago
 
 
@@ -140,6 +141,7 @@ async def receber_webhook_mercado_pago(request: Request):
             checkout.payment_id = payment_id
             checkout.status = status_pagamento.upper()
             cancelar_uso_pendente(db, checkout)
+            liberar_reserva(db, referencia=checkout.external_reference)
             db.commit()
             return {'ok': True, 'status': checkout.status}
         if status_pagamento != 'approved':

@@ -12,6 +12,7 @@ import main
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
 from app.models.loja import Loja
 from app.models.produto import Produto
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.routers import beneficios_produtos as router
 
 @compiles(BigInteger, 'sqlite')
@@ -21,7 +22,7 @@ def _sqlite_bigint(_type, _compiler, **_kwargs):
 @pytest.fixture
 def db():
     engine = create_engine('sqlite://')
-    for model in (Loja, Produto, BeneficioProdutoCampanha, BeneficioProdutoResgate):
+    for model in (Loja, Produto, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181'))
@@ -41,14 +42,16 @@ def dados(**mudancas):
                 **mudancas)
 
 @pytest.mark.parametrize('brinde_id', [1, 2])
-def test_criar_listar_editar_e_nao_publicar_oferta(db, brinde_id):
+def test_criar_listar_editar_e_exibir_oferta(db, brinde_id):
     with patch.object(router, 'validar_mutacao_loja'):
         criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=brinde_id)), {}, db)
         assert criada['produto_brinde_id'] == brinde_id
         campanha_id = criada['campanha_id']
         listado = router.listar_campanhas(1, 1, {}, db)
         assert listado[0]['nmproduto_brinde'] == ('Heineken' if brinde_id == 1 else 'Chaveiro')
-        assert router.ofertas_ativas(1, None, None, db) == []
+        ofertas = router.ofertas_ativas(1, None, None, db)
+        assert ofertas[0]["produto_brinde_id"] == brinde_id
+        assert ofertas[0]["nmproduto_brinde"] == ("Heineken" if brinde_id == 1 else "Chaveiro")
         atualizada = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
         assert atualizada['produto_brinde_id'] == 2
 

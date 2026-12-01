@@ -14,6 +14,7 @@ from app.models.cardapio import (
     CardapioVersaoCategoria,
 )
 from app.models.beneficio_produto import BeneficioProdutoCampanha
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.services.taxa_service import calcular_taxa_ingresso_unitaria
 from decimal import Decimal
 from app.utils.datetime_utils import FUSO_BRASIL
@@ -34,6 +35,8 @@ def _preco_final(base, tipo, desconto, inicio, fim, agora):
 
 def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
     """Atualiza snapshots vencidos sem retirar itens quando o cardápio muda."""
+    if db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho.carrinho_id, situacao="RESERVADA").first():
+        return []
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
     itens = db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho.carrinho_id).all()
     alteracoes = []
@@ -276,10 +279,11 @@ def get_carrinho(
         cardapioitem_id = getattr(it, "cardapioitem_id", None)
         beneficio_resgate_id = getattr(it, "beneficioprodutoresgate_id", None)
         campanha_id = getattr(it, "beneficioprodutocampanha_id", None)
+        produto_brinde_id = getattr(it, "produto_brinde_id", None)
         campanha = campanhas.get(int(campanha_id)) if campanha_id else None
         chave = (
             int(it.produto_id), cardapioitem_id, observacao, vrprecoprod,
-            beneficio_resgate_id, campanha_id,
+            beneficio_resgate_id, campanha_id, produto_brinde_id,
         )
         if chave not in itens_agrupados:
             itens_agrupados[chave] = {
@@ -288,6 +292,7 @@ def get_carrinho(
                 "cardapioitem_id": cardapioitem_id,
                 "beneficio_resgate_id": beneficio_resgate_id,
                 "campanha_id": campanha_id,
+                "produto_brinde_id": produto_brinde_id,
                 "qtitenspacote": int(campanha.qtitenspacote)
                 if campanha and campanha.qtitenspacote is not None else None,
                 "vrpacote": float(campanha.vrpacote) if campanha and campanha.vrpacote is not None else None,

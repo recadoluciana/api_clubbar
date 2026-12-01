@@ -229,6 +229,8 @@ async def checkout_pix(payload: dict = Depends(get_usuario_logado), db: Session 
         raise HTTPException(400, "Carrinho vazio")
 
     itens_recalculados, _ = _recalcular_itens_carrinho(db, itens)
+    if any(item.get('produto_brinde_id') for item in itens_recalculados):
+        raise HTTPException(409, 'A promoção Compre e ganhe deve ser paga pelo aplicativo do cliente.')
     _, valor_total, valor_taxa = _montar_itens_asaas(itens_recalculados)
     carrinho_id = int(carrinho["carrinho_id"])
 

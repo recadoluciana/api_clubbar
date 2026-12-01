@@ -26,6 +26,7 @@ from app.services.venda_service import (
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.routers.pagamentos import _recalcular_itens_carrinho
 from app.services.cashback_service import confirmar_uso, gerar_cashback_venda
+from app.services.compre_ganhe_reserva_service import concluir_reserva
 from app.services.localidade_entrega_service import resolver_localidade_entrega
 
 
@@ -88,7 +89,7 @@ def validar_confirmacao_asaas_checkout(
 
     status = str(pagamento.get('status') or '').upper()
     confirmados = {'RECEIVED', 'RECEIVED_IN_CASH'}
-    if not checkout.pix_qr_code_id:
+    if not checkout.pix_qr_code_id and str(checkout.status or '').upper() != 'CREATING_PIX':
         confirmados.add('CONFIRMED')
     if status not in confirmados:
         raise HTTPException(409, 'Cobranca Asaas ainda nao confirmada')
@@ -106,7 +107,9 @@ def validar_confirmacao_asaas_checkout(
     if referencia and referencia_esperada and referencia != referencia_esperada:
         raise HTTPException(409, 'Referencia da cobranca Asaas divergente')
     if checkout_session and checkout_session != checkout_esperado:
-        raise HTTPException(409, 'Checkout Session da cobranca Asaas divergente')
+        criando = str(checkout.status or '').upper() == 'CREATING'
+        if not (criando and referencia and referencia == referencia_esperada):
+            raise HTTPException(409, 'Checkout Session da cobranca Asaas divergente')
     if pix_qr_code_id and pix_qr_code_esperado and pix_qr_code_id != pix_qr_code_esperado:
         raise HTTPException(409, 'QR Code da cobranca Asaas divergente')
 
@@ -336,7 +339,8 @@ async def criar_venda_paga_por_carrinho_gateway(
     if checkout_cashback:
         confirmar_uso(db, checkout_cashback, venda_id)
     cashback_gerado = gerar_cashback_venda(db, venda_id)
-
+    if external_reference and any(item.get("produto_brinde_id") for item in itens_recalculados):
+        concluir_reserva(db, referencia=external_reference, venda_id=venda_id, itens=itens_recalculados)
 
     return {
         "ok": True,
@@ -462,6 +466,8 @@ async def criar_venda_paga_por_checkout_snapshot(
             finalizar_carrinho=False,
         )
         cashback_gerado = gerar_cashback_venda(db, int(venda_existente.venda_id))
+        if checkout.external_reference and any(getattr(item, "produto_brinde_id", None) for item in itens):
+            concluir_reserva(db, referencia=checkout.external_reference, venda_id=int(venda_existente.venda_id), itens=[{"campanha_id": i.beneficioprodutocampanha_id, "produto_brinde_id": getattr(i, "produto_brinde_id", None), "qtitcarrinho": i.quantidade} for i in itens])
         _finalizar_carrinho_pago(db, int(checkout.carrinho_id))
         checkout.venda_id = venda_existente.venda_id
         checkout.payment_id = payment_id or checkout.payment_id
@@ -506,6 +512,7 @@ async def criar_venda_paga_por_checkout_snapshot(
                 "cardapioitem_id": getattr(item, "cardapioitem_id", None),
                 "beneficio_resgate_id": getattr(item, "beneficioprodutoresgate_id", None),
                 "campanha_id": getattr(item, "beneficioprodutocampanha_id", None),
+                "produto_brinde_id": getattr(item, "produto_brinde_id", None),
                 "beneficio_resgate_id": getattr(item, "beneficioprodutoresgate_id", None),
                 "qtitcarrinho": item.quantidade,
                 "vrunitario": item.vrunitario,
@@ -542,6 +549,8 @@ async def criar_venda_paga_por_checkout_snapshot(
     )
     _criar_delivery(db, checkout, int(venda.venda_id))
     cashback_gerado = gerar_cashback_venda(db, int(venda.venda_id))
+    if checkout.external_reference and any(getattr(item, "produto_brinde_id", None) for item in itens):
+        concluir_reserva(db, referencia=checkout.external_reference, venda_id=int(venda.venda_id), itens=[{"campanha_id": i.beneficioprodutocampanha_id, "produto_brinde_id": getattr(i, "produto_brinde_id", None), "qtitcarrinho": i.quantidade} for i in itens])
     checkout.venda_id = venda.venda_id
     checkout.payment_id = payment_id or checkout.payment_id
     checkout.dsorigemconfirmacao = origem_confirmacao.upper()

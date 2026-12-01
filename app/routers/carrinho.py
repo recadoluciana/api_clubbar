@@ -20,6 +20,9 @@ from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVe
 from app.models.beneficio_produto import BeneficioProdutoResgate, BeneficioProdutoCampanha
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
+from app.models.checkout_asaas import CheckoutAsaas
+from app.models.checkout_mercadopago import CheckoutMercadoPago
 
 from app.schemas.carrinho import AddItemIn, AddItemOut, CarrinhoItemAgrupadoOut,LojaCarrinhoOut,AlterarParticipanteIn
 from app.services.carrinho_service import (
@@ -32,6 +35,13 @@ from app.utils.datetime_utils import FUSO_BRASIL
 
 
 router = APIRouter(prefix="/carrinho", tags=["Carrinho"])
+
+
+def _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id):
+    db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().first()
+    pendente = db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho_id, situacao="RESERVADA").with_for_update().first()
+    if pendente:
+        raise HTTPException(409, "Há um pagamento pendente. Aguarde sua confirmação ou cancelamento para alterar o carrinho.")
 
 
 def _autorizar_carrinho(db, usuario, carrinho_id):
@@ -78,6 +88,17 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             status_code=409,
             detail="Ingressos devem ser comprados diretamente pela reserva do evento.",
         )
+
+    # Mutações e reservas de pagamento adquirem os bloqueios na mesma ordem.
+    carrinho_existente = db.query(Carrinho).filter(
+        Carrinho.cliente_id == payload.cliente_id,
+        Carrinho.usuario_id == payload.usuario_id,
+        Carrinho.organizacao_id == payload.organizacao_id,
+        Carrinho.loja_id == payload.loja_id,
+        Carrinho.sitcarrinho == "ABERTO",
+    ).with_for_update().first()
+    if carrinho_existente:
+        _verificar_carrinho_sem_pagamento_promocional(db, carrinho_existente.carrinho_id)
 
     # 1) define produto_id_final dependendo do tipo
     if payload.idtipoproduto == "P":
@@ -150,6 +171,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         preco_antes_promocao = vrunitario_final
         beneficio_resgate_id_final = None
         campanha_id_final = None
+        produto_brinde_id_final = None
         aplicacao_automatica = False
         if payload.beneficio_resgate_id is None and payload.campanha_id is None:
             resultado = (db.query(BeneficioProdutoResgate)
@@ -218,7 +240,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 .filter(
                     BeneficioProdutoCampanha.beneficioprodutocampanha_id
                     == payload.campanha_id,
-                    BeneficioProdutoCampanha.tipo.in_(("PACOTE", "PERCENTUAL")),
+                    BeneficioProdutoCampanha.tipo.in_(("PACOTE", "PERCENTUAL", "COMPRE_GANHE")),
                     BeneficioProdutoCampanha.produto_id == produto_id_final,
                     BeneficioProdutoCampanha.loja_id == payload.loja_id,
                     BeneficioProdutoCampanha.organizacao_id
@@ -239,6 +261,29 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 raise HTTPException(422, "Não combine promoções com um benefício resgatado.")
             if campanha_promocional.tipo == "PACOTE":
                 vrunitario_final = campanha_promocional.vrpacote
+            elif campanha_promocional.tipo == "COMPRE_GANHE":
+                if carrinho_existente:
+                    pagamento_pendente = any(
+                        db.query(modelo).filter(
+                            modelo.carrinho_id == carrinho_existente.carrinho_id,
+                            modelo.venda_id.is_(None),
+                            modelo.status.in_(statuses),
+                        ).with_for_update().first()
+                        for modelo, statuses in (
+                            (CheckoutAsaas, ['CREATING', 'CREATING_PIX', 'PENDING', 'ACTIVE']),
+                            (CheckoutMercadoPago, ['CREATING', 'PENDING', 'IN_PROCESS', 'ACTIVE', 'APPROVED']),
+                        )
+                    )
+                    if pagamento_pendente:
+                        raise HTTPException(409, 'Há um pagamento pendente para este carrinho. Aguarde a confirmação ou o cancelamento antes de adicionar a promoção.')
+                brinde = db.query(Produto).filter(
+                    Produto.produto_id == campanha_promocional.produto_brinde_id,
+                    Produto.organizacao_id == payload.organizacao_id,
+                    Produto.sitproduto == "ATIVO",
+                ).first()
+                if not brinde or vrunitario_final <= 0:
+                    raise HTTPException(409, "Esta promoção não está mais disponível.")
+                produto_brinde_id_final = int(brinde.produto_id)
             else:
                 percentual = float(campanha_promocional.percentual_desconto or 0)
                 if percentual <= 0 or percentual >= 100:
@@ -283,6 +328,8 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         db.add(carr)
         db.flush()
 
+    _verificar_carrinho_sem_pagamento_promocional(db, carr.carrinho_id)
+
     if premio_do_giro is not None:
         premio_do_giro.carrinho_id = carr.carrinho_id
 
@@ -307,6 +354,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             cardapioitem_id=cardapioitem_id_final,
             beneficioprodutoresgate_id=(beneficio_resgate_id_final if not aplicacao_automatica or indice == 0 else None),
             beneficioprodutocampanha_id=campanha_id_final,
+            produto_brinde_id=produto_brinde_id_final,
             vrunitario=(vrunitario_final if not aplicacao_automatica or indice == 0 else preco_antes_promocao),
             vrpreco_original=(preco_base_roleta if beneficio_resgate_id_final and (not aplicacao_automatica or indice == 0) else preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao if campanha_id_final else None),
             qtitcarrinho=1,
@@ -480,6 +528,7 @@ def obter_itens_carrinho(
             ItCarrinho.produto_id,
             ItCarrinho.cardapioitem_id,
             ItCarrinho.beneficioprodutocampanha_id,
+            ItCarrinho.produto_brinde_id,
             ItCarrinho.beneficioprodutoresgate_id,
             ItCarrinho.vrpreco_original,
             Produto.nmproduto,
@@ -510,6 +559,11 @@ def obter_itens_carrinho(
         )
         .all()
     }
+
+    brinde_ids = {int(i.produto_brinde_id) for i in itens_db if i.produto_brinde_id}
+    brindes = {int(p.produto_id): p.nmproduto for p in db.query(Produto).filter(
+        Produto.produto_id.in_(brinde_ids or {-1})
+    ).all()}
 
     resgate_ids = {int(item.beneficioprodutoresgate_id) for item in itens_db
                    if item.beneficioprodutoresgate_id is not None and item.vrpreco_original is None}
@@ -546,6 +600,8 @@ def obter_itens_carrinho(
                 "produto_id": i.produto_id,
                 "cardapioitem_id": i.cardapioitem_id,
                 "campanha_id": campanha_id,
+                "produto_brinde_id": i.produto_brinde_id,
+                "nmproduto_brinde": brindes.get(int(i.produto_brinde_id)) if i.produto_brinde_id else None,
                 "beneficio_resgate_id": i.beneficioprodutoresgate_id,
                 "valor_economia": economia,
                 "qtitenspacote": int(campanha.qtitenspacote)
@@ -589,10 +645,12 @@ def remover_uma_unidade(
     cardapioitem_id: int | None = Query(None),
     campanha_id: int | None = Query(None),
     beneficio_resgate_id: int | None = Query(None),
+    produto_brinde_id: int | None = Query(None),
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
     _autorizar_carrinho(db, usuario, carrinho_id)
+    _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id)
     observacao = (observacao or "").strip()
 
     filtro_cardapio = ""
@@ -609,6 +667,7 @@ def remover_uma_unidade(
         if beneficio_resgate_id is not None
         else "AND beneficioprodutoresgate_id IS NULL"
     )
+    filtro_brinde = "AND produto_brinde_id = :produto_brinde_id" if produto_brinde_id is not None else ""
     res = db.execute(
         text(f"""
             DELETE FROM itcarrinho
@@ -618,6 +677,7 @@ def remover_uma_unidade(
               {filtro_cardapio}
               {filtro_campanha}
               {filtro_beneficio}
+              {filtro_brinde}
             ORDER BY dtcriacao DESC, itcarrinho_id DESC
             LIMIT 1
         """),
@@ -628,6 +688,7 @@ def remover_uma_unidade(
             "cardapioitem_id": cardapioitem_id,
             "campanha_id": campanha_id,
             "beneficio_resgate_id": beneficio_resgate_id,
+            "produto_brinde_id": produto_brinde_id,
         },
     )
     db.commit()
@@ -660,6 +721,11 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
             detail="Cortesia limitada a 1 unidade por transação.",
         )
 
+    item_atual = db.query(ItCarrinho).filter(ItCarrinho.itcarrinho_id == itcarrinho_id).first()
+    if not item_atual:
+        raise HTTPException(404, "Item do carrinho não encontrado")
+    _verificar_carrinho_sem_pagamento_promocional(db, item_atual.carrinho_id)
+
     db.execute(
         text("""
             INSERT INTO itcarrinho (
@@ -669,6 +735,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 vrunitario,
                 lote_id,
                 beneficioprodutocampanha_id,
+                produto_brinde_id,
                 vrpreco_original,
                 qtitcarrinho,
                 dsobsitcar
@@ -680,6 +747,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 vrunitario,
                 lote_id,
                 beneficioprodutocampanha_id,
+                produto_brinde_id,
                 vrpreco_original,
                 1,
                 dsobsitcar

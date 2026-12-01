@@ -288,6 +288,10 @@ async def obter_ou_criar_customer_asaas_loja(
     return customer_id
 
 
+class CriacaoCobrancaAsaasRecusada(HTTPException):
+    """O provedor recusou expressamente a criação antes de emitir a cobrança."""
+
+
 async def criar_cobranca_pix_asaas(
     *, customer_id: str, valor: float, descricao: str,
     external_reference: str, api_key: str, splits: list[dict], due_date: str,
@@ -310,7 +314,8 @@ async def criar_cobranca_pix_asaas(
     except Exception:
         data = {"raw": response.text}
     if response.status_code >= 400:
-        raise HTTPException(response.status_code, data)
+        erro = CriacaoCobrancaAsaasRecusada if response.status_code < 500 else HTTPException
+        raise erro(response.status_code, data)
     payment_id = data.get("id")
     if not payment_id:
         raise HTTPException(502, "Asaas não retornou o identificador da cobrança Pix")
@@ -596,10 +601,8 @@ async def criar_checkout_asaas(
         print("=" * 80)
 
         if response.status_code >= 400:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=data,
-            )
+            erro = CriacaoCobrancaAsaasRecusada if response.status_code < 500 else HTTPException
+            raise erro(status_code=response.status_code, detail=data)
 
         checkout_id = data.get("id")
         checkout_link = data.get("link")
@@ -830,6 +833,28 @@ async def pagar_qrcode_pix_sandbox_asaas(
             pass
         raise HTTPException(response.status_code, detalhe)
     return response.json()
+
+
+async def buscar_cobranca_por_referencia(external_reference: str, api_key: str) -> dict | None:
+    """Recupera uma cobrança única, inclusive pendente, para conciliar resposta perdida."""
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.get(
+            f"{ASAAS_BASE_URL}/payments",
+            params={"externalReference": external_reference, "limit": 100},
+            headers=_headers(api_key),
+        )
+    if response.status_code >= 400:
+        raise HTTPException(502, "Não foi possível consultar a cobrança no Asaas.")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise HTTPException(502, "Resposta inválida do Asaas.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list) or data.get("hasMore"):
+        raise HTTPException(409, "Cobranças precisam de conciliação pelo suporte.")
+    cobrancas = [c for c in data["data"] if isinstance(c, dict) and str(c.get("externalReference") or "") == external_reference]
+    if len(cobrancas) > 1:
+        raise HTTPException(409, "Mais de uma cobrança encontrada. Procure o suporte.")
+    return cobrancas[0] if cobrancas else None
 
 
 async def buscar_pagamento_confirmado_por_referencia(

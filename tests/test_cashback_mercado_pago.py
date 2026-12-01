@@ -17,6 +17,7 @@ from app.models.cashback_saldo import CashbackSaldo
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.carrinho import Carrinho
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.cliente import Cliente
 from app.models.loja import Loja
 from app.models import reserva_ingresso, lojamercadopago  # Registra as tabelas referenciadas.
@@ -34,7 +35,7 @@ def _sqlite_integer(_element, _compiler, **_kwargs):
 def db():
     engine = create_engine('sqlite:///:memory:')
     with engine.begin() as connection:
-        for model in (CashbackConfig, CashbackSaldo, CheckoutAsaas, CheckoutMercadoPago, CashbackMovimento, Carrinho, Cliente, Loja):
+        for model in (CashbackConfig, CashbackSaldo, CheckoutAsaas, CheckoutMercadoPago, CashbackMovimento, Carrinho, Cliente, Loja, ReservaCompreGanhe):
             connection.execute(CreateTable(model.__table__, include_foreign_key_constraints=[]))
     session = sessionmaker(bind=engine, autoflush=False)()
     session.add_all([

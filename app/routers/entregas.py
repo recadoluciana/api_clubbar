@@ -1034,6 +1034,8 @@ def consultar_cancelamento_produto(
         raise HTTPException(403, 'Este produto pertence a outro cliente.')
     if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
         raise HTTPException(409, 'Cortesias resgatadas não podem ser canceladas.')
+    if getattr(item, 'grupo_compre_ganhe', None):
+        raise HTTPException(409, 'Esta promoção não pode ser cancelada automaticamente. Procure o suporte.')
     if (item.tipoitem or '').upper() != 'PRODUTO':
         raise HTTPException(400, 'O item informado não é um produto.')
     if item.sititvenda == 'CANCELAMENTO_SOLICITADO':
@@ -1126,6 +1128,8 @@ async def cancelar_produto(
     item, venda, pagamento = resultado
     if str(venda.cliente_id) != str(payload.get('sub')):
         raise HTTPException(403, 'Este produto pertence a outro cliente.')
+    if getattr(item, 'grupo_compre_ganhe', None):
+        raise HTTPException(409, 'Esta promoção não pode ser cancelada automaticamente. Procure o suporte.')
     if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
         raise HTTPException(409, 'Cortesias resgatadas não podem ser canceladas.')
     if (pagamento.provedor or '').upper() != 'MERCADO_PAGO':
@@ -1287,6 +1291,8 @@ def consultar_cancelamento_transacao(
     if not itens:
         raise HTTPException(status_code=409, detail="Esta transação não possui itens ativos para cancelar.")
 
+    if any(getattr(item, 'grupo_compre_ganhe', None) for item, _, _ in itens):
+        raise HTTPException(409, 'Esta compra contém promoção que não pode ser cancelada automaticamente. Procure o suporte.')
     precos_ingressos = [item.lotepreco_id for item, _, _ in itens if getattr(item, 'lotepreco_id', None)]
     if precos_ingressos and db.query(EventoLotePreco.lotepreco_id).filter(
         EventoLotePreco.lotepreco_id.in_(precos_ingressos),
@@ -1352,6 +1358,8 @@ async def cancelar_transacao(
     itens_ativos = [item for item in itens if item.sititvenda == "ATIVO"]
     if not itens_ativos:
         raise HTTPException(status_code=409, detail="Esta transação não possui itens ativos para cancelar.")
+    if any(getattr(item, 'grupo_compre_ganhe', None) for item in itens_ativos):
+        raise HTTPException(409, 'Esta compra contém promoção que não pode ser cancelada automaticamente. Procure o suporte.')
     precos_ingressos = [item.lotepreco_id for item in itens_ativos if getattr(item, 'lotepreco_id', None)]
     if precos_ingressos and db.query(EventoLotePreco.lotepreco_id).filter(
         EventoLotePreco.lotepreco_id.in_(precos_ingressos),

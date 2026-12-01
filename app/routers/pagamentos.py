@@ -37,6 +37,7 @@ from app.models.cashback_movimento import CashbackMovimento
 from app.models.cliente import Cliente
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_asaas_item import CheckoutAsaasItem
+from app.services.compre_ganhe_reserva_service import reservar_para_pagamento, liberar_reserva
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.reserva_ingresso import ReservaIngresso
@@ -64,6 +65,8 @@ from app.services.asaas_service import (
     buscar_pagamento_confirmado_por_checkout,
     buscar_pagamento_confirmado_por_qrcode_pix,
     buscar_pagamento_confirmado_por_referencia,
+    buscar_cobranca_por_referencia,
+    CriacaoCobrancaAsaasRecusada,
     atualizar_cliente_por_customer_asaas,
     criar_cobranca_pix_asaas,
     obter_ou_criar_customer_asaas_loja,
@@ -472,6 +475,8 @@ async def _cancelar_tentativas_anteriores(
         .all()
     )
     for tentativa in tentativas:
+        if str(tentativa.status or '').upper() in {'CREATING', 'CREATING_PIX'}:
+            raise HTTPException(409, 'O pagamento anterior ainda está em conciliação. Aguarde antes de tentar novamente.')
         api_key_tentativa = ASAAS_API_KEY
         if tentativa.asaas_wallet_loja:
             api_key_tentativa, _ = obter_conta_asaas_da_loja(db, tentativa.loja_id)
@@ -485,6 +490,7 @@ async def _cancelar_tentativas_anteriores(
             await cancelar_checkout_asaas(tentativa.checkout_id, api_key_tentativa)
         tentativa.status = 'CANCELLED'
         cancelar_uso_pendente(db, tentativa)
+        liberar_reserva(db, referencia=tentativa.external_reference)
 
     if tentativas:
         db.commit()
@@ -605,6 +611,7 @@ def _recalcular_itens_carrinho(
                 "cardapioitem_id": it.get("cardapioitem_id"),
                 "beneficio_resgate_id": it.get("beneficio_resgate_id"),
                 "campanha_id": it.get("campanha_id"),
+                "produto_brinde_id": it.get("produto_brinde_id"),
                 "qtitenspacote": it.get("qtitenspacote"),
                 "vrpacote": it.get("vrpacote"),
                 "lote_id"        : None,
@@ -698,6 +705,7 @@ def _salvar_snapshot_checkout(
             produto_id=int(item['produto_id']),
             cardapioitem_id=item.get('cardapioitem_id'),
             beneficioprodutocampanha_id=item.get('campanha_id'),
+            produto_brinde_id=item.get('produto_brinde_id'),
             beneficioprodutoresgate_id=item.get('beneficio_resgate_id'),
             lote_id=item.get('lote_id'),
             idtipoproduto=str(item.get('idtipoproduto') or 'P'),
@@ -712,6 +720,44 @@ def _salvar_snapshot_checkout(
             nmparticipante=item.get('nmparticipante'),
             cpfparticipante=item.get('cpfparticipante'),
         ))
+
+
+def _reservar_checkout_asaas_compre_ganhe(
+    db: Session, *, itens: list[dict], carrinho_id: int, cliente_id: int,
+    loja_id: int, referencia: str, valor: float, taxa: float,
+    cashback: Decimal, wallet_loja: str, entrega: object, pix: bool, debitos: list,
+    campanha_doacao: object,
+) -> CheckoutAsaas | None:
+    if not any(item.get("produto_brinde_id") for item in itens):
+        return None
+    reservar_para_pagamento(db, itens=itens, carrinho_id=carrinho_id, referencia=referencia)
+    checkout = CheckoutAsaas(
+        carrinho_id=carrinho_id, cliente_id=cliente_id, loja_id=loja_id,
+        checkout_id=referencia, external_reference=referencia,
+        status="CREATING_PIX" if pix else "CREATING", valor=valor,
+        vrtaxaclubbar=taxa, vrcashbackusado=cashback,
+        asaas_wallet_loja=wallet_loja, asaas_wallet_clubbar=ASAAS_CLUBBAR_WALLET_ID,
+        dadosentrega=json.dumps(entrega) if entrega else None,
+    )
+    db.add(checkout)
+    db.flush()
+    _salvar_snapshot_checkout(db, checkout.checkout_asaas_id, itens)
+    registrar_snapshot_doacao(db, checkout_asaas_id=checkout.checkout_asaas_id, campanha=campanha_doacao)
+    vincular_uso_ao_checkout(db, debitos, checkout)
+    # A reserva e a referência devem sobreviver a uma resposta perdida do provedor.
+    db.commit()
+    return checkout
+
+
+def _liberar_checkout_asaas_recusado(db: Session, checkout: CheckoutAsaas | None) -> None:
+    if checkout is None:
+        return
+    registro = db.query(CheckoutAsaas).filter_by(checkout_asaas_id=checkout.checkout_asaas_id).populate_existing().with_for_update().first()
+    if registro and not registro.venda_id and str(registro.status or '').upper() in {'CREATING', 'CREATING_PIX'} and not registro.payment_id:
+        registro.status = 'REJECTED'
+        cancelar_uso_pendente(db, registro)
+        liberar_reserva(db, referencia=registro.external_reference)
+        db.commit()
 
 
 @router.get('/lojas/{loja_id}/provedor')
@@ -806,7 +852,7 @@ async def pagar_mercado_pago_cliente(
             CheckoutMercadoPago.venda_id.is_(None),
             CheckoutMercadoPago.status.in_(['CREATING', 'PENDING', 'IN_PROCESS', 'ACTIVE', 'APPROVED']),
         ).with_for_update().all()
-        if any(payload.usar_cashback or Decimal(str(c.vrcashbackusado or 0)) > 0 for c in pendentes):
+        if pendentes and (any(i.get('produto_brinde_id') for i in itens) or any(payload.usar_cashback or Decimal(str(c.vrcashbackusado or 0)) > 0 for c in pendentes)):
             raise HTTPException(409, 'Há um pagamento pendente para este carrinho. Aguarde a confirmação ou o cancelamento no Mercado Pago.')
 
         # Tentações antigas do próprio Mercado Pago são invalidadas no Clubbar.
@@ -841,6 +887,7 @@ async def pagar_mercado_pago_cliente(
         )
         db.add(checkout)
         db.flush()
+        reservar_para_pagamento(db, itens=itens, carrinho_id=carrinho_id, referencia=referencia)
         vincular_uso_ao_checkout(db, debitos, checkout)
         # A reserva e a referência devem existir antes de chamar o provedor:
         # uma resposta perdida pode corresponder a um pagamento real.
@@ -901,6 +948,7 @@ async def pagar_mercado_pago_cliente(
                 checkout.status = str(pagamento_cartao.get('status') or 'PENDING').upper()
             if checkout.status in {'REJECTED', 'CANCELLED', 'CANCELED', 'EXPIRED'}:
                 cancelar_uso_pendente(db, checkout)
+                liberar_reserva(db, referencia=checkout.external_reference)
             db.commit()
             return {'ok': True, 'gateway': 'MERCADO_PAGO', 'pagamento_id': checkout.payment_id,
                     'status': checkout.status, 'valor_cobrado': float(checkout.valor),
@@ -913,6 +961,7 @@ async def pagar_mercado_pago_cliente(
             if not checkout.venda_id:
                 checkout.status = 'REJECTED'
                 cancelar_uso_pendente(db, checkout)
+                liberar_reserva(db, referencia=checkout.external_reference)
                 db.commit()
         raise
     except Exception as erro:
@@ -958,6 +1007,7 @@ async def _consultar_status_checkout_mercado_pago(
             checkout.status = status_pagamento.upper()
             checkout.payment_id = str(pagamento.get('id') or '') or checkout.payment_id
             cancelar_uso_pendente(db, checkout)
+            liberar_reserva(db, referencia=checkout.external_reference)
             db.commit()
         return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
     if not pagamento or status_pagamento != 'approved':
@@ -1076,6 +1126,12 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
             db, cliente_id=payload.cliente_id, loja_id=payload.loja_id,
             api_key=api_key_loja,
         )
+        checkout_previo = _reservar_checkout_asaas_compre_ganhe(
+            db, itens=itens_recalculados, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
+            loja_id=payload.loja_id, referencia=external_reference, valor=valor_cobrado,
+            taxa=valor_taxa, cashback=valor_cashback, wallet_loja=wallet_loja,
+            entrega=payload.entrega, pix=True, debitos=debitos_cashback, campanha_doacao=campanha_doacao,
+        )
         cobranca = await criar_cobranca_pix_asaas(
             customer_id=customer_id,
             valor=valor_cobrado,
@@ -1090,39 +1146,53 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
         pagamento = cobranca['payment']
         qr = cobranca['qrCode']
         pix_id = str(pagamento['id'])
-        registro = CheckoutAsaas(
-            carrinho_id=carrinho_id,
-            cliente_id=payload.cliente_id,
-            loja_id=payload.loja_id,
-            venda_id=None,
-            checkout_id=pix_id,
-            payment_id=pix_id,
-            pix_qr_code_id=None,
-            pix_payload=str(qr['payload']),
-            pix_encoded_image=str(qr.get('encodedImage') or ''),
-            pix_expiration_date=agora + timedelta(minutes=5),
-            external_reference=external_reference,
-            status='PENDING',
-            valor=valor_cobrado,
-            vrtaxaclubbar=valor_taxa,
-            vrcashbackusado=valor_cashback,
-            asaas_wallet_loja=wallet_loja,
-            asaas_wallet_clubbar=ASAAS_CLUBBAR_WALLET_ID,
-            dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
-        )
-        db.add(registro)
-        db.flush()
-        _salvar_snapshot_checkout(
-            db,
-            registro.checkout_asaas_id,
-            itens_recalculados,
-        )
-        registrar_snapshot_doacao(
-            db,
-            checkout_asaas_id=registro.checkout_asaas_id,
-            campanha=campanha_doacao,
-        )
-        vincular_uso_ao_checkout(db, debitos_cashback, registro)
+        if checkout_previo:
+            registro = db.query(CheckoutAsaas).filter_by(checkout_asaas_id=checkout_previo.checkout_asaas_id).populate_existing().with_for_update().one()
+            if str(registro.status or '').upper() in {'CANCELLED', 'CANCELED', 'EXPIRED', 'REJECTED'}:
+                raise HTTPException(409, 'Esta cobrança já foi encerrada. Inicie um novo pagamento.')
+            registro.checkout_id = pix_id
+            registro.payment_id = pix_id
+            registro.pix_payload = str(qr['payload'])
+            registro.pix_encoded_image = str(qr.get('encodedImage') or '')
+            registro.pix_expiration_date = agora + timedelta(minutes=5)
+            if not registro.venda_id:
+                registro.status = 'PENDING'
+        else:
+            registro = CheckoutAsaas(
+                carrinho_id=carrinho_id,
+                cliente_id=payload.cliente_id,
+                loja_id=payload.loja_id,
+                venda_id=None,
+                checkout_id=pix_id,
+                payment_id=pix_id,
+                pix_qr_code_id=None,
+                pix_payload=str(qr['payload']),
+                pix_encoded_image=str(qr.get('encodedImage') or ''),
+                pix_expiration_date=agora + timedelta(minutes=5),
+                external_reference=external_reference,
+                status='PENDING',
+                valor=valor_cobrado,
+                vrtaxaclubbar=valor_taxa,
+                vrcashbackusado=valor_cashback,
+                asaas_wallet_loja=wallet_loja,
+                asaas_wallet_clubbar=ASAAS_CLUBBAR_WALLET_ID,
+                dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
+            )
+            db.add(registro)
+            db.flush()
+            _salvar_snapshot_checkout(
+                db,
+                registro.checkout_asaas_id,
+                itens_recalculados,
+            )
+        if not checkout_previo:
+            registrar_snapshot_doacao(
+                db,
+                checkout_asaas_id=registro.checkout_asaas_id,
+                campanha=campanha_doacao,
+            )
+        if not checkout_previo:
+            vincular_uso_ao_checkout(db, debitos_cashback, registro)
         db.commit()
         return {
             'venda_id': None,
@@ -1137,6 +1207,10 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
             'status': 'PENDENTE',
             'reutilizado': False,
         }
+    except CriacaoCobrancaAsaasRecusada:
+        db.rollback()
+        _liberar_checkout_asaas_recusado(db, locals().get('checkout_previo'))
+        raise
     except HTTPException:
         db.rollback()
         raise
@@ -1213,6 +1287,8 @@ async def criar_pedido_entrega(
         )
         if not itens_recalculados:
             raise HTTPException(status_code=400, detail='Carrinho vazio')
+        if any(item.get('produto_brinde_id') for item in itens_recalculados):
+            raise HTTPException(409, 'A promoção Compre e ganhe está disponível para pagamento online. Escolha PIX ou cartão.')
 
         carrinho_para_venda = dict(carrinho)
         carrinho_para_venda['itens'] = itens_recalculados
@@ -1375,6 +1451,12 @@ async def pagar_asaas(
         if valor_cashback > 0:
             items_asaas = [{"externalReference": f"CARRINHO-{carrinho_id}", "name": "Compra Clubbar", "description": "Produtos com desconto de cashback", "quantity": 1, "value": valor_cobrado}]
 
+        checkout_previo = _reservar_checkout_asaas_compre_ganhe(
+            db, itens=itens_recalculados, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
+            loja_id=payload.loja_id, referencia=external_reference, valor=valor_cobrado,
+            taxa=valor_taxa_clubbar, cashback=valor_cashback, wallet_loja=wallet_loja,
+            entrega=payload.entrega, pix=False, debitos=debitos_cashback, campanha_doacao=campanha_doacao,
+        )
         pagamento = await criar_checkout_asaas(
             valor=valor_cobrado,
             descricao=f"Compra Clubbar - Carrinho {carrinho_id}",
@@ -1419,30 +1501,41 @@ async def pagar_asaas(
                 },
             )
 
-        novo = CheckoutAsaas(
-            carrinho_id=carrinho_id,
-            cliente_id=payload.cliente_id,
-            loja_id=payload.loja_id,
-            checkout_id=checkout_id,
-            checkout_url=checkout_url,
-            external_reference=external_reference,
-            status=status_checkout,
-            valor=valor_cobrado,
-            vrtaxaclubbar=valor_taxa_clubbar,
-            vrcashbackusado=valor_cashback,
-            asaas_wallet_loja=wallet_loja,
-            asaas_wallet_clubbar=ASAAS_CLUBBAR_WALLET_ID,
-            dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
-        )
+        if checkout_previo:
+            novo = db.query(CheckoutAsaas).filter_by(checkout_asaas_id=checkout_previo.checkout_asaas_id).populate_existing().with_for_update().one()
+            if str(novo.status or '').upper() in {'CANCELLED', 'CANCELED', 'EXPIRED', 'REJECTED'}:
+                raise HTTPException(409, 'Esta cobrança já foi encerrada. Inicie um novo pagamento.')
+            novo.checkout_id = checkout_id
+            novo.checkout_url = checkout_url
+            if not novo.venda_id:
+                novo.status = status_checkout
+        else:
+            novo = CheckoutAsaas(
+                carrinho_id=carrinho_id,
+                cliente_id=payload.cliente_id,
+                loja_id=payload.loja_id,
+                checkout_id=checkout_id,
+                checkout_url=checkout_url,
+                external_reference=external_reference,
+                status=status_checkout,
+                valor=valor_cobrado,
+                vrtaxaclubbar=valor_taxa_clubbar,
+                vrcashbackusado=valor_cashback,
+                asaas_wallet_loja=wallet_loja,
+                asaas_wallet_clubbar=ASAAS_CLUBBAR_WALLET_ID,
+                dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
+            )
 
-        db.add(novo)
-        db.flush()
-        registrar_snapshot_doacao(
-            db,
-            checkout_asaas_id=novo.checkout_asaas_id,
-            campanha=campanha_doacao,
-        )
-        vincular_uso_ao_checkout(db, debitos_cashback, novo)
+            db.add(novo)
+            db.flush()
+        if not checkout_previo:
+            registrar_snapshot_doacao(
+                db,
+                checkout_asaas_id=novo.checkout_asaas_id,
+                campanha=campanha_doacao,
+            )
+        if not checkout_previo:
+            vincular_uso_ao_checkout(db, debitos_cashback, novo)
         db.commit()
 
         return {
@@ -1459,6 +1552,10 @@ async def pagar_asaas(
             "cashback_utilizado": float(valor_cashback),
         }
 
+    except CriacaoCobrancaAsaasRecusada:
+        db.rollback()
+        _liberar_checkout_asaas_recusado(db, locals().get('checkout_previo'))
+        raise
     except HTTPException:
         db.rollback()
         raise
@@ -1581,6 +1678,16 @@ async def status_checkout_asaas(checkout_id: str, db: Session = Depends(get_db))
     if getattr(checkout, "asaas_wallet_loja", None):
         api_key_checkout, _ = obter_conta_asaas_da_loja(db, checkout.loja_id)
     status_atual = (checkout.status or "PENDENTE").upper()
+    if status_atual == "CREATING_PIX" and not checkout.payment_id and api_key_checkout:
+        cobranca = await buscar_cobranca_por_referencia(checkout.external_reference, api_key_checkout)
+        if cobranca and cobranca.get("id"):
+            checkout = db.query(CheckoutAsaas).filter_by(checkout_asaas_id=checkout.checkout_asaas_id).populate_existing().with_for_update().one()
+            if not checkout.venda_id and (checkout.status or "").upper() == "CREATING_PIX":
+                checkout.payment_id = str(cobranca["id"])
+                checkout.pix_expiration_date = checkout.dtcriacao + timedelta(minutes=5)
+                checkout.status = "PENDING"
+                db.commit()
+                status_atual = "PENDING"
     if (
         status_atual not in {"PAID", "RECEIVED", "CONFIRMED"}
         and api_key_checkout
@@ -1595,9 +1702,11 @@ async def status_checkout_asaas(checkout_id: str, db: Session = Depends(get_db))
                 checkout.pix_qr_code_id, api_key_checkout
             )
         else:
-            pagamento = await buscar_pagamento_confirmado_por_checkout(
-                checkout.checkout_id, api_key_checkout
-            )
+            pagamento = None
+            if status_atual not in {"CREATING", "CREATING_PIX"}:
+                pagamento = await buscar_pagamento_confirmado_por_checkout(
+                    checkout.checkout_id, api_key_checkout
+                )
             if not pagamento:
                 pagamento = await buscar_pagamento_confirmado_por_referencia(
                     getattr(checkout, "external_reference", ""), api_key_checkout
@@ -1701,6 +1810,7 @@ async def status_checkout_asaas(checkout_id: str, db: Session = Depends(get_db))
             await cancelar_pagamento_asaas(checkout.payment_id, api_key_checkout)
             checkout.status = "EXPIRED"
             cancelar_uso_pendente(db, checkout)
+            liberar_reserva(db, referencia=checkout.external_reference)
             db.commit()
             status_atual = "EXPIRED"
     pago = status_atual in {"PAID", "RECEIVED", "CONFIRMED"}
