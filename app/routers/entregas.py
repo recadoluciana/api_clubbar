@@ -2025,8 +2025,12 @@ def listar_produtos_controle_bar(
     if filtro_normalizado not in filtros_validos:
         raise HTTPException(status_code=400, detail="Filtro de produtos inválido.")
 
+    pagamento_cortesia = db.query(PagVenda.pagvenda_id).filter(
+        PagVenda.venda_id == ItVenda.venda_id,
+        func.upper(PagVenda.dsmetodopag) == "CORTESIA",
+    ).exists()
     consulta = (
-        db.query(ItVenda, Produto, Cliente)
+        db.query(ItVenda, Produto, Cliente, pagamento_cortesia.label("eh_cortesia"))
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
         .outerjoin(Produto, Produto.produto_id == ItVenda.produto_id)
         .join(Cliente, Cliente.cliente_id == Venda.cliente_id)
@@ -2070,11 +2074,13 @@ def listar_produtos_controle_bar(
                 "nrmesa": item.nrmesa or "",
                 "dsobsitvenda": item.dsobsitvenda or "",
                 "nmcliente": cliente.nmcliente or "Não informado",
+                "eh_cortesia": bool(eh_cortesia),
+                "valor_unitario": float(item.vrunititvenda) if item.vrunititvenda is not None else None,
                 "identregaitvenda": item.identregaitvenda or "NAO",
                 "idcontrolebar": item.idcontrolebar or "PENDENTE",
                 "nmuserentregaitvenda": item.nmuserentregaitvenda or "",
             }
-            for item, produto, cliente in itens
+            for item, produto, cliente, eh_cortesia in itens
         ]
     }
 
