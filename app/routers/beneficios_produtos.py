@@ -44,6 +44,7 @@ class CampanhaIn(BaseModel):
     nmcampanha: str = Field(min_length=2, max_length=120)
     dthrinicio: datetime
     dthrfim: datetime | None = None
+    validade_ticket_dias: int | None = Field(default=None, ge=1, le=36500)
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
     qtitenspacote: int | None = Field(default=None, ge=2, le=99)
@@ -172,6 +173,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "organizacao_id": int(item.organizacao_id), "loja_id": int(item.loja_id),
         "produto_id": int(item.produto_id), "tipo": item.tipo, "nmcampanha": item.nmcampanha,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
+        "validade_ticket_dias": item.validade_ticket_dias,
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
         "status_periodo": _status_periodo(item),
         "qtitenspacote": int(item.qtitenspacote) if item.qtitenspacote else None,
@@ -369,7 +371,10 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         dados,
         campanha_id_atual=campanha_id,
     )
-    for chave, valor in dados.model_dump().items(): setattr(item, chave, valor)
+    valores = dados.model_dump()
+    if "validade_ticket_dias" not in dados.model_fields_set:
+        valores.pop("validade_ticket_dias", None)
+    for chave, valor in valores.items(): setattr(item, chave, valor)
     db.commit(); db.refresh(item)
     return _campanha_out(item)
 
@@ -601,6 +606,7 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
         Loja.loja_id == campanha.loja_id,
         Loja.organizacao_id == campanha.organizacao_id,
     ).first()
+    dias_campanha = campanha.validade_ticket_dias
     dias_validade = int(getattr(loja, "nrdiavalidade", 0) or 0) if loja else 0
     controla_validade = (
         (getattr(loja, "idvalidadeprod", "S") or "S").upper() == "S"
@@ -608,8 +614,8 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
         else True
     )
     data_expira = (
-        agora.date() + timedelta(days=dias_validade)
-        if controla_validade and dias_validade > 0
+        agora.date() + timedelta(days=dias_campanha or dias_validade)
+        if dias_campanha or (controla_validade and dias_validade > 0)
         else None
     )
     carrinho = Carrinho(organizacao_id=campanha.organizacao_id, loja_id=campanha.loja_id, cliente_id=dados.cliente_id, sitcarrinho="ABERTO")

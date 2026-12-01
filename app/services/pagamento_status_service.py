@@ -14,6 +14,7 @@ from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
 from app.services.cortesia_produto_service import validar_cortesias_da_venda
+from app.utils.datetime_utils import FUSO_BRASIL
 
 def set_venda_como_paga(
     db: Session,
@@ -150,7 +151,7 @@ def set_venda_como_paga(
     nr_dias = int(getattr(loja, "nrdiavalidade", 0) or 0) if loja else 0
 
     if controla_validade and nr_dias > 0:
-        data_expira = date.today() + timedelta(days=nr_dias)
+        data_expira = datetime.now(FUSO_BRASIL).date() + timedelta(days=nr_dias)
         db.query(ItVenda).filter(
             ItVenda.venda_id == venda_id,
             ItVenda.tipoitem == "PRODUTO",
@@ -158,6 +159,26 @@ def set_venda_como_paga(
             {"dtexpiraitvenda": data_expira},
             synchronize_session=False,
         )
+
+    # A roleta associa a campanha pelo resgate; pacotes e descontos, pelo item.
+    itens = db.query(ItVenda).filter(
+        ItVenda.venda_id == venda_id, ItVenda.tipoitem == "PRODUTO"
+    ).all()
+    ids_diretos = {i.beneficioprodutocampanha_id for i in itens if i.beneficioprodutocampanha_id}
+    ids_resgates = {i.beneficioprodutoresgate_id for i in itens if i.beneficioprodutoresgate_id}
+    resgates = {r.beneficioprodutoresgate_id: r.campanha_id for r in db.query(BeneficioProdutoResgate).filter(
+        BeneficioProdutoResgate.beneficioprodutoresgate_id.in_(ids_resgates)
+    ).all()} if ids_resgates else {}
+    campanhas_ids = ids_diretos | set(resgates.values())
+    campanhas = {c.beneficioprodutocampanha_id: c for c in db.query(BeneficioProdutoCampanha).filter(
+        BeneficioProdutoCampanha.beneficioprodutocampanha_id.in_(campanhas_ids)
+    ).all()} if campanhas_ids else {}
+    for item in itens:
+        campanha_id = item.beneficioprodutocampanha_id or resgates.get(item.beneficioprodutoresgate_id)
+        campanha = campanhas.get(campanha_id)
+        dias = campanha.validade_ticket_dias if campanha else None
+        if dias:
+            item.dtexpiraitvenda = datetime.now(FUSO_BRASIL).date() + timedelta(days=dias)
 
     # fecha carrinho + limpa itens
     carrinho_id = venda.carrinho_id
