@@ -96,9 +96,12 @@ def listar_compras(
 
     venda_ids = [v.venda_id for v, _, _, _ in vendas]
     provedores = {}
+    cortesias_venda = set()
     for pagamento in (db.query(PagVenda).filter(PagVenda.venda_id.in_(venda_ids))
                       .order_by(PagVenda.pagvenda_id.desc()).all()):
         provedores.setdefault(pagamento.venda_id, str(pagamento.provedor or 'ASAAS').upper())
+        if str(pagamento.dsmetodopag or '').upper() == 'CORTESIA':
+            cortesias_venda.add(pagamento.venda_id)
 
     # 2) Itens + nome do produto + tipo do produto
     itens_rows = (
@@ -164,6 +167,9 @@ def listar_compras(
             "urlfotoproduto": urlfotoproduto,
             "urlbannerevento": urlbannerevento,
             "idtipoproduto": "I" if it.tipoitem == "INGRESSO" else "P",
+            "eh_cortesia": it.venda_id in cortesias_venda or (
+                it.tipoitem == "INGRESSO" and (tipopreco or "").upper() == "CORTESIA"
+            ),
             "dtinicioevento": formatar_data_br(dtinicioevento)
             if dtinicioevento
             else None,
@@ -173,6 +179,7 @@ def listar_compras(
             "identregaitvenda": it.identregaitvenda,
             "idcontrolebar": it.idcontrolebar,
             "dtentregaitvenda": formatar_data_br(it.dtentregaitvenda),
+            "dtvalidade": it.dtexpiraitvenda.isoformat() if it.dtexpiraitvenda else None,
             "userentregaitvenda": it.userentregaitvenda,
             "nmuserentregaitvenda": it.nmuserentregaitvenda,
             "dsobsitvenda": it.dsobsitvenda,

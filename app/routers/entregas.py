@@ -1032,6 +1032,8 @@ def consultar_cancelamento_produto(
     item, venda, pagamento = resultado
     if str(venda.cliente_id) != str(payload.get('sub')):
         raise HTTPException(403, 'Este produto pertence a outro cliente.')
+    if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
+        raise HTTPException(409, 'Cortesias resgatadas não podem ser canceladas.')
     if (item.tipoitem or '').upper() != 'PRODUTO':
         raise HTTPException(400, 'O item informado não é um produto.')
     if item.sititvenda == 'CANCELAMENTO_SOLICITADO':
@@ -1124,6 +1126,8 @@ async def cancelar_produto(
     item, venda, pagamento = resultado
     if str(venda.cliente_id) != str(payload.get('sub')):
         raise HTTPException(403, 'Este produto pertence a outro cliente.')
+    if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
+        raise HTTPException(409, 'Cortesias resgatadas não podem ser canceladas.')
     if (pagamento.provedor or '').upper() != 'MERCADO_PAGO':
         raise HTTPException(409, 'Este pagamento não é do Mercado Pago.')
     payment_id = str(pagamento.idtransacaopagvenda or '').strip()
@@ -1268,6 +1272,9 @@ def consultar_cancelamento_transacao(
     if not pagamento:
         raise HTTPException(status_code=409, detail="O pagamento desta transação não está confirmado.")
 
+    if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
+        raise HTTPException(status_code=409, detail='Cortesias resgatadas não podem ser canceladas.')
+
     itens = (
         db.query(ItVenda, Produto, Evento)
         .outerjoin(Produto, Produto.produto_id == ItVenda.produto_id)
@@ -1280,6 +1287,12 @@ def consultar_cancelamento_transacao(
     if not itens:
         raise HTTPException(status_code=409, detail="Esta transação não possui itens ativos para cancelar.")
 
+    precos_ingressos = [item.lotepreco_id for item, _, _ in itens if getattr(item, 'lotepreco_id', None)]
+    if precos_ingressos and db.query(EventoLotePreco.lotepreco_id).filter(
+        EventoLotePreco.lotepreco_id.in_(precos_ingressos),
+        func.upper(EventoLotePreco.tipopreco) == 'CORTESIA',
+    ).first():
+        raise HTTPException(status_code=409, detail='Esta transação contém cortesia que não pode ser cancelada.')
     possui_utilizado = any((item.identregaitvenda or "NAO").upper() == "SIM" for item, _, _ in itens)
     return {
         "venda_id": venda.venda_id,
@@ -1327,6 +1340,8 @@ async def cancelar_transacao(
         return {"ok": True, "cancelada": True, "venda_id": venda.venda_id}
     if pagamento.sitpagvenda != "PAGO":
         raise HTTPException(status_code=409, detail="O pagamento desta transação não está confirmado.")
+    if (getattr(pagamento, 'dsmetodopag', None) or '').upper() == 'CORTESIA':
+        raise HTTPException(status_code=409, detail='Cortesias resgatadas não podem ser canceladas.')
 
     itens = (
         db.query(ItVenda)
@@ -1337,6 +1352,12 @@ async def cancelar_transacao(
     itens_ativos = [item for item in itens if item.sititvenda == "ATIVO"]
     if not itens_ativos:
         raise HTTPException(status_code=409, detail="Esta transação não possui itens ativos para cancelar.")
+    precos_ingressos = [item.lotepreco_id for item in itens_ativos if getattr(item, 'lotepreco_id', None)]
+    if precos_ingressos and db.query(EventoLotePreco.lotepreco_id).filter(
+        EventoLotePreco.lotepreco_id.in_(precos_ingressos),
+        func.upper(EventoLotePreco.tipopreco) == 'CORTESIA',
+    ).first():
+        raise HTTPException(status_code=409, detail='Esta transação contém cortesia que não pode ser cancelada.')
     if len(itens_ativos) != len(itens):
         raise HTTPException(
             status_code=409,
