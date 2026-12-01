@@ -77,3 +77,29 @@ def test_nao_edita_campanha_em_outra_loja(db):
         with pytest.raises(HTTPException) as erro:
             router.editar_campanha(criada['campanha_id'], router.CampanhaIn(**outra), {}, db)
         assert erro.value.status_code == 404
+
+
+def test_ativacao_manual_preserva_datas_e_controla_cardapio(db):
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
+        campanha_id = criada['campanha_id']
+        antes = db.get(BeneficioProdutoCampanha, campanha_id)
+        datas = (antes.dthrinicio, antes.dthrfim)
+        assert len(router.ofertas_ativas(1, None, None, db)) == 1
+        router.alterar_situacao_campanha(campanha_id, router.SituacaoCampanhaIn(situacao='INATIVA'), {}, db)
+        assert router.ofertas_ativas(1, None, None, db) == []
+        assert router.listar_campanhas(1, 1, {}, db) == []
+        assert router.listar_campanhas(1, 1, {}, db, True)[0]['situacao'] == 'INATIVA'
+        router.alterar_situacao_campanha(campanha_id, router.SituacaoCampanhaIn(situacao='ATIVA'), {}, db)
+        assert len(router.ofertas_ativas(1, None, None, db)) == 1
+        assert (antes.dthrinicio, antes.dthrfim) == datas
+
+
+def test_reativacao_respeita_conflitos_de_campanha(db):
+    with patch.object(router, 'validar_mutacao_loja'):
+        primeira = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
+        router.alterar_situacao_campanha(primeira['campanha_id'], router.SituacaoCampanhaIn(situacao='INATIVA'), {}, db)
+        router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
+        with pytest.raises(HTTPException):
+            router.alterar_situacao_campanha(primeira['campanha_id'], router.SituacaoCampanhaIn(situacao='ATIVA'), {}, db)
+        assert db.get(BeneficioProdutoCampanha, primeira['campanha_id']).situacao == 'INATIVA'

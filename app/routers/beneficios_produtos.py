@@ -3,6 +3,7 @@ from __future__ import annotations
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
@@ -86,6 +87,10 @@ class CampanhaIn(BaseModel):
 class GiroIn(BaseModel):
     cliente_id: int
     carrinho_id: int | None = None
+
+
+class SituacaoCampanhaIn(BaseModel):
+    situacao: str = Field(pattern="^(ATIVA|INATIVA)$")
 
 
 class GiroProdutoIn(GiroIn):
@@ -353,13 +358,15 @@ def _validar_escopo(db: Session, dados: CampanhaIn, usuario: dict) -> None:
 
 
 @router.get("/lojas/{loja_id}")
-def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db), incluir_inativas: bool = False):
     validar_mutacao_loja(usuario, organizacao_id, loja_id)
-    itens = db.query(BeneficioProdutoCampanha).filter(
+    consulta = db.query(BeneficioProdutoCampanha).filter(
         BeneficioProdutoCampanha.loja_id == loja_id,
         BeneficioProdutoCampanha.organizacao_id == organizacao_id,
-        BeneficioProdutoCampanha.situacao == "ATIVA",
-    ).order_by(BeneficioProdutoCampanha.dthrinicio.desc()).all()
+    )
+    if not incluir_inativas:
+        consulta = consulta.filter(BeneficioProdutoCampanha.situacao == "ATIVA")
+    itens = consulta.order_by(BeneficioProdutoCampanha.dthrinicio.desc()).all()
     ids_produtos = {int(i.produto_id) for i in itens}
     ids_produtos.update(int(i.produto_brinde_id) for i in itens if i.produto_brinde_id is not None)
     produtos = {int(p.produto_id): p.nmproduto for p in db.query(Produto).filter(Produto.produto_id.in_(ids_produtos or {-1})).all()}
@@ -412,6 +419,27 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         valores.pop("mostrar_fim_cardapio", None)
     for chave, valor in valores.items(): setattr(item, chave, valor)
     db.commit(); db.refresh(item)
+    return _campanha_out(item)
+
+
+@router.patch("/{campanha_id}/situacao")
+def alterar_situacao_campanha(campanha_id: int, dados: SituacaoCampanhaIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    item = db.query(BeneficioProdutoCampanha).filter(
+        BeneficioProdutoCampanha.beneficioprodutocampanha_id == campanha_id
+    ).with_for_update().first()
+    if not item:
+        raise HTTPException(404, "Campanha não encontrada.")
+    validar_mutacao_loja(usuario, int(item.organizacao_id), int(item.loja_id))
+    if dados.situacao == "ATIVA" and item.situacao != "ATIVA":
+        ativacao = SimpleNamespace(**{chave: getattr(item, chave) for chave in (
+            'organizacao_id', 'loja_id', 'produto_id', 'produto_brinde_id',
+            'tipo', 'dthrinicio', 'dthrfim'
+        )}, situacao="ATIVA")
+        _validar_escopo(db, ativacao, usuario)
+        _validar_nao_sobrepoe_campanha(db, ativacao, campanha_id_atual=campanha_id)
+    item.situacao = dados.situacao
+    db.commit()
+    db.refresh(item)
     return _campanha_out(item)
 
 
