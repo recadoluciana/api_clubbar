@@ -43,6 +43,10 @@ class EmailServiceTest(unittest.TestCase):
         self.assertIn('produtos Clubbar', assunto)
         self.assertIn('Água', html)
         self.assertIn('Remelexo Brasil', html)
+        self.assertNotIn('Produto confirmado', html)
+        self.assertNotIn('Seu QR Code de retirada já está disponível.', html)
+        self.assertNotIn('<h2', html)
+        self.assertIn('Seu pagamento/resgate foi confirmado.', html)
         self.assertNotIn('Retirada em:', html)
         self.assertIn('text-align:justify', html)
         self.assertIn('/publico/produtos/token/qr.png', html)
@@ -61,6 +65,7 @@ class EmailServiceTest(unittest.TestCase):
         html = template_email_clubbar(titulo='Teste', conteudo_html='Conteúdo')
         self.assertIn('/assets/images/logo.png', html)
         self.assertIn('width="230"', html)
+        self.assertIn('Teste</h2>', html)
         self.assertNotIn('Sua balada começa aqui.', html)
 
     def test_qr_de_produto_usa_prefixo_esperado_pelo_leitor(self):

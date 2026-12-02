@@ -35,6 +35,7 @@ def template_email_clubbar(
         """
 
     bloco_subtitulo = ""
+    bloco_titulo = f'<h2 style="margin-top:0;color:#222;">{titulo}</h2>' if titulo else ""
 
     if subtitulo:
         bloco_subtitulo = f"""
@@ -73,9 +74,7 @@ def template_email_clubbar(
           <tr>
             <td style="padding:40px;">
 
-              <h2 style="margin-top:0;color:#222;">
-                {titulo}
-              </h2>
+              {bloco_titulo}
 
               {bloco_subtitulo}
 

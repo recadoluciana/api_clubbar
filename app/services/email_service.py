@@ -541,8 +541,7 @@ def enviar_produtos_confirmados(
         destinatario,
         "Seus produtos Clubbar estão prontos para retirada",
         template_email_clubbar(
-            titulo="Produto confirmado",
-            subtitulo="Seu QR Code de retirada já está disponível.",
+            titulo="",
             conteudo_html=conteudo,
             logo_personalizada=f"{url_api_publica()}/static/logo_coruja_clubbar.png",
             largura_logo=150,
