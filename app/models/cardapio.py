@@ -43,6 +43,16 @@ class CardapioLoja(Base):
     __table_args__ = (UniqueConstraint("cardapio_id", "loja_id", name="uk_cardapioloja_cardapio_loja"),)
 
 
+class CardapioPrecoLoja(Base):
+    __tablename__ = "cardapioprecoloja"
+
+    cardapioprecoloja_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    cardapioloja_id = Column(BigInteger, ForeignKey("cardapioloja.cardapioloja_id", ondelete="CASCADE"), nullable=False, index=True)
+    produto_id = Column(BigInteger, ForeignKey("produto.produto_id", ondelete="CASCADE"), nullable=False, index=True)
+    vrpreco = Column(Numeric(10, 2), nullable=False)
+    __table_args__ = (UniqueConstraint("cardapioloja_id", "produto_id", name="uk_cardapioprecoloja_produto"),)
+
+
 class CardapioVersao(Base):
     __tablename__ = "cardapioversao"
 

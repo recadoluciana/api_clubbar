@@ -44,6 +44,7 @@ from app.models.reserva_ingresso import ReservaIngresso
 from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY
 
 from app.services.carrinho_service import get_carrinho
+from app.services.precos_cardapio import preco_item_loja
 from app.services.cliente_service import get_cliente
 from app.services.localidade_entrega_service import resolver_localidade_entrega
 from app.services.venda_service import criar_ou_obter_venda_idempotente, gerar_token_qr
@@ -259,7 +260,7 @@ async def resgatar_cortesia_produto_direta(
         )
 
         preco_final, _ = calcular_preco_final(
-            item.vrpreco,
+            preco_item_loja(db, item, payload.loja_id),
             tipodesconto=item.tipodesconto,
             vrdesconto=item.vrdesconto,
             dtinidesconto=item.dtinidesconto,

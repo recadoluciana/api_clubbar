@@ -17,13 +17,14 @@ from app.core.security import get_usuario_logado
 from app.core.config import PIXABAY_API_KEY, UPLOAD_PRODUTOS
 from app.database import get_db
 from app.models.cardapio import (
-    Cardapio, CardapioItem, CardapioLoja, CardapioProgramacao, CardapioReajuste,
+    Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioProgramacao, CardapioReajuste,
     CardapioVersao, CardapioVersaoCategoria,
 )
 from app.models.categoria import Categoria
 from app.models.loja import Loja
 from app.models.produto import Produto
 from app.services.storage_service import salvar_bytes
+from app.services.precos_cardapio import preco_item_loja
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
@@ -119,6 +120,7 @@ class DadosProdutoIn(BaseModel):
     dsproduto: str | None = Field(default=None, max_length=255)
     vrprecopadrao: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     sitproduto: Literal["ATIVO", "INATIVO"]
+    cardapioloja_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def limpar_campos(self):
@@ -357,8 +359,8 @@ def _saida_cardapio(db: Session, item: Cardapio, associacao: CardapioLoja | None
     return saida
 
 
-def _preco_final_item(item: CardapioItem, agora: datetime) -> tuple[Decimal, bool]:
-    preco = Decimal(item.vrpreco)
+def _preco_final_item(item: CardapioItem, agora: datetime, preco_base: Decimal | None = None) -> tuple[Decimal, bool]:
+    preco = Decimal(preco_base if preco_base is not None else item.vrpreco)
     tipo = item.tipodesconto or "NENHUM"
     desconto = Decimal(item.vrdesconto or 0)
     ativo = (
@@ -382,6 +384,8 @@ def _conteudo(
     cardapio: Cardapio,
     *,
     incluir_inativos: bool = False,
+    loja_id: int | None = None,
+    loja_consulta_id: int | None = None,
 ) -> dict:
     categorias = (
         db.query(CardapioVersaoCategoria, Categoria)
@@ -406,10 +410,10 @@ def _conteudo(
         itens = consulta_itens.order_by(CardapioItem.idorditem).all()
         produtos = []
         for ci, produto in itens:
-            preco = Decimal(ci.vrpreco)
+            preco = preco_item_loja(db, ci, loja_id) if loja_id is not None else Decimal(ci.vrpreco)
             tipo = ci.tipodesconto or "NENHUM"
             desconto = Decimal(ci.vrdesconto or 0)
-            final, ativo = _preco_final_item(ci, agora)
+            final, ativo = _preco_final_item(ci, agora, preco)
             produtos.append({
                 "cardapioitem_id": ci.cardapioitem_id,
                 "produto_id": produto.produto_id,
@@ -422,6 +426,7 @@ def _conteudo(
                 "skuproduto": produto.skuproduto,
                 "urlfotoproduto": produto.urlfotoproduto,
                 "vrpreco": float(preco),
+                "vrpreco_loja": float(preco_item_loja(db, ci, loja_consulta_id)) if loja_consulta_id is not None else None,
                 "vrprecoprod": float(preco),
                 "vrprecofinal": float(final),
                 "cortesia_disponivel": None,
@@ -717,13 +722,74 @@ def alterar_foto_produto(organizacao_id: int, produto_id: int, dados: FotoProdut
     return _saida_produto_organizacao(produto)
 
 
+@router.get("/organizacoes/{organizacao_id}/produtos/{produto_id}/cardapios")
+def listar_cardapios_do_produto(organizacao_id: int, produto_id: int, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
+    _validar_organizacao_do_produto(organizacao_id, payload)
+    produto = db.query(Produto).filter(Produto.produto_id == produto_id, Produto.organizacao_id == organizacao_id).first()
+    if produto is None:
+        raise HTTPException(404, "Produto não encontrado na organização.")
+    consulta = (
+        db.query(Cardapio, CardapioLoja, Loja, CardapioVersao, CardapioItem)
+        .join(CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id)
+        .join(Loja, Loja.loja_id == CardapioLoja.loja_id)
+        .join(CardapioVersao, CardapioVersao.cardapio_id == Cardapio.cardapio_id)
+        .join(CardapioItem, CardapioItem.cardapioversao_id == CardapioVersao.cardapioversao_id)
+        .filter(
+            Cardapio.organizacao_id == organizacao_id,
+            Loja.organizacao_id == organizacao_id,
+            CardapioLoja.sitassociacao == "ATIVA",
+            CardapioVersao.statusversao.in_(["RASCUNHO", "PROGRAMADA", "PUBLICADA"]),
+            CardapioItem.produto_id == produto_id,
+        )
+        .order_by(Loja.nmloja, Cardapio.nmcardapio, CardapioVersao.nrversao.desc())
+    )
+    if payload.get("loja_id") is not None:
+        consulta = consulta.filter(Loja.loja_id == int(payload["loja_id"]))
+    agrupados = {}
+    for cardapio, vinculo, loja, versao, item in consulta.all():
+        chave = (int(loja.loja_id), int(cardapio.cardapio_id))
+        entrada = agrupados.setdefault(chave, {
+            "loja_id": int(loja.loja_id), "nmloja": loja.nmloja,
+            "cardapioloja_id": int(vinculo.cardapioloja_id),
+            "cardapio_id": int(cardapio.cardapio_id), "nmcardapio": cardapio.nmcardapio,
+            "versoes": [],
+        })
+        entrada["versoes"].append({"status": versao.statusversao, "preco": float(preco_item_loja(db, item, loja.loja_id))})
+    return list(agrupados.values())
+
+
 @router.patch("/organizacoes/{organizacao_id}/produtos/{produto_id}/dados")
 def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProdutoIn, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
     _validar_organizacao_do_produto(organizacao_id, payload)
     produto = db.query(Produto).filter(Produto.produto_id == produto_id, Produto.organizacao_id == organizacao_id).first()
     if produto is None:
         raise HTTPException(404, "Produto não encontrado na organização.")
-    for campo, valor in dados.model_dump().items():
+    ids = set(dados.cardapioloja_ids)
+    if ids:
+        vinculos = (db.query(CardapioLoja, Loja)
+            .join(Loja, Loja.loja_id == CardapioLoja.loja_id)
+            .join(Cardapio, Cardapio.cardapio_id == CardapioLoja.cardapio_id)
+            .filter(CardapioLoja.cardapioloja_id.in_(ids), CardapioLoja.sitassociacao == "ATIVA",
+                    Cardapio.organizacao_id == organizacao_id, Loja.organizacao_id == organizacao_id)
+            .with_for_update().all())
+        if len(vinculos) != len(ids):
+            raise HTTPException(409, "Um dos cardápios selecionados não está mais disponível.")
+        for vinculo, loja in vinculos:
+            validar_mutacao_loja(payload, organizacao_id, loja.loja_id)
+            itens = (db.query(CardapioItem).join(CardapioVersao)
+                .filter(CardapioVersao.cardapio_id == vinculo.cardapio_id,
+                        CardapioVersao.statusversao.in_(["RASCUNHO", "PROGRAMADA", "PUBLICADA"]),
+                        CardapioItem.produto_id == produto_id).all())
+            if not itens:
+                raise HTTPException(409, "O produto não está mais no cardápio selecionado.")
+            if any(i.tipodesconto == "VALOR" and Decimal(i.vrdesconto or 0) >= dados.vrprecopadrao for i in itens):
+                raise HTTPException(422, f"O desconto fixo do produto no cardápio da loja {loja.nmloja} deve ser menor que o novo preço.")
+            preco_loja = db.query(CardapioPrecoLoja).filter_by(cardapioloja_id=vinculo.cardapioloja_id, produto_id=produto_id).first()
+            if preco_loja is None:
+                preco_loja = CardapioPrecoLoja(cardapioloja_id=vinculo.cardapioloja_id, produto_id=produto_id)
+                db.add(preco_loja)
+            preco_loja.vrpreco = dados.vrprecopadrao
+    for campo, valor in dados.model_dump(exclude={"cardapioloja_ids"}).items():
         setattr(produto, campo, valor)
     db.commit()
     db.refresh(produto)
@@ -840,9 +906,11 @@ def nova_versao(cardapio_id: int, payload=Depends(get_usuario_logado), db: Sessi
 
 
 @router.get("/cardapios/versoes/{versao_id}")
-def consultar_versao(versao_id: int, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
+def consultar_versao(versao_id: int, loja_id: int | None = None, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
     versao, cardapio = _versao(db, versao_id, payload)
-    return _conteudo(db, versao, cardapio, incluir_inativos=True)
+    if loja_id is not None:
+        _associacao(db, loja_id, cardapio.cardapio_id, payload)
+    return _conteudo(db, versao, cardapio, incluir_inativos=True, loja_consulta_id=loja_id)
 
 
 @router.put("/cardapios/versoes/{versao_id}/conteudo")
@@ -859,6 +927,16 @@ def salvar_conteudo(versao_id: int, dados: ConteudoVersaoIn, payload=Depends(get
         raise HTTPException(422, "Uma ou mais categorias não pertencem à organização.")
     if db.query(Produto).filter(Produto.produto_id.in_(produtos_ids), Produto.organizacao_id == cardapio.organizacao_id).count() != len(produtos_ids):
         raise HTTPException(422, "Um ou mais produtos não pertencem à organização.")
+    descontos_fixos = [(i.produto_id, i.vrdesconto) for c in dados.categorias for i in c.itens if i.tipodesconto == "VALOR"]
+    for produto_id, desconto in descontos_fixos:
+        conflito = (db.query(CardapioPrecoLoja.cardapioprecoloja_id)
+            .join(CardapioLoja, CardapioLoja.cardapioloja_id == CardapioPrecoLoja.cardapioloja_id)
+            .filter(CardapioLoja.cardapio_id == cardapio.cardapio_id,
+                    CardapioLoja.sitassociacao == "ATIVA",
+                    CardapioPrecoLoja.produto_id == produto_id,
+                    CardapioPrecoLoja.vrpreco <= desconto).first())
+        if conflito:
+            raise HTTPException(422, "O desconto fixo deve ser menor que o preço do produto em todas as lojas associadas.")
     db.query(CardapioVersaoCategoria).filter(CardapioVersaoCategoria.cardapioversao_id == versao_id).delete(synchronize_session=False)
     db.flush()
     for categoria in dados.categorias:
@@ -1124,7 +1202,7 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db)):
     # A validação de períodos impede mais de um especial vigente por vez.
     sazonais = [item for item in candidatos if item[1].tipocardapio != "PRINCIPAL"]
     selecionado = (sazonais or candidatos)[0]
-    conteudo = _conteudo(db, selecionado[2], selecionado[1])
+    conteudo = _conteudo(db, selecionado[2], selecionado[1], loja_id=loja_id)
     conteudo["vendas_habilitadas"] = bool(
         selecionado[0].vendas_habilitadas
     )
