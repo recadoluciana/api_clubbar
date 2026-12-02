@@ -44,6 +44,7 @@ DROP TABLE IF EXISTS organizacaoestilomusical;
 DROP TABLE IF EXISTS estilomusical;
 DROP TABLE IF EXISTS cardapioreajuste;
 DROP TABLE IF EXISTS cardapioprogramacao;
+DROP TABLE IF EXISTS cardapioprecoloja;
 DROP TABLE IF EXISTS cardapioitem;
 DROP TABLE IF EXISTS cardapioversaocategoria;
 DROP TABLE IF EXISTS cardapioversao;

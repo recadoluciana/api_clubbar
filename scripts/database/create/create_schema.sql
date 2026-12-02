@@ -2436,6 +2436,17 @@ CREATE TABLE cardapioloja (
   CONSTRAINT fk_cardapioloja_loja FOREIGN KEY (loja_id) REFERENCES loja (loja_id)
 ) ENGINE=InnoDB AUTO_INCREMENT=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE cardapioprecoloja (
+  cardapioprecoloja_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  cardapioloja_id BIGINT NOT NULL,
+  produto_id BIGINT NOT NULL,
+  vrpreco DECIMAL(10,2) NOT NULL,
+  UNIQUE KEY uk_cardapioprecoloja_produto (cardapioloja_id, produto_id),
+  KEY ix_cardapioprecoloja_produto (produto_id),
+  CONSTRAINT fk_cardapioprecoloja_associacao FOREIGN KEY (cardapioloja_id) REFERENCES cardapioloja (cardapioloja_id) ON DELETE CASCADE,
+  CONSTRAINT fk_cardapioprecoloja_produto FOREIGN KEY (produto_id) REFERENCES produto (produto_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE checkout_asaas_doacao (
   checkoutasaasdoacao_id bigint NOT NULL AUTO_INCREMENT,
   checkout_asaas_id bigint NOT NULL,

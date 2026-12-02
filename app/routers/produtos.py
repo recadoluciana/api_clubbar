@@ -10,6 +10,7 @@ import traceback
 from app.database import get_db
 from app.models.categoria import Categoria
 from app.models.cardapio_padrao import ProdutoCategoriaOrg
+from app.services.precos_cardapio import preco_item_loja
 from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioProgramacao, CardapioVersao, CardapioVersaoCategoria
 from app.models.produto import Produto
 from app.models.itvenda import ItVenda
@@ -204,8 +205,9 @@ def listar_produtos_mais_vendidos(
         item_cardapio = itens_exibidos.get(produto.produto_id)
         if item_cardapio is None:
             continue
+        preco_loja = preco_item_loja(db, item_cardapio, loja_id)
         vrprecofinal, descontoativo = calcular_preco_final(
-            item_cardapio.vrpreco,
+            preco_loja,
             tipodesconto=item_cardapio.tipodesconto,
             vrdesconto=item_cardapio.vrdesconto,
             dtinidesconto=item_cardapio.dtinidesconto,
@@ -219,7 +221,7 @@ def listar_produtos_mais_vendidos(
                 "nmloja": nmloja,
                 "nmproduto": produto.nmproduto,
                 "dsproduto": produto.dsproduto or "",
-                "vrprecoprod": float(item_cardapio.vrpreco),
+                "vrprecoprod": float(preco_loja),
                 "vrprecofinal": vrprecofinal,
                 "descontoativo": descontoativo,
                 "urlfotoproduto": produto.urlfotoproduto,
@@ -402,8 +404,9 @@ def listar_produtos_por_loja(
                 existente["categorias"].append(categoria.nmcategoria)
                 existente["nmcategoria"] = ", ".join(existente["categorias"])
             continue
+        preco_loja = preco_item_loja(db, item, loja_id)
         vrprecofinal, descontoativo = calcular_preco_final(
-            item.vrpreco,
+            preco_loja,
             tipodesconto=item.tipodesconto,
             vrdesconto=item.vrdesconto,
             dtinidesconto=item.dtinidesconto,
@@ -419,7 +422,7 @@ def listar_produtos_por_loja(
                 "categorias": [categoria.nmcategoria],
                 "nmproduto": produto.nmproduto,
                 "dsproduto": produto.dsproduto,
-                "vrprecoprod": float(item.vrpreco),
+                "vrprecoprod": float(preco_loja),
                 "sitproduto": produto.sitproduto,
                 "nmcategoria": categoria.nmcategoria,
                 "urlfotoproduto": produto.urlfotoproduto,

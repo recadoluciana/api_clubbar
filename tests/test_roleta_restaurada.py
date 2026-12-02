@@ -75,7 +75,7 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
     from sqlalchemy import BigInteger, create_engine
     from sqlalchemy.ext.compiler import compiles
     from sqlalchemy.orm import Session
-    from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
+    from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao
     from app.models.carrinho import Carrinho
     from app.models.itcarrinho import ItCarrinho
     from app.models.itvenda import ItVenda
@@ -90,7 +90,7 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
         return "INTEGER"
 
     engine = create_engine("sqlite://")
-    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem,
+    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja,
                    Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:

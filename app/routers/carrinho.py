@@ -31,6 +31,7 @@ from app.services.carrinho_service import (
     revalidar_precos_carrinho,
 )
 from app.services.cortesia_produto_service import validar_cortesia_disponivel
+from app.services.precos_cardapio import preco_item_loja
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
@@ -161,8 +162,9 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 ),
             )
         cardapioitem_id_final = int(item_cardapio.cardapioitem_id)
+        preco_loja = preco_item_loja(db, item_cardapio, payload.loja_id)
         vrunitario_final, _ = calcular_preco_final(
-            item_cardapio.vrpreco,
+            preco_loja,
             tipodesconto=item_cardapio.tipodesconto,
             vrdesconto=item_cardapio.vrdesconto,
             dtinidesconto=item_cardapio.dtinidesconto,
@@ -226,7 +228,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             if existente:
                 raise HTTPException(409, "Este desconto já está no carrinho.")
             # A roleta usa o preço normal, sem acumular o desconto do cardápio.
-            preco_base_roleta = Decimal(str(item_cardapio.vrpreco))
+            preco_base_roleta = Decimal(str(preco_loja))
             vrunitario_final = (preco_base_roleta * (1 - Decimal(str(resgate.percentual_desconto or 0)) / 100)).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP)
             if preco_confirmado is not None and vrunitario_final != preco_confirmado:

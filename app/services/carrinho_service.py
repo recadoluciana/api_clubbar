@@ -16,6 +16,7 @@ from app.models.cardapio import (
 from app.models.beneficio_produto import BeneficioProdutoCampanha
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.services.taxa_service import calcular_taxa_ingresso_unitaria
+from app.services.precos_cardapio import preco_item_loja
 from decimal import Decimal
 from app.utils.datetime_utils import FUSO_BRASIL
 
@@ -115,7 +116,7 @@ def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
             # Preservamos o snapshot do carrinho até o usuário removê-lo.
             continue
         novo = _preco_final(
-            item_atual.vrpreco,
+            preco_item_loja(db, item_atual, carrinho.loja_id),
             item_atual.tipodesconto,
             item_atual.vrdesconto,
             item_atual.dtinidesconto,
