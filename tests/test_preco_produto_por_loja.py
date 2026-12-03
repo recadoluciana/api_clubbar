@@ -2,16 +2,16 @@ from decimal import Decimal
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import BigInteger, create_engine
+from sqlalchemy import BigInteger, create_engine, text
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 import main  # Registra os modelos relacionados às chaves estrangeiras.
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoCategoria
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoCategoria, CardapioVersaoPrecoLoja
 from app.models.categoria import Categoria
 from app.models.loja import Loja
 from app.models.produto import Produto
-from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, _conteudo, alterar_dados_produto, listar_cardapios_do_produto, salvar_conteudo
+from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, _conteudo, _versao_possui_alteracoes, alterar_dados_produto, listar_cardapios_do_produto, salvar_conteudo, nova_versao
 from app.services.precos_cardapio import preco_item_loja
 
 
@@ -23,7 +23,7 @@ def _bigint(_type, _compiler, **_kwargs):
 @pytest.fixture
 def cenario():
     engine = create_engine('sqlite://')
-    for modelo in (Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja):
+    for modelo in (Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
         db.add_all([
@@ -112,3 +112,47 @@ def test_desconto_fixo_nao_pode_superar_preco_especifico_da_loja(cenario):
     with pytest.raises(HTTPException, match='desconto fixo'):
         salvar_conteudo(20, dados, usuario, db)
     assert db.query(CardapioItem).filter_by(cardapioitem_id=30).one().vrpreco == Decimal('5.00')
+
+
+def test_alterar_preco_em_duas_categorias_preserva_publicado_e_outra_loja(cenario):
+    db = cenario
+    usuario = {'role': 'usuario', 'dscargo': 'SUPERADMIN', 'organizacao_id': 1}
+    db.add_all([
+        CardapioPrecoLoja(cardapioloja_id=11, produto_id=3, vrpreco=7),
+        Categoria(categoria_id=2, organizacao_id=1, nmcategoria='Outros'),
+        CardapioVersaoCategoria(cardapioversaocategoria_id=2, cardapioversao_id=20, categoria_id=2, idordcategoria=2),
+        CardapioItem(cardapioitem_id=31, cardapioversao_id=20, cardapioversaocategoria_id=2, produto_id=3, vrpreco=5),
+    ])
+    db.commit()
+    db.execute(text('PRAGMA foreign_keys=ON'))
+    rascunho = nova_versao(10, usuario, db)
+    versao = rascunho['cardapioversao_id']
+    dados = ConteudoVersaoIn(loja_id=1, precos_loja={3: Decimal('9')}, categorias=[
+        {'categoria_id': 1, 'idordcategoria': 1, 'itens': [{'produto_id': 3, 'vrpreco': 5}]},
+        {'categoria_id': 2, 'idordcategoria': 2, 'itens': [{'produto_id': 3, 'vrpreco': 5}]},
+    ])
+    salvar_conteudo(versao, dados, usuario, db)
+    itens = db.query(CardapioItem).filter_by(cardapioversao_id=versao).all()
+    assert [preco_item_loja(db, item, 1) for item in itens] == [Decimal('9.00')] * 2
+    assert [preco_item_loja(db, item, 2) for item in itens] == [Decimal('5.00')] * 2
+    assert preco_item_loja(db, db.query(CardapioItem).filter_by(cardapioitem_id=30).one(), 1) == Decimal('7.00')
+    assert _versao_possui_alteracoes(db, db.query(CardapioVersao).filter_by(cardapioversao_id=versao).one())
+    proxima = nova_versao(10, usuario, db)
+    novo_item = db.query(CardapioItem).filter_by(cardapioversao_id=proxima['cardapioversao_id']).first()
+    assert preco_item_loja(db, novo_item, 1) == Decimal('9.00')
+    alterar_dados_produto(1, 3, _dados([11]), usuario, db)
+    assert preco_item_loja(db, novo_item, 1) == Decimal('7.00')
+    assert preco_item_loja(db, novo_item, 2) == Decimal('5.00')
+
+
+def test_preco_da_loja_rejeita_desconto_maior(cenario):
+    db = cenario
+    usuario = {'role': 'usuario', 'dscargo': 'SUPERADMIN', 'organizacao_id': 1}
+    db.query(CardapioVersao).filter_by(cardapioversao_id=20).one().statusversao = 'RASCUNHO'
+    db.commit()
+    dados = ConteudoVersaoIn(loja_id=1, precos_loja={3: Decimal('3')}, categorias=[
+        {'categoria_id': 1, 'itens': [{'produto_id': 3, 'vrpreco': 10, 'tipodesconto': 'VALOR', 'vrdesconto': 4}]},
+    ])
+    with pytest.raises(HTTPException, match='desconto fixo'):
+        salvar_conteudo(20, dados, usuario, db)
+    assert db.query(CardapioVersaoPrecoLoja).count() == 0

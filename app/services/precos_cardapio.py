@@ -2,11 +2,22 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoPrecoLoja
 
 
 def preco_item_loja(db: Session, item: CardapioItem, loja_id: int) -> Decimal:
     """Resolve o preço específico da loja, preservando o preço compartilhado."""
+    preco_versao = (
+        db.query(CardapioVersaoPrecoLoja.vrpreco)
+        .join(CardapioLoja, CardapioLoja.cardapioloja_id == CardapioVersaoPrecoLoja.cardapioloja_id)
+        .filter(CardapioVersaoPrecoLoja.cardapioversao_id == item.cardapioversao_id,
+                CardapioVersaoPrecoLoja.produto_id == item.produto_id,
+                CardapioLoja.loja_id == loja_id,
+                CardapioLoja.sitassociacao == "ATIVA")
+        .scalar()
+    )
+    if preco_versao is not None:
+        return Decimal(str(preco_versao))
     preco = (
         db.query(CardapioPrecoLoja.vrpreco)
         .join(CardapioLoja, CardapioLoja.cardapioloja_id == CardapioPrecoLoja.cardapioloja_id)
