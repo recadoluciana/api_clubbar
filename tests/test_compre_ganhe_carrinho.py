@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 import main
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoPrecoLoja
 from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
 from app.models.itvenda import ItVenda
@@ -27,7 +27,7 @@ def _bigint(_type, _compiler, **_kwargs):
 @pytest.mark.parametrize('preco_especifico', [None, 12])
 def test_carrinho_agrupa_promocao_e_venda_gera_fichas_pareadas(brinde, preco_especifico):
     engine = create_engine('sqlite://')
-    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja,
+    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
                    Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:

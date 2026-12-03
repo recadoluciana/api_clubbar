@@ -8,7 +8,7 @@ import requests
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, model_validator
-from typing import Literal
+from typing import Annotated, Literal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -18,7 +18,7 @@ from app.core.config import PIXABAY_API_KEY, UPLOAD_PRODUTOS
 from app.database import get_db
 from app.models.cardapio import (
     Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioProgramacao, CardapioReajuste,
-    CardapioVersao, CardapioVersaoCategoria,
+    CardapioVersao, CardapioVersaoCategoria, CardapioVersaoPrecoLoja,
 )
 from app.models.categoria import Categoria
 from app.models.loja import Loja
@@ -173,6 +173,8 @@ class CategoriaVersaoIn(BaseModel):
 
 class ConteudoVersaoIn(BaseModel):
     categorias: list[CategoriaVersaoIn] = Field(default_factory=list)
+    loja_id: int | None = None
+    precos_loja: dict[int, Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2)]] = Field(default_factory=dict)
 
 
 class PublicarIn(BaseModel):
@@ -322,7 +324,23 @@ def _versao_possui_alteracoes(
     assinatura = _assinatura_conteudo_versao(db, versao)
     if referencia is None:
         return bool(assinatura)
-    return assinatura != _assinatura_conteudo_versao(db, referencia)
+    if assinatura != _assinatura_conteudo_versao(db, referencia):
+        return True
+    precos = db.query(CardapioVersaoPrecoLoja).filter(
+        CardapioVersaoPrecoLoja.cardapioversao_id.in_([versao.cardapioversao_id, referencia.cardapioversao_id])
+    ).all()
+    por_versao = {}
+    for preco in precos:
+        por_versao.setdefault(preco.cardapioversao_id, {})[(preco.cardapioloja_id, preco.produto_id)] = preco.vrpreco
+    atual = por_versao.get(versao.cardapioversao_id, {})
+    anterior = por_versao.get(referencia.cardapioversao_id, {})
+    for loja_produto in atual.keys() | anterior.keys():
+        padrao = db.query(CardapioPrecoLoja.vrpreco).filter_by(
+            cardapioloja_id=loja_produto[0], produto_id=loja_produto[1]
+        ).scalar()
+        if atual.get(loja_produto, padrao) != anterior.get(loja_produto, padrao):
+            return True
+    return False
 
 
 def _saida_cardapio(db: Session, item: Cardapio, associacao: CardapioLoja | None = None) -> dict:
@@ -789,6 +807,16 @@ def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProd
                 preco_loja = CardapioPrecoLoja(cardapioloja_id=vinculo.cardapioloja_id, produto_id=produto_id)
                 db.add(preco_loja)
             preco_loja.vrpreco = dados.vrprecopadrao
+            db.query(CardapioVersaoPrecoLoja).filter(
+                CardapioVersaoPrecoLoja.cardapioloja_id == vinculo.cardapioloja_id,
+                CardapioVersaoPrecoLoja.produto_id == produto_id,
+                CardapioVersaoPrecoLoja.cardapioversao_id.in_(
+                    db.query(CardapioVersao.cardapioversao_id).filter(
+                        CardapioVersao.cardapio_id == vinculo.cardapio_id,
+                        CardapioVersao.statusversao.in_(["RASCUNHO", "PUBLICADA", "PROGRAMADA"]),
+                    )
+                ),
+            ).update({CardapioVersaoPrecoLoja.vrpreco: dados.vrprecopadrao}, synchronize_session=False)
     for campo, valor in dados.model_dump(exclude={"cardapioloja_ids"}).items():
         setattr(produto, campo, valor)
     db.commit()
@@ -901,6 +929,8 @@ def nova_versao(cardapio_id: int, payload=Depends(get_usuario_logado), db: Sessi
             db.add(nc); db.flush(); mapa[cat.cardapioversaocategoria_id] = nc.cardapioversaocategoria_id
         for item in db.query(CardapioItem).filter(CardapioItem.cardapioversao_id == origem.cardapioversao_id).all():
             db.add(CardapioItem(cardapioversao_id=nova.cardapioversao_id, cardapioversaocategoria_id=mapa[item.cardapioversaocategoria_id], produto_id=item.produto_id, vrpreco=item.vrpreco, tipodesconto=item.tipodesconto, vrdesconto=item.vrdesconto, dtinidesconto=item.dtinidesconto, dtfimdesconto=item.dtfimdesconto, pccashback=item.pccashback, sititem=item.sititem, idorditem=item.idorditem))
+        for preco in db.query(CardapioVersaoPrecoLoja).filter_by(cardapioversao_id=origem.cardapioversao_id).all():
+            db.add(CardapioVersaoPrecoLoja(cardapioversao_id=nova.cardapioversao_id, cardapioloja_id=preco.cardapioloja_id, produto_id=preco.produto_id, vrpreco=preco.vrpreco))
     db.commit(); db.refresh(nova)
     return _conteudo(db, nova, cardapio, incluir_inativos=True)
 
@@ -920,6 +950,18 @@ def salvar_conteudo(versao_id: int, dados: ConteudoVersaoIn, payload=Depends(get
         raise HTTPException(409, "Somente uma versão em rascunho pode ser alterada.")
     categorias_ids = {c.categoria_id for c in dados.categorias}
     produtos_ids = {i.produto_id for c in dados.categorias for i in c.itens}
+    associacao_preco = None
+    if dados.precos_loja:
+        if dados.loja_id is None:
+            raise HTTPException(422, "Informe a loja dos preços alterados.")
+        associacao_preco = _associacao(db, dados.loja_id, cardapio.cardapio_id, payload)
+        if not set(dados.precos_loja).issubset(produtos_ids) or any(valor <= 0 for valor in dados.precos_loja.values()):
+            raise HTTPException(422, "Preços de loja inválidos.")
+        for categoria in dados.categorias:
+            for item in categoria.itens:
+                preco = dados.precos_loja.get(item.produto_id)
+                if preco is not None and item.tipodesconto == "VALOR" and item.vrdesconto >= preco:
+                    raise HTTPException(422, "O desconto fixo deve ser menor que o preço da loja.")
     for categoria in dados.categorias:
         if len({item.produto_id for item in categoria.itens}) != len(categoria.itens):
             raise HTTPException(422, "Um produto não pode aparecer duas vezes na mesma categoria.")
@@ -937,6 +979,14 @@ def salvar_conteudo(versao_id: int, dados: ConteudoVersaoIn, payload=Depends(get
                     CardapioPrecoLoja.vrpreco <= desconto).first())
         if conflito:
             raise HTTPException(422, "O desconto fixo deve ser menor que o preço do produto em todas as lojas associadas.")
+        precos_versionados = db.query(CardapioVersaoPrecoLoja).filter_by(cardapioversao_id=versao_id, produto_id=produto_id).all()
+        if any(
+            (dados.precos_loja.get(produto_id, preco.vrpreco)
+             if associacao_preco and preco.cardapioloja_id == associacao_preco.cardapioloja_id
+             else preco.vrpreco) <= desconto
+            for preco in precos_versionados
+        ):
+            raise HTTPException(422, "O desconto fixo deve ser menor que o preço do produto em todas as lojas associadas.")
     db.query(CardapioVersaoCategoria).filter(CardapioVersaoCategoria.cardapioversao_id == versao_id).delete(synchronize_session=False)
     db.flush()
     for categoria in dados.categorias:
@@ -944,6 +994,13 @@ def salvar_conteudo(versao_id: int, dados: ConteudoVersaoIn, payload=Depends(get
         db.add(vinculo); db.flush()
         for item in categoria.itens:
             db.add(CardapioItem(cardapioversao_id=versao_id, cardapioversaocategoria_id=vinculo.cardapioversaocategoria_id, produto_id=item.produto_id, vrpreco=item.vrpreco, tipodesconto=item.tipodesconto, vrdesconto=item.vrdesconto, dtinidesconto=item.dtinidesconto, dtfimdesconto=item.dtfimdesconto, pccashback=item.pccashback, sititem=item.sititem, idorditem=item.idorditem))
+    if associacao_preco:
+        for produto_id, valor in dados.precos_loja.items():
+            preco = db.query(CardapioVersaoPrecoLoja).filter_by(cardapioversao_id=versao_id, cardapioloja_id=associacao_preco.cardapioloja_id, produto_id=produto_id).first()
+            if preco is None:
+                preco = CardapioVersaoPrecoLoja(cardapioversao_id=versao_id, cardapioloja_id=associacao_preco.cardapioloja_id, produto_id=produto_id)
+                db.add(preco)
+            preco.vrpreco = valor
     db.commit()
     return _conteudo(db, versao, cardapio, incluir_inativos=True)
 
