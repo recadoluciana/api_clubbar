@@ -7,11 +7,11 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 import main  # Registra os modelos relacionados às chaves estrangeiras.
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoCategoria, CardapioVersaoPrecoLoja
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioProgramacao, CardapioVersao, CardapioVersaoCategoria, CardapioVersaoPrecoLoja
 from app.models.categoria import Categoria
 from app.models.loja import Loja
 from app.models.produto import Produto
-from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, _conteudo, _versao_possui_alteracoes, alterar_dados_produto, listar_cardapios_do_produto, salvar_conteudo, nova_versao
+from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, _conteudo, _versao_possui_alteracoes, alterar_dados_produto, cardapio_publicado, listar_cardapios_do_produto, salvar_conteudo, nova_versao
 from app.services.precos_cardapio import preco_item_loja
 
 
@@ -23,7 +23,7 @@ def _bigint(_type, _compiler, **_kwargs):
 @pytest.fixture
 def cenario():
     engine = create_engine('sqlite://')
-    for modelo in (Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja):
+    for modelo in (Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, CardapioProgramacao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
         db.add_all([
@@ -45,6 +45,22 @@ def cenario():
 
 def _dados(ids):
     return DadosProdutoIn(nmproduto='Água', vrprecopadrao=7, sitproduto='ATIVO', cardapioloja_ids=ids)
+
+
+def test_disponibilidade_consulta_apenas_itens_ativos(cenario, monkeypatch):
+    def nao_carregar_conteudo(*args, **kwargs):
+        pytest.fail('A consulta rápida não deve carregar o cardápio completo')
+
+    monkeypatch.setattr('app.routers.cardapios._conteudo', nao_carregar_conteudo)
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': True}
+    produto = cenario.query(Produto).filter_by(produto_id=3).one()
+    produto.sitproduto = 'INATIVO'
+    cenario.commit()
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': False}
+    produto.sitproduto = 'ATIVO'
+    cenario.query(CardapioItem).filter_by(cardapioitem_id=30).one().sititem = 'INATIVO'
+    cenario.commit()
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': False}
 
 
 def test_selecao_de_uma_loja_nao_altera_o_cardapio_compartilhado(cenario):
