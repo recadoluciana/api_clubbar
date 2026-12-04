@@ -1234,7 +1234,7 @@ def _programacao_valida(item: CardapioProgramacao, agora: datetime) -> bool:
 
 
 @router.get("/lojas/{loja_id}/cardapio-publicado")
-def cardapio_publicado(loja_id: int, db: Session=Depends(get_db)):
+def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False):
     _loja(db, loja_id)
     agora = _agora_brasilia()
     cardapios = db.query(CardapioLoja, Cardapio).join(
@@ -1259,6 +1259,26 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db)):
     # A validação de períodos impede mais de um especial vigente por vez.
     sazonais = [item for item in candidatos if item[1].tipocardapio != "PRINCIPAL"]
     selecionado = (sazonais or candidatos)[0]
+    if somente_disponibilidade:
+        # A tela da loja só precisa saber se há ao menos um produto ativo.
+        # Evita montar todas as categorias, fotos e preços do cardápio.
+        possui_produto = (
+            db.query(CardapioItem.cardapioitem_id)
+            .join(Produto, Produto.produto_id == CardapioItem.produto_id)
+            .join(CardapioVersaoCategoria, CardapioVersaoCategoria.cardapioversaocategoria_id == CardapioItem.cardapioversaocategoria_id)
+            .join(Categoria, Categoria.categoria_id == CardapioVersaoCategoria.categoria_id)
+            .filter(
+                CardapioItem.cardapioversao_id == selecionado[2].cardapioversao_id,
+                CardapioVersaoCategoria.cardapioversao_id == selecionado[2].cardapioversao_id,
+                CardapioItem.sititem == "ATIVO",
+                Produto.sitproduto == "ATIVO",
+                Produto.organizacao_id == selecionado[1].organizacao_id,
+                Categoria.organizacao_id == selecionado[1].organizacao_id,
+            )
+            .first()
+            is not None
+        )
+        return {"disponivel": possui_produto}
     conteudo = _conteudo(db, selecionado[2], selecionado[1], loja_id=loja_id)
     conteudo["vendas_habilitadas"] = bool(
         selecionado[0].vendas_habilitadas
