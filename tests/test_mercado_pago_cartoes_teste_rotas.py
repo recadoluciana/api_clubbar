@@ -1,5 +1,6 @@
 import asyncio
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -14,7 +15,7 @@ def preparar(monkeypatch):
     monkeypatch.setenv('MERCADO_PAGO_CARTOES_TESTE_LOJA_ID', '7')
     monkeypatch.setenv('MERCADO_PAGO_CARTOES_TESTE_CLIENTE_ID', '42')
     monkeypatch.setenv('MERCADO_PAGO_CARTOES_TESTE_PAYER_EMAIL', 'test_payer_123@testuser.com')
-    monkeypatch.setattr(rotas, 'obter_token_loja', AsyncMock(return_value=('seller-token', None)))
+    monkeypatch.setattr(rotas, 'obter_token_loja', AsyncMock(return_value=('seller-token', SimpleNamespace(public_key='TEST-public-key'))))
     monkeypatch.setattr(rotas.cartoes, '_verificar_vendedor_teste', AsyncMock())
 
 
@@ -33,7 +34,16 @@ def test_listagem_resolve_comprador_pelo_email_configurado(monkeypatch):
     monkeypatch.setattr(rotas.cartoes, 'listar_cartoes_teste', AsyncMock(return_value=[{'id': 'card-1', 'final': '1234', 'bandeira': 'visa'}]))
     result = asyncio.run(rotas.listar(7, {'role': 'cliente', 'sub': '42'}, None))
     assert result['cards'][0]['final'] == '1234'
+    assert result['public_key'] == 'TEST-public-key'
     rotas.cartoes.buscar_cliente_teste.assert_awaited_once_with(token_vendedor='seller-token', email='test_payer_123@testuser.com')
+
+
+def test_listagem_recusa_chave_de_producao(monkeypatch):
+    preparar(monkeypatch)
+    monkeypatch.setattr(rotas, 'obter_token_loja', AsyncMock(return_value=('seller-token', SimpleNamespace(public_key='APP_USR-public-key'))))
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(rotas.listar(7, {'role': 'cliente', 'sub': '42'}, None))
+    assert erro.value.status_code == 403
 
 
 def test_ambiente_producao_bloqueado_antes_de_obter_token(monkeypatch):

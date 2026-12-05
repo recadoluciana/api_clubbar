@@ -35,10 +35,14 @@ async def _contexto(loja_id: int, usuario: dict, db: Session):
 @router.get('/lojas/{loja_id}')
 async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     token, email = await _contexto(loja_id, usuario, db)
+    _, conta = await obter_token_loja(db, loja_id)
+    public_key = getattr(conta, 'public_key', None)
+    if not public_key or not public_key.startswith('TEST-'):
+        raise HTTPException(403, 'Chave pública de teste da loja indisponível.')
     cliente = await cartoes.buscar_cliente_teste(token_vendedor=token, email=email)
     if not cliente:
-        return {'customer_id': None, 'cards': []}
-    return {'customer_id': cliente, 'cards': await cartoes.listar_cartoes_teste(token_vendedor=token, cliente_id=cliente)}
+        return {'customer_id': None, 'cards': [], 'public_key': public_key}
+    return {'customer_id': cliente, 'cards': await cartoes.listar_cartoes_teste(token_vendedor=token, cliente_id=cliente), 'public_key': public_key}
 
 
 @router.post('/lojas/{loja_id}')
