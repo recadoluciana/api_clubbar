@@ -27,6 +27,7 @@ from app.models.loja import Loja
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from sqlalchemy import or_, exists
 from app.services.mercado_pago_oauth_service import expira_em, renovar_tokens
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
 
 
 logger = logging.getLogger(__name__)
@@ -139,8 +140,10 @@ async def estornar_pagamento_mercado_pago(
     except httpx.RequestError as erro:
         raise HTTPException(502, "Não foi possível confirmar o estorno no Mercado Pago; procure o suporte.") from erro
     if resposta.status_code >= 500:
+        registrar_erro_mercado_pago('estornar_pagamento', resposta)
         raise HTTPException(502, "O Mercado Pago ainda não confirmou o estorno; procure o suporte.")
     if resposta.status_code >= 400:
+        registrar_erro_mercado_pago('estornar_pagamento', resposta)
         try:
             erro_mp = resposta.json()
         except ValueError:
@@ -150,18 +153,8 @@ async def estornar_pagamento_mercado_pago(
         def codigo_seguro(valor: Any) -> str:
             valor = str(valor or "")[:80]
             return valor if re.fullmatch(r"[a-zA-Z0-9_.-]+", valor) else "indisponivel"
-        def descricao_segura(valor: Any) -> str:
-            valor = str(valor or "")[:160]
-            return valor if re.fullmatch(r"[a-zA-Z0-9_ .,:'()/-]+", valor) else "indisponivel"
-        mensagem = descricao_segura(erro_mp.get("message"))
         causas = erro_mp.get("cause") or []
         codigos = [codigo_seguro(c.get("code")) for c in causas if isinstance(c, dict)] if isinstance(causas, list) else []
-        descricoes = [descricao_segura(c.get("description")) for c in causas if isinstance(c, dict)] if isinstance(causas, list) else []
-        logger.warning(
-            "Mercado Pago recusou estorno venda=%s pagamento=%s http=%s erro=%s mensagem=%s causas=%s descricoes=%s request_id=%s",
-            venda_id, payment_id, resposta.status_code, codigo_seguro(erro_mp.get("error")),
-            mensagem, codigos, descricoes, codigo_seguro(resposta.headers.get("x-request-id")),
-        )
         if "2031" in codigos or "2030" in codigos:
             raise ReembolsoRecusadoDefinitivo(409, "O Mercado Pago informou saldo insuficiente para o estorno. O estabelecimento precisa verificar o saldo disponível.")
         raise HTTPException(409, "O Mercado Pago recusou o estorno. Procure o suporte para verificar o motivo.")
@@ -197,6 +190,7 @@ async def consultar_reembolso_mercado_pago(*, access_token: str, payment_id: str
     except httpx.RequestError as erro:
         raise HTTPException(502, 'Não foi possível consultar o reembolso no Mercado Pago.') from erro
     if resposta.status_code != 200:
+        registrar_erro_mercado_pago('consultar_reembolso', resposta)
         raise HTTPException(502, 'Não foi possível confirmar o reembolso no Mercado Pago.')
     try:
         resultado = resposta.json()
@@ -302,17 +296,7 @@ async def criar_order_checkout_pro(
             "Não foi possível conectar ao Mercado Pago para criar o checkout. Tente novamente.",
         ) from exc
     if resposta.is_error:
-        try:
-            erro = resposta.json()
-        except ValueError:
-            erro = {}
-        logger.warning(
-            "Mercado Pago recusou Order: referencia=%s status=%s erro=%s mensagem=%s",
-            external_reference,
-            resposta.status_code,
-            (erro or {}).get("error") if isinstance(erro, dict) else None,
-            (erro or {}).get("message") if isinstance(erro, dict) else None,
-        )
+        registrar_erro_mercado_pago('criar_order_checkout_pro', resposta)
         raise HTTPException(422, "O Mercado Pago recusou criar este checkout. Tente novamente.")
     retorno = resposta.json()
     if not retorno.get("id") or not retorno.get("checkout_url"):
@@ -390,16 +374,7 @@ async def criar_preferencia(
             json=dados,
         )
     if resposta.is_error:
-        try:
-            detalhe = resposta.json()
-        except ValueError:
-            detalhe = {"body": resposta.text[:500]}
-        logger.warning(
-            "Mercado Pago recusou preferência: referencia=%s status=%s detalhe=%s",
-            external_reference,
-            resposta.status_code,
-            detalhe,
-        )
+        registrar_erro_mercado_pago('criar_preferencia', resposta)
         raise HTTPException(502, "Não foi possível criar o checkout Mercado Pago.")
     retorno = resposta.json()
     if not retorno.get("id") or not (retorno.get("init_point") or retorno.get("sandbox_init_point")):
@@ -488,6 +463,7 @@ async def criar_pagamento_pix(
             "Não foi possível conectar ao Mercado Pago para gerar o PIX. Tente novamente.",
         ) from exc
     if resposta.is_error:
+        registrar_erro_mercado_pago('criar_pagamento_pix', resposta)
         if resposta.status_code >= 500:
             raise HTTPException(502, 'O Mercado Pago não confirmou a criação do PIX. Verifique o pagamento antes de tentar novamente.')
         # O detalhe do Mercado Pago é registrado no servidor sem tokens ou
@@ -498,14 +474,6 @@ async def criar_pagamento_pix(
         except ValueError:
             erro = {}
         causas = erro.get("cause") if isinstance(erro, dict) else None
-        logger.warning(
-            "Mercado Pago recusou PIX: referencia=%s status=%s erro=%s mensagem=%s causas=%s",
-            external_reference,
-            resposta.status_code,
-            (erro or {}).get("error") if isinstance(erro, dict) else None,
-            (erro or {}).get("message") if isinstance(erro, dict) else None,
-            causas,
-        )
         if pix_em_sandbox() and isinstance(causas, list) and any(
             isinstance(causa, dict) and str(causa.get("code")) == "2034"
             for causa in causas
@@ -565,6 +533,7 @@ async def criar_pagamento_cartao(
     async with httpx.AsyncClient(timeout=25) as cliente:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
     if resposta.is_error:
+        registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
         if resposta.status_code >= 500:
             raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
         raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
@@ -582,6 +551,7 @@ async def buscar_pagamento_por_referencia(*, access_token: str, external_referen
             params={"external_reference": external_reference, "sort": "date_created", "criteria": "desc"},
         )
     if resposta.is_error:
+        registrar_erro_mercado_pago('buscar_pagamento_por_referencia', resposta)
         raise HTTPException(502, "Não foi possível consultar o pagamento no Mercado Pago.")
     for pagamento in resposta.json().get("results") or []:
         if incluir_pendentes or str(pagamento.get("status") or "").lower() == "approved":
@@ -598,6 +568,7 @@ async def buscar_pagamento_por_id(*, access_token: str, payment_id: str) -> dict
     if resposta.status_code == 404:
         return None
     if resposta.is_error:
+        registrar_erro_mercado_pago('buscar_pagamento_por_id', resposta)
         raise HTTPException(502, "Não foi possível consultar a notificação Mercado Pago.")
     return resposta.json()
 
@@ -611,5 +582,6 @@ async def cancelar_pagamento_por_id(*, access_token: str, payment_id: str) -> di
             json={"status": "cancelled"},
         )
     if resposta.is_error:
+        registrar_erro_mercado_pago('cancelar_pagamento', resposta)
         raise HTTPException(502, "Não foi possível cancelar o pagamento no Mercado Pago.")
     return resposta.json()

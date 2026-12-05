@@ -10,6 +10,7 @@ from sqlalchemy import or_, exists
 from sqlalchemy.orm import Session
 
 from app.core.config import APP_ENV, ASAAS_API_KEY, MERCADO_PAGO_API_BASE_URL
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
 from app.core.credential_crypto import criptografar_credencial, descriptografar_credencial
 from app.core.permissoes_loja import validar_gerenciamento_organizacao
 from app.core.security import get_usuario_logado
@@ -849,6 +850,7 @@ async def extrato_mercado_pago(
                         'limit': 50, 'offset': cursor},
             )
             if resposta.is_error:
+                registrar_erro_mercado_pago('extrato_mercado_pago', resposta)
                 raise HTTPException(502, 'Não foi possível consultar os pagamentos no Mercado Pago.')
             dados = resposta.json()
             itens = [item for item in dados.get('results', []) if isinstance(item, dict)]

@@ -15,6 +15,7 @@ from app.database import get_db
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.routers.reconciliacao_cancelamentos import _organizacao_administradora
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
 
 router = APIRouter(prefix='/relatorio-split-mercado-pago', tags=['Relatório split Mercado Pago'])
 BASE = 'https://api.mercadopago.com/v1/reports/marketplace_sellers_sales'
@@ -61,6 +62,7 @@ async def _request(method: str, url: str, token: str, **kwargs):
     except httpx.RequestError as exc:
         raise HTTPException(502, 'Não foi possível conectar ao Mercado Pago.') from exc
     if resposta.is_error:
+        registrar_erro_mercado_pago('relatorio_split', resposta)
         raise HTTPException(502, f'Mercado Pago não conseguiu processar o relatório (HTTP {resposta.status_code}).')
     return resposta
 
