@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import HTTPException
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
 
 from app.core.config import (
     MERCADO_PAGO_API_BASE_URL,
@@ -59,6 +60,7 @@ async def trocar_codigo_por_tokens(*, code: str) -> dict:
     async with httpx.AsyncClient(timeout=20) as cliente:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/oauth/token", data=dados)
     if resposta.is_error:
+        registrar_erro_mercado_pago('autorizar_conta', resposta)
         raise HTTPException(502, "Mercado Pago recusou a autorização da conta.")
     retorno = resposta.json()
     if not retorno.get("access_token") or not retorno.get("user_id"):
@@ -78,6 +80,7 @@ async def renovar_tokens(*, refresh_token: str) -> dict:
     async with httpx.AsyncClient(timeout=20) as cliente:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/oauth/token", data=dados)
     if resposta.is_error:
+        registrar_erro_mercado_pago('renovar_autorizacao', resposta)
         raise HTTPException(502, "Não foi possível renovar a autorização Mercado Pago da loja.")
     retorno = resposta.json()
     if not retorno.get("access_token"):
@@ -93,6 +96,7 @@ async def obter_nome_usuario(*, access_token: str, user_id: str) -> str | None:
             headers={"Authorization": f"Bearer {access_token}"},
         )
     if resposta.is_error:
+        registrar_erro_mercado_pago('consultar_nome_conta', resposta)
         return None
     dados = resposta.json()
     nome = str(dados.get("nickname") or "").strip()
@@ -111,6 +115,7 @@ async def obter_dados_titular(*, access_token: str, user_id: str) -> dict[str, s
             headers={"Authorization": f"Bearer {access_token}"},
         )
     if resposta.is_error:
+        registrar_erro_mercado_pago('consultar_titular_conta', resposta)
         return {"nome": None, "email": None}
     dados = resposta.json()
     if not isinstance(dados, dict) or str(dados.get("id") or "") != str(user_id):
