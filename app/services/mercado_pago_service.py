@@ -503,6 +503,7 @@ async def criar_pagamento_cartao(
     payer_email: str | None = None, payer_document: str | None = None,
     device_id: str | None = None, chave_idempotencia: str,
     nome_loja: str | None = None,
+    customer_id_teste: str | None = None,
 ) -> dict[str, Any]:
     """Cria cartão tokenizado no checkout transparente do Mercado Pago."""
     if not card_token or not payment_method_id:
@@ -517,6 +518,8 @@ async def criar_pagamento_cartao(
     }
     if issuer_id:
         dados["issuer_id"] = issuer_id
+    if customer_id_teste:
+        dados["payer"].update({"type": "customer", "id": customer_id_teste})
     if payer_document:
         numero = "".join(c for c in payer_document if c.isdigit())
         if numero:

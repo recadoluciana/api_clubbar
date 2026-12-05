@@ -97,6 +97,7 @@ from app.services.campanha_doacao_service import (
     registrar_snapshot_doacao,
     validar_campanha_para_split,
 )
+from app.routers import mercado_pago_cartoes_teste
 from app.utils.datetime_utils import iso_utc
 
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
@@ -810,6 +811,15 @@ async def pagar_mercado_pago_cliente(
         raise HTTPException(422, 'Método de pagamento Mercado Pago não suportado.')
     if metodo in {'CREDIT_CARD', 'CREDITO'} and payload.installments not in (None, 1):
         raise HTTPException(422, 'Compras de produtos devem ser pagas em uma única parcela.')
+    customer_teste = None
+    email_teste = None
+    if payload.usar_cartao_salvo_teste:
+        if metodo not in {'CREDIT_CARD', 'CREDITO'}:
+            raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
+        token_teste, email_teste = await mercado_pago_cartoes_teste._contexto(payload.loja_id, usuario, db)
+        customer_teste = await mercado_pago_cartoes_teste.cartoes.buscar_cliente_teste(token_vendedor=token_teste, email=email_teste)
+        if not customer_teste:
+            raise HTTPException(404, 'Cliente de teste não encontrado.')
     if metodo in {'CREDIT_CARD', 'CREDITO'} and (
         not (payload.card_token or '').strip()
         or not (payload.payment_method_id or '').strip()
@@ -938,9 +948,10 @@ async def pagar_mercado_pago_cliente(
                 valor=valor_cobrado, valor_taxa_clubbar=Decimal(str(valor_taxa_clubbar)),
                 card_token=payload.card_token, payment_method_id=payload.payment_method_id or '',
                 installments=payload.installments or 1, issuer_id=payload.issuer_id,
-                payer_email=payload.payer_email or cliente.emailcliente,
+                payer_email=email_teste or payload.payer_email or cliente.emailcliente,
                 payer_document=payload.payer_document or cliente.nrcpfcliente,
                 device_id=payload.device_id, chave_idempotencia=payload.idempotency_key or str(uuid.uuid4()),
+                **({'customer_id_teste': customer_teste} if customer_teste else {}),
             )
             db.refresh(checkout, with_for_update=True)
             checkout.preference_id = str(pagamento_cartao['id'])
