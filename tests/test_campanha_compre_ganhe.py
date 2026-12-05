@@ -13,6 +13,8 @@ from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProd
 from app.models.loja import Loja
 from app.models.produto import Produto
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
+from app.models.venda import Venda
+from app.models.itvenda import ItVenda
 from app.routers import beneficios_produtos as router
 
 @compiles(BigInteger, 'sqlite')
@@ -40,6 +42,72 @@ def dados(**mudancas):
     return dict(organizacao_id=1, loja_id=1, produto_id=1, tipo='COMPRE_GANHE',
                 nmcampanha='Compre e ganhe', dthrinicio=datetime(2025,1,1),
                 **mudancas)
+
+
+def test_gerencial_separa_compras_concluidas_e_reservas(db):
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(
+            router.CampanhaIn(**dados(produto_brinde_id=1, qtlimite=5)), {}, db,
+        )
+        campanha_id = criada['campanha_id']
+        db.add_all([
+            ReservaCompreGanhe(campanha_id=campanha_id, carrinho_id=1, referencia='paga', quantidade=2, situacao='CONSUMIDA'),
+            ReservaCompreGanhe(campanha_id=campanha_id, carrinho_id=2, referencia='pendente', quantidade=1, situacao='RESERVADA'),
+            ReservaCompreGanhe(campanha_id=campanha_id, carrinho_id=3, referencia='liberada', quantidade=1, situacao='LIBERADA'),
+        ])
+        db.commit()
+        campanha = router.listar_campanhas(1, 1, {}, db)[0]
+        assert campanha['utilizacoes_confirmadas'] == 2
+        assert campanha['utilizacoes_pendentes'] == 1
+        assert campanha['restantes'] == 2
+
+
+def test_gerencial_cortesia_separa_resgates_de_sorteio_pendente(db):
+    campanha = BeneficioProdutoCampanha(
+        organizacao_id=1, loja_id=1, produto_id=1, tipo='CORTESIA',
+        nmcampanha='Cortesia', dthrinicio=datetime(2025, 1, 1), qtlimite=5,
+        situacao='ATIVA',
+    )
+    db.add(campanha)
+    db.flush()
+    db.add_all([
+        BeneficioProdutoResgate(campanha_id=campanha.beneficioprodutocampanha_id, cliente_id=1, produto_id=1, percentual_desconto=100, situacao='DISPONIVEL'),
+        BeneficioProdutoResgate(campanha_id=campanha.beneficioprodutocampanha_id, cliente_id=2, produto_id=1, percentual_desconto=100, situacao='USADO'),
+        BeneficioProdutoResgate(campanha_id=campanha.beneficioprodutocampanha_id, cliente_id=3, produto_id=1, percentual_desconto=100, situacao='SORTEADO'),
+    ])
+    db.commit()
+    with patch.object(router, 'validar_mutacao_loja'):
+        resultado = router.listar_campanhas(1, 1, {}, db)[0]
+    assert resultado['utilizacoes_confirmadas'] == 2
+    assert resultado['utilizacoes_pendentes'] == 1
+    assert resultado['restantes'] == 2
+
+
+@pytest.mark.parametrize('tipo,unidades', [('PERCENTUAL', 1), ('PACOTE', 2)])
+def test_gerencial_conta_vendas_pagas_separadas_de_pendentes(db, tipo, unidades):
+    Venda.__table__.create(db.get_bind())
+    ItVenda.__table__.create(db.get_bind())
+    campanha = BeneficioProdutoCampanha(
+        organizacao_id=1, loja_id=1, produto_id=1, tipo=tipo, nmcampanha='Promoção',
+        dthrinicio=datetime(2025, 1, 1), qtlimite=5, qtitenspacote=unidades,
+        situacao='ATIVA',
+    )
+    db.add(campanha)
+    db.flush()
+    for numero, situacao in enumerate(('PAGA', 'PENDENTE', 'CANCELADA'), start=1):
+        venda = Venda(organizacao_id=1, loja_id=1, tipovenda='PRODUTO', sitvenda=situacao)
+        db.add(venda)
+        db.flush()
+        for unidade in range(unidades):
+            db.add(ItVenda(venda_id=venda.venda_id, tipoitem='PRODUTO', produto_id=1,
+                           beneficioprodutocampanha_id=campanha.beneficioprodutocampanha_id,
+                           vrunititvenda=10, sititvenda='ATIVO', qrtokenitvenda=f'{numero}-{unidade}'))
+    db.commit()
+    with patch.object(router, 'validar_mutacao_loja'):
+        resultado = router.listar_campanhas(1, 1, {}, db)[0]
+    assert resultado['utilizacoes_confirmadas'] == 1
+    assert resultado['utilizacoes_pendentes'] == 1
+    assert resultado['restantes'] == 3
 
 @pytest.mark.parametrize('brinde_id', [1, 2])
 def test_criar_listar_editar_e_exibir_oferta(db, brinde_id):

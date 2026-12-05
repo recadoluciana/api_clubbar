@@ -276,6 +276,32 @@ def _total_unidades_promocionais(
     )
 
 
+def _total_utilizacoes_confirmadas(db: Session, campanha: BeneficioProdutoCampanha) -> int:
+    """Conta resgates ou compras concluídas, sem ocupar reservas pendentes."""
+    campanha_id = int(campanha.beneficioprodutocampanha_id)
+    if campanha.tipo == "COMPRE_GANHE":
+        return int(db.query(func.coalesce(func.sum(ReservaCompreGanhe.quantidade), 0)).filter(
+            ReservaCompreGanhe.campanha_id == campanha_id,
+            ReservaCompreGanhe.situacao == "CONSUMIDA",
+        ).scalar() or 0)
+    if campanha.tipo in ("CORTESIA", "ROLETA"):
+        situacoes = ("DISPONIVEL", "USADO") if campanha.tipo == "CORTESIA" else ("USADO",)
+        return int(db.query(func.count(BeneficioProdutoResgate.beneficioprodutoresgate_id)).filter(
+            BeneficioProdutoResgate.campanha_id == campanha_id,
+            BeneficioProdutoResgate.situacao.in_(situacoes),
+        ).scalar() or 0)
+    if campanha.tipo in ("PACOTE", "PERCENTUAL"):
+        unidades = int(db.query(func.count(ItVenda.itvenda_id)).join(
+            Venda, Venda.venda_id == ItVenda.venda_id,
+        ).filter(
+            ItVenda.beneficioprodutocampanha_id == campanha_id,
+            ItVenda.sititvenda == "ATIVO",
+            Venda.sitvenda == "PAGA",
+        ).scalar() or 0)
+        return unidades // int(campanha.qtitenspacote or 1) if campanha.tipo == "PACOTE" else unidades
+    return 0
+
+
 def _cortesia_ja_resgatada(db: Session, *, cliente_id: int, campanha_id: int, bloquear: bool = False) -> bool:
     consulta = db.query(BeneficioProdutoResgate.beneficioprodutoresgate_id).filter(
         BeneficioProdutoResgate.cliente_id == cliente_id,
@@ -370,10 +396,9 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
     ids_produtos = {int(i.produto_id) for i in itens}
     ids_produtos.update(int(i.produto_brinde_id) for i in itens if i.produto_brinde_id is not None)
     produtos = {int(p.produto_id): p.nmproduto for p in db.query(Produto).filter(Produto.produto_id.in_(ids_produtos or {-1})).all()}
-    return [
-        _campanha_out(
-            i,
-            resgates=(
+    resultado = []
+    for i in itens:
+        ocupadas = (
                 _total_reservas_compre_ganhe(db, int(i.beneficioprodutocampanha_id))
                 if i.tipo == "COMPRE_GANHE"
                 else _total_pacotes_vendidos(db, i)
@@ -383,12 +408,17 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
                 else _total_roletas_utilizadas(db, int(i.beneficioprodutocampanha_id))
                 if i.tipo == "ROLETA"
                 else _total_resgates_validos(db, int(i.beneficioprodutocampanha_id))
-            ),
+        )
+        confirmadas = _total_utilizacoes_confirmadas(db, i)
+        dados = _campanha_out(
+            i, resgates=ocupadas,
             nmproduto=produtos.get(int(i.produto_id), "Produto"),
             nmproduto_brinde=produtos.get(int(i.produto_brinde_id), "Produto") if i.produto_brinde_id is not None else None,
         )
-        for i in itens
-    ]
+        dados["utilizacoes_confirmadas"] = confirmadas
+        dados["utilizacoes_pendentes"] = max(0, ocupadas - confirmadas)
+        resultado.append(dados)
+    return resultado
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
