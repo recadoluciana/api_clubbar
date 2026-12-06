@@ -17,6 +17,7 @@ from app.core.config import (
     APP_ENV,
     MERCADO_PAGO_API_BASE_URL,
     MERCADO_PAGO_OAUTH_TEST_TOKEN,
+    MERCADO_PAGO_TEST_DISABLE_SPLIT,
     MERCADO_PAGO_TEST_PAYER_EMAIL,
     PUBLIC_API_BASE_URL,
     PUBLIC_CLIENT_BASE_URL,
@@ -436,7 +437,7 @@ async def criar_pagamento_pix(
             "identification": {"type": tipo_documento, "number": numero_documento},
         },
     }
-    if valor_taxa_clubbar > 0:
+    if valor_taxa_clubbar > 0 and not MERCADO_PAGO_TEST_DISABLE_SPLIT:
         dados["application_fee"] = float(valor_taxa_clubbar)
     if PUBLIC_API_BASE_URL:
         dados["notification_url"] = f"{PUBLIC_API_BASE_URL}/mercado-pago/webhook"
@@ -542,7 +543,7 @@ async def criar_pagamento_cartao(
     if not isinstance(retorno_log, dict):
         retorno_log = {}
     logger.info(
-        'Mercado Pago pagamento_cartao resposta http=%s request_id=%s external_reference=%s payment_id=%s status=%s status_detail=%s live_mode=%s application_fee=%s',
+        'Mercado Pago pagamento_cartao resposta http=%s request_id=%s external_reference=%s payment_id=%s status=%s status_detail=%s live_mode=%s split_enabled=%s application_fee=%s',
         resposta.status_code,
         resposta.headers.get('x-request-id') or 'indisponivel',
         external_reference,
@@ -550,6 +551,7 @@ async def criar_pagamento_cartao(
         retorno_log.get('status') or 'indisponivel',
         retorno_log.get('status_detail') or 'indisponivel',
         retorno_log.get('live_mode'),
+        'nao' if MERCADO_PAGO_TEST_DISABLE_SPLIT else 'sim',
         retorno_log.get('application_fee') or dados.get('application_fee') or 0,
     )
     if resposta.is_error:
