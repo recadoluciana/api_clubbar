@@ -68,5 +68,29 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resultado['resumo']['liquido'], 51)
 
 
+class FiltroExtratoTitularTest(unittest.TestCase):
+    def test_somente_lojas_do_titular_e_organizacao_e_respeita_escopo(self):
+        from sqlalchemy import create_engine, text, select
+        from app.models.checkout_mercadopago import CheckoutMercadoPago
+        from app.models.loja import Loja
+        from app.routers.titularfinanceiro import _filtro_lojas_extrato
+
+        engine = create_engine('sqlite:///:memory:')
+        with engine.begin() as conn:
+            conn.execute(text('CREATE TABLE loja (loja_id INTEGER, organizacao_id INTEGER, titularfinanceiro_id INTEGER)'))
+            conn.execute(text('CREATE TABLE checkout_mercadopago (checkout_mercadopago_id INTEGER, loja_id INTEGER)'))
+            conn.execute(text('INSERT INTO loja VALUES (1, 1, 10), (2, 1, 10), (3, 1, 20), (4, 2, 10)'))
+            conn.execute(text('INSERT INTO checkout_mercadopago VALUES (1, 1), (2, 2), (3, 3), (4, 4)'))
+            loja = SimpleNamespace(**{name: Loja.__table__.c[name] for name in ('loja_id', 'organizacao_id', 'titularfinanceiro_id')})
+            checkout = CheckoutMercadoPago.__table__.c
+            db = SimpleNamespace(query=lambda column: select(column))
+            with patch('app.routers.titularfinanceiro.Loja', loja):
+                def ids(escopo):
+                    filtro = _filtro_lojas_extrato(db, 1, 10, 1, escopo)
+                    return list(conn.execute(select(checkout.checkout_mercadopago_id).where(filtro).order_by(checkout.checkout_mercadopago_id)).scalars())
+                self.assertEqual(ids(None), [1, 2])
+                self.assertEqual(ids(1), [1])
+
+
 if __name__ == '__main__':
     unittest.main()
