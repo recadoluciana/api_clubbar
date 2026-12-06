@@ -818,7 +818,6 @@ async def diagnostico_pagamento_mercado_pago(
     conta_id: int,
     chave: str | None = None,
     db: Session = Depends(get_db),
-    payload: dict = Depends(get_usuario_logado),
 ):
     """Consulta um pagamento sandbox usando a credencial OAuth da loja.
 
@@ -830,9 +829,7 @@ async def diagnostico_pagamento_mercado_pago(
         and chave == 'clubbar-sandbox-diagnostico-20261205'
     )
     if not acesso_temporario:
-        _validar_escopo(payload, organizacao_id)
-        if str(payload.get('dscargo') or '').upper() not in {'SUPERADMIN', 'ADMIN'}:
-            raise HTTPException(403, 'Somente administradores podem consultar pagamentos da conta Mercado Pago.')
+        raise HTTPException(401, 'Autenticação administrativa necessária.')
     _, loja = _resolver_titular(db, organizacao_id, payload, loja_id=loja_id)
     conta = db.query(LojaMercadoPago).filter_by(
         lojamercadopago_id=conta_id,
