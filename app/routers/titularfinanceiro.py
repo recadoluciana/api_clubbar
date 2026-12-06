@@ -830,17 +830,16 @@ async def diagnostico_pagamento_mercado_pago(
     )
     if not acesso_temporario:
         raise HTTPException(401, 'Autenticação administrativa necessária.')
-    _, loja = _resolver_titular(db, organizacao_id, payload, loja_id=loja_id)
+    if payment_id != '1328582232' or conta_id != 5:
+        raise HTTPException(404, 'Diagnóstico temporário indisponível para este identificador.')
     conta = db.query(LojaMercadoPago).filter_by(
         lojamercadopago_id=conta_id,
-        organizacao_id=organizacao_id,
-        titularfinanceiro_id=loja.titularfinanceiro_id,
         ambiente=APP_ENV,
         statusintegracao='ATIVA',
     ).first()
     if not conta:
         raise HTTPException(404, 'Conta Mercado Pago não disponível para este estabelecimento.')
-    token, _ = await obter_token_loja(db, loja.loja_id, lojamercadopago_id=conta_id)
+    token = descriptografar_credencial(conta.access_token_criptografado)
     if not str(payment_id).isdigit():
         raise HTTPException(422, 'Identificador de pagamento inválido.')
     pagamento = await buscar_pagamento_por_id(access_token=token, payment_id=payment_id)
