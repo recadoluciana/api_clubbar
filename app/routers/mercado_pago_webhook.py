@@ -98,14 +98,6 @@ async def receber_webhook_mercado_pago(request: Request):
     if query_payment_id and query_payment_id.lower() != payment_id.lower():
         raise HTTPException(400, 'Identificador do pagamento divergente.')
 
-    logger.info(
-        'Webhook Mercado Pago aceito payment_id=%s user_id=%s modo=%s request_id=%s',
-        payment_id,
-        user_id,
-        'producao' if corpo.get('live_mode') is True else 'teste' if corpo.get('live_mode') is False else 'desconhecido',
-        request.headers.get('x-request-id') or 'indisponivel',
-    )
-
     db: Session = SessionLocal()
     try:
         configuracoes = db.query(LojaMercadoPago).filter(

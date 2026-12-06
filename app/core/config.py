@@ -72,13 +72,6 @@ MERCADO_PAGO_OAUTH_TEST_TOKEN = (
 MERCADO_PAGO_TEST_PAYER_EMAIL = os.getenv(
     "MERCADO_PAGO_TEST_PAYER_EMAIL", ""
 ).strip().lower()
-# Diagnóstico temporário: permite comparar cartão sem split no sandbox.
-# Nunca é permitido em produção.
-MERCADO_PAGO_TEST_DISABLE_SPLIT = (
-    APP_ENV in {"development", "test", "testing"}
-    and os.getenv("MERCADO_PAGO_TEST_DISABLE_SPLIT", "false").strip().lower()
-    in {"true", "1", "yes"}
-)
 if APP_ENV in {"production", "prod"} and MERCADO_PAGO_OAUTH_TEST_TOKEN:
     raise RuntimeError("OAuth de sandbox Mercado Pago não pode ser ativado em produção")
 MERCADO_PAGO_WEBHOOK_SECRET = os.getenv("MERCADO_PAGO_WEBHOOK_SECRET", "").strip()

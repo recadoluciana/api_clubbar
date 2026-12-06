@@ -41,10 +41,7 @@ from app.services.compre_ganhe_reserva_service import reservar_para_pagamento, l
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.reserva_ingresso import ReservaIngresso
-from app.core.config import (
-    APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY,
-    MERCADO_PAGO_OAUTH_TEST_TOKEN,
-)
+from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY
 
 from app.services.carrinho_service import get_carrinho
 from app.services.precos_cardapio import preco_item_loja
@@ -100,7 +97,6 @@ from app.services.campanha_doacao_service import (
     registrar_snapshot_doacao,
     validar_campanha_para_split,
 )
-from app.routers import mercado_pago_cartoes_teste
 from app.utils.datetime_utils import iso_utc
 
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
@@ -814,15 +810,6 @@ async def pagar_mercado_pago_cliente(
         raise HTTPException(422, 'Método de pagamento Mercado Pago não suportado.')
     if metodo in {'CREDIT_CARD', 'CREDITO'} and payload.installments not in (None, 1):
         raise HTTPException(422, 'Compras de produtos devem ser pagas em uma única parcela.')
-    customer_teste = None
-    email_teste = None
-    if payload.usar_cartao_salvo_teste:
-        if metodo not in {'CREDIT_CARD', 'CREDITO'}:
-            raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
-        token_teste, email_teste = await mercado_pago_cartoes_teste._contexto(payload.loja_id, usuario, db)
-        customer_teste = await mercado_pago_cartoes_teste.cartoes.buscar_cliente_teste(token_vendedor=token_teste, email=email_teste)
-        if not customer_teste:
-            raise HTTPException(404, 'Cliente de teste não encontrado.')
     if metodo in {'CREDIT_CARD', 'CREDITO'} and (
         not (payload.card_token or '').strip()
         or not (payload.payment_method_id or '').strip()
@@ -880,13 +867,6 @@ async def pagar_mercado_pago_cliente(
         # A tentativa anterior não pode continuar elegível enquanto o novo
         # método é criado. O webhook também ignora checkouts cancelados.
         token, conta_mp = await obter_token_mercado_pago_loja(db, payload.loja_id)
-        if (payload.usar_cartao_salvo_teste and MERCADO_PAGO_OAUTH_TEST_TOKEN
-                and not str(conta_mp.public_key or '').startswith('TEST-')):
-            raise HTTPException(
-                409,
-                'A conta Mercado Pago do cartão salvo não está totalmente configurada como sandbox. '
-                'A chave pública da loja deve começar com TEST-.',
-            )
         referencia = f'MP-{APP_ENV.upper()}-CLIENT-{carrinho_id}-{uuid.uuid4().hex[:12]}'
         valor_cashback, debitos = reservar_uso(
             db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id,
@@ -958,10 +938,9 @@ async def pagar_mercado_pago_cliente(
                 valor=valor_cobrado, valor_taxa_clubbar=Decimal(str(valor_taxa_clubbar)),
                 card_token=payload.card_token, payment_method_id=payload.payment_method_id or '',
                 installments=payload.installments or 1, issuer_id=payload.issuer_id,
-                payer_email=email_teste or payload.payer_email or cliente.emailcliente,
+                payer_email=payload.payer_email or cliente.emailcliente,
                 payer_document=payload.payer_document or cliente.nrcpfcliente,
                 device_id=payload.device_id, chave_idempotencia=payload.idempotency_key or str(uuid.uuid4()),
-                **({'customer_id_teste': customer_teste} if customer_teste else {}),
             )
             db.refresh(checkout, with_for_update=True)
             checkout.preference_id = str(pagamento_cartao['id'])

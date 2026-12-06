@@ -17,7 +17,6 @@ from app.core.config import (
     APP_ENV,
     MERCADO_PAGO_API_BASE_URL,
     MERCADO_PAGO_OAUTH_TEST_TOKEN,
-    MERCADO_PAGO_TEST_DISABLE_SPLIT,
     MERCADO_PAGO_TEST_PAYER_EMAIL,
     PUBLIC_API_BASE_URL,
     PUBLIC_CLIENT_BASE_URL,
@@ -437,7 +436,7 @@ async def criar_pagamento_pix(
             "identification": {"type": tipo_documento, "number": numero_documento},
         },
     }
-    if valor_taxa_clubbar > 0 and not MERCADO_PAGO_TEST_DISABLE_SPLIT:
+    if valor_taxa_clubbar > 0:
         dados["application_fee"] = float(valor_taxa_clubbar)
     if PUBLIC_API_BASE_URL:
         dados["notification_url"] = f"{PUBLIC_API_BASE_URL}/mercado-pago/webhook"
@@ -504,7 +503,6 @@ async def criar_pagamento_cartao(
     payer_email: str | None = None, payer_document: str | None = None,
     device_id: str | None = None, chave_idempotencia: str,
     nome_loja: str | None = None,
-    customer_id_teste: str | None = None,
 ) -> dict[str, Any]:
     """Cria cartão tokenizado no checkout transparente do Mercado Pago."""
     if not card_token or not payment_method_id:
@@ -519,8 +517,6 @@ async def criar_pagamento_cartao(
     }
     if issuer_id:
         dados["issuer_id"] = issuer_id
-    if customer_id_teste:
-        dados["payer"].update({"type": "customer", "id": customer_id_teste})
     if payer_document:
         numero = "".join(c for c in payer_document if c.isdigit())
         if numero:
@@ -536,39 +532,8 @@ async def criar_pagamento_cartao(
         headers["X-meli-session-id"] = device_id
     async with httpx.AsyncClient(timeout=25) as cliente:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
-    try:
-        retorno_log = resposta.json()
-    except ValueError:
-        retorno_log = {}
-    if not isinstance(retorno_log, dict):
-        retorno_log = {}
-    logger.info(
-        'Mercado Pago pagamento_cartao resposta http=%s request_id=%s external_reference=%s payment_id=%s status=%s status_detail=%s live_mode=%s split_enabled=%s application_fee=%s',
-        resposta.status_code,
-        resposta.headers.get('x-request-id') or 'indisponivel',
-        external_reference,
-        retorno_log.get('id') or 'indisponivel',
-        retorno_log.get('status') or 'indisponivel',
-        retorno_log.get('status_detail') or 'indisponivel',
-        retorno_log.get('live_mode'),
-        'nao' if MERCADO_PAGO_TEST_DISABLE_SPLIT else 'sim',
-        retorno_log.get('application_fee') or dados.get('application_fee') or 0,
-    )
     if resposta.is_error:
         registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
-        codigos_resposta = {str(retorno_log.get('code') or '')}
-        causas_resposta = retorno_log.get('cause') or retorno_log.get('causes') or []
-        if isinstance(causas_resposta, list):
-            codigos_resposta.update(
-                str(causa.get('code') or '') for causa in causas_resposta
-                if isinstance(causa, dict)
-            )
-        if '2034' in codigos_resposta:
-            raise HTTPException(
-                409,
-                'O Mercado Pago recusou porque comprador, vendedor ou aplicação pertencem a ambientes diferentes. '
-                'Use somente contas e chaves de teste no sandbox.',
-            )
         if resposta.status_code >= 500:
             raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
         raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
