@@ -810,51 +810,6 @@ def contas_extrato_mercado_pago(organizacao_id: int, loja_id: int, db: Session =
     return [{'id': c.lojamercadopago_id, 'nome': c.mercadopago_nome, 'conta': c.mercadopago_user_id, 'status': c.statusintegracao, 'disponivel': bool(c.access_token_criptografado)} for c in contas]
 
 
-@router.get('/organizacao/{organizacao_id}/pagamento-mercado-pago/{payment_id}/diagnostico')
-async def diagnostico_pagamento_mercado_pago(
-    organizacao_id: int,
-    payment_id: str,
-    loja_id: int,
-    conta_id: int,
-    chave: str | None = None,
-    db: Session = Depends(get_db),
-):
-    """Consulta um pagamento sandbox usando a credencial OAuth da loja.
-
-    Rota administrativa temporária para investigação; nunca devolve a credencial
-    nem o payload completo do Mercado Pago.
-    """
-    acesso_temporario = (
-        APP_ENV == 'development'
-        and chave == 'clubbar-sandbox-diagnostico-20261205'
-    )
-    if not acesso_temporario:
-        raise HTTPException(401, 'Autenticação administrativa necessária.')
-    if payment_id != '1328582232' or conta_id != 5:
-        raise HTTPException(404, 'Diagnóstico temporário indisponível para este identificador.')
-    conta = db.query(LojaMercadoPago).filter_by(
-        lojamercadopago_id=conta_id,
-        ambiente=APP_ENV,
-        statusintegracao='ATIVA',
-    ).first()
-    if not conta:
-        raise HTTPException(404, 'Conta Mercado Pago não disponível para este estabelecimento.')
-    token = descriptografar_credencial(conta.access_token_criptografado)
-    if not str(payment_id).isdigit():
-        raise HTTPException(422, 'Identificador de pagamento inválido.')
-    pagamento = await buscar_pagamento_por_id(access_token=token, payment_id=payment_id)
-    if pagamento is None:
-        raise HTTPException(404, 'Pagamento não encontrado no Mercado Pago.')
-    return {
-        chave: pagamento.get(chave)
-        for chave in (
-            'id', 'status', 'status_detail', 'transaction_amount',
-            'date_created', 'date_approved', 'application_fee',
-            'collector_id', 'external_reference', 'live_mode',
-        )
-    }
-
-
 @router.get('/organizacao/{organizacao_id}/extrato-mercado-pago')
 async def extrato_mercado_pago(
     organizacao_id: int, loja_id: int, data_inicio: date | None = None,
