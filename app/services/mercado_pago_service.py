@@ -535,6 +535,23 @@ async def criar_pagamento_cartao(
         headers["X-meli-session-id"] = device_id
     async with httpx.AsyncClient(timeout=25) as cliente:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
+    try:
+        retorno_log = resposta.json()
+    except ValueError:
+        retorno_log = {}
+    if not isinstance(retorno_log, dict):
+        retorno_log = {}
+    logger.info(
+        'Mercado Pago pagamento_cartao resposta http=%s request_id=%s external_reference=%s payment_id=%s status=%s status_detail=%s live_mode=%s application_fee=%s',
+        resposta.status_code,
+        resposta.headers.get('x-request-id') or 'indisponivel',
+        external_reference,
+        retorno_log.get('id') or 'indisponivel',
+        retorno_log.get('status') or 'indisponivel',
+        retorno_log.get('status_detail') or 'indisponivel',
+        retorno_log.get('live_mode'),
+        retorno_log.get('application_fee') or dados.get('application_fee') or 0,
+    )
     if resposta.is_error:
         registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
         if resposta.status_code >= 500:
