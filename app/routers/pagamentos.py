@@ -41,7 +41,10 @@ from app.services.compre_ganhe_reserva_service import reservar_para_pagamento, l
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.reserva_ingresso import ReservaIngresso
-from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY
+from app.core.config import (
+    APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY,
+    MERCADO_PAGO_OAUTH_TEST_TOKEN,
+)
 
 from app.services.carrinho_service import get_carrinho
 from app.services.precos_cardapio import preco_item_loja
@@ -877,6 +880,13 @@ async def pagar_mercado_pago_cliente(
         # A tentativa anterior não pode continuar elegível enquanto o novo
         # método é criado. O webhook também ignora checkouts cancelados.
         token, conta_mp = await obter_token_mercado_pago_loja(db, payload.loja_id)
+        if (payload.usar_cartao_salvo_teste and MERCADO_PAGO_OAUTH_TEST_TOKEN
+                and not str(conta_mp.public_key or '').startswith('TEST-')):
+            raise HTTPException(
+                409,
+                'A conta Mercado Pago do cartão salvo não está totalmente configurada como sandbox. '
+                'A chave pública da loja deve começar com TEST-.',
+            )
         referencia = f'MP-{APP_ENV.upper()}-CLIENT-{carrinho_id}-{uuid.uuid4().hex[:12]}'
         valor_cashback, debitos = reservar_uso(
             db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id,

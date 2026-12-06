@@ -554,6 +554,19 @@ async def criar_pagamento_cartao(
     )
     if resposta.is_error:
         registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
+        codigos_resposta = {str(retorno_log.get('code') or '')}
+        causas_resposta = retorno_log.get('cause') or retorno_log.get('causes') or []
+        if isinstance(causas_resposta, list):
+            codigos_resposta.update(
+                str(causa.get('code') or '') for causa in causas_resposta
+                if isinstance(causa, dict)
+            )
+        if '2034' in codigos_resposta:
+            raise HTTPException(
+                409,
+                'O Mercado Pago recusou porque comprador, vendedor ou aplicação pertencem a ambientes diferentes. '
+                'Use somente contas e chaves de teste no sandbox.',
+            )
         if resposta.status_code >= 500:
             raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
         raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
