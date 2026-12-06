@@ -44,6 +44,8 @@ class PagarNovoIn(BaseModel):
 
     # Mercado Pago Cartão
     card_token: Optional[str] = None
+    usar_cartao_salvo_teste: bool = False
+    usar_cartao_salvo: bool = False
     payer_email: Optional[str] = None
     payer_document: Optional[str] = None
     payer_document_type: Optional[str] = None
