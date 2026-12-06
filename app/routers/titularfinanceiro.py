@@ -810,17 +810,29 @@ def contas_extrato_mercado_pago(organizacao_id: int, loja_id: int, db: Session =
     return [{'id': c.lojamercadopago_id, 'nome': c.mercadopago_nome, 'conta': c.mercadopago_user_id, 'status': c.statusintegracao, 'disponivel': bool(c.access_token_criptografado)} for c in contas]
 
 
+def _filtro_lojas_extrato(db, organizacao_id, titularfinanceiro_id, loja_id, loja_escopo):
+    if titularfinanceiro_id is None or loja_escopo is not None:
+        return CheckoutMercadoPago.loja_id == loja_id
+    lojas_titular = db.query(Loja.loja_id).filter(
+        Loja.organizacao_id == organizacao_id,
+        Loja.titularfinanceiro_id == titularfinanceiro_id,
+    )
+    return CheckoutMercadoPago.loja_id.in_(lojas_titular)
+
+
 @router.get('/organizacao/{organizacao_id}/extrato-mercado-pago')
 async def extrato_mercado_pago(
     organizacao_id: int, loja_id: int, data_inicio: date | None = None,
     data_fim: date | None = None, offset: int = 0,
     db: Session = Depends(get_db), payload: dict = Depends(get_usuario_logado),
-    conta_id: int | None = None,
+    conta_id: int | None = None, titularfinanceiro_id: int | None = None,
 ):
     _validar_escopo(payload, organizacao_id)
     if str(payload.get('dscargo') or '').upper() not in {'SUPERADMIN', 'ADMIN'}:
         raise HTTPException(403, 'Somente administradores podem consultar pagamentos da conta Mercado Pago.')
-    _, loja = _resolver_titular(db, organizacao_id, payload, loja_id=loja_id)
+    _, loja = _resolver_titular(db, organizacao_id, payload, loja_id=loja_id, titularfinanceiro_id=titularfinanceiro_id)
+    if titularfinanceiro_id is not None and (not loja or loja.titularfinanceiro_id != titularfinanceiro_id):
+        raise HTTPException(409, "O titular não está vinculado ao estabelecimento.")
     if conta_id is None:
         token, conta = await obter_token_loja(db, loja.loja_id)
     else:
@@ -863,8 +875,11 @@ async def extrato_mercado_pago(
                     condicoes.append(CheckoutMercadoPago.payment_id.in_(ids))
                 if refs:
                     condicoes.append(CheckoutMercadoPago.external_reference.in_(refs))
+                filtro_lojas = _filtro_lojas_extrato(
+                    db, organizacao_id, titularfinanceiro_id, loja.loja_id, payload.get('loja_id'),
+                )
                 checkouts = db.query(CheckoutMercadoPago).filter(
-                    CheckoutMercadoPago.loja_id == loja.loja_id, CheckoutMercadoPago.lojamercadopago_id == conta.lojamercadopago_id, or_(*condicoes),
+                    filtro_lojas, CheckoutMercadoPago.lojamercadopago_id == conta.lojamercadopago_id, or_(*condicoes),
                 ).all()
                 por_id = {str(c.payment_id): c for c in checkouts if c.payment_id}
                 por_ref = {str(c.external_reference): c for c in checkouts if c.external_reference}
@@ -903,6 +918,7 @@ async def extrato_mercado_pago(
     pagamentos = [{
         'id': str(item.get('id') or ''), 'data': item.get('date_created'),
         'descricao': item.get('description') or 'Pagamento',
+        'loja_id': getattr(checkout, 'loja_id', None),
         'tipo_venda': tipo,
         'itens': eventos_por_reserva.get(checkout.reserva_ingresso_id, []) if tipo == 'INGRESSO' else produtos_por_venda.get(checkout.venda_id, []),
         'nome_cliente': ' '.join(
