@@ -813,6 +813,10 @@ async def pagar_mercado_pago_cliente(
         raise HTTPException(422, 'Compras de produtos devem ser pagas em uma única parcela.')
     customer_teste = None
     email_teste = None
+    if payload.usar_cartao_salvo and payload.usar_cartao_salvo_teste:
+        raise HTTPException(422, 'Seleção de cartão inválida.')
+    if payload.usar_cartao_salvo and metodo not in {'CREDIT_CARD', 'CREDITO'}:
+        raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
     if payload.usar_cartao_salvo_teste:
         if metodo not in {'CREDIT_CARD', 'CREDITO'}:
             raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
@@ -877,6 +881,12 @@ async def pagar_mercado_pago_cliente(
         # A tentativa anterior não pode continuar elegível enquanto o novo
         # método é criado. O webhook também ignora checkouts cancelados.
         token, conta_mp = await obter_token_mercado_pago_loja(db, payload.loja_id)
+        if payload.usar_cartao_salvo:
+            from app.services.cliente_mercadopago_service import buscar_vinculo
+            vinculo = buscar_vinculo(db, payload.cliente_id, conta_mp.lojamercadopago_id)
+            if not vinculo:
+                raise HTTPException(404, 'Cartão salvo não encontrado para este estabelecimento.')
+            customer_teste = vinculo.customer_id
         referencia = f'MP-{APP_ENV.upper()}-CLIENT-{carrinho_id}-{uuid.uuid4().hex[:12]}'
         valor_cashback, debitos = reservar_uso(
             db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id,
