@@ -30,7 +30,7 @@ def test_produto_ativo_exibe_qr_sem_cache():
 @pytest.mark.parametrize(('status_item', 'entregue', 'status_venda', 'mensagem'), [
     ('CANCELADO', 'NAO', 'PAGA', 'Produto cancelado'),
     ('ATIVO', 'NAO', 'CANCELADA', 'Produto cancelado'),
-    ('ATIVO', 'SIM', 'PAGA', 'Produto já resgatado'),
+    ('ATIVO', 'SIM', 'PAGA', 'Produto já retirado'),
 ])
 def test_produto_encerrado_exibe_situacao(status_item, entregue, status_venda, mensagem):
     with patch('app.routers.produto_publico._imagem_situacao_produto', return_value=b'aviso') as imagem, \
@@ -43,7 +43,7 @@ def test_produto_encerrado_exibe_situacao(status_item, entregue, status_venda, m
 
 
 def test_imagem_de_situacao_e_png_legivel():
-    imagem = Image.open(BytesIO(_imagem_situacao_produto('Produto já resgatado')))
+    imagem = Image.open(BytesIO(_imagem_situacao_produto('Produto já retirado')))
     assert imagem.format == 'PNG'
     assert imagem.size == (520, 180)
     assert imagem.getbbox() is not None
