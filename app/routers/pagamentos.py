@@ -84,6 +84,7 @@ from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_s
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
+    cancelar_pagamento_por_id as cancelar_pagamento_mercado_pago_por_id,
     buscar_pagamento_por_referencia as buscar_pagamento_mercado_pago,
     criar_pagamento_pix as criar_pagamento_pix_mercado_pago,
     criar_pagamento_cartao as criar_pagamento_cartao_mercado_pago,
@@ -1087,6 +1088,55 @@ async def consultar_status_checkout_mercado_pago(
         raise HTTPException(404, 'Checkout Mercado Pago não encontrado.')
     exigir_cliente_autenticado(usuario, checkout.cliente_id)
     return await _consultar_status_checkout_mercado_pago(checkout=checkout, db=db)
+
+
+@router.post('/mercado-pago/pix/{preference_id}/cancelar')
+async def cancelar_pix_mercado_pago_para_editar(
+    preference_id: str,
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
+):
+    checkout = db.query(CheckoutMercadoPago).filter(
+        CheckoutMercadoPago.preference_id == preference_id
+    ).with_for_update().first()
+    if not checkout:
+        raise HTTPException(404, 'Pagamento não encontrado.')
+    exigir_cliente_autenticado(usuario, checkout.cliente_id)
+    if (str(checkout.metodo_solicitado or '').upper() != 'PIX'
+            or checkout.reserva_ingresso_id is not None or not checkout.carrinho_id):
+        raise HTTPException(409, 'Esta opção está disponível para Pix de produtos.')
+    if checkout.venda_id or str(checkout.status or '').upper() == 'APPROVED':
+        raise HTTPException(409, 'Este pagamento já foi aprovado. Confira sua compra na carteira.')
+    if not checkout.payment_id or not checkout.lojamercadopago_id:
+        raise HTTPException(409, 'Não foi possível identificar o Pix no Mercado Pago. Verifique o pagamento antes de tentar novamente.')
+
+    token, _ = await obter_token_mercado_pago_loja(
+        db, checkout.loja_id, lojamercadopago_id=checkout.lojamercadopago_id
+    )
+    pagamento = await buscar_pagamento_mercado_pago_por_id(
+        access_token=token, payment_id=str(checkout.payment_id)
+    )
+    if (not pagamento or str(pagamento.get('id') or '') != str(checkout.payment_id)
+            or str(pagamento.get('external_reference') or '') != str(checkout.external_reference)):
+        raise HTTPException(409, 'Não foi possível confirmar os dados do Pix. Tente novamente.')
+    status_mp = str(pagamento.get('status') or '').lower()
+    if status_mp == 'approved':
+        raise HTTPException(409, 'Este pagamento já foi aprovado. Verifique sua compra antes de continuar.')
+    if status_mp in {'pending', 'in_process'}:
+        pagamento = await cancelar_pagamento_mercado_pago_por_id(
+            access_token=token, payment_id=str(checkout.payment_id)
+        )
+        status_mp = str(pagamento.get('status') or '').lower()
+        if (str(pagamento.get('id') or '') != str(checkout.payment_id)
+                or str(pagamento.get('external_reference') or '') != str(checkout.external_reference)):
+            raise HTTPException(409, 'Não foi possível confirmar o cancelamento do Pix. Tente novamente.')
+    if status_mp not in {'cancelled', 'canceled', 'expired', 'rejected'}:
+        raise HTTPException(409, 'O Pix ainda não foi cancelado. Verifique o pagamento antes de continuar.')
+    checkout.status = status_mp.upper()
+    cancelar_uso_pendente(db, checkout)
+    liberar_reserva(db, referencia=checkout.external_reference)
+    db.commit()
+    return {'ok': True, 'status': 'CANCELADO'}
 
 
 @router.get('/mercado-pago/status/referencia/{external_reference}')
