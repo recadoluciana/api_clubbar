@@ -15,14 +15,44 @@ from app.services.ingresso_qrcode_service import dados_qr_produto, gerar_qr_png
 router = APIRouter(prefix="/publico/produtos", tags=["Produtos públicos"])
 
 
-def _imagem_situacao_produto(mensagem: str) -> bytes:
-    imagem = Image.new("RGB", (520, 180), "white")
-    desenho = ImageDraw.Draw(imagem)
+def _imagem_situacao_produto(mensagem: str, *, data_retirada=None, entregue_por=None) -> bytes:
     try:
-        fonte = ImageFont.truetype("DejaVuSans.ttf", 29)
+        titulo = ImageFont.truetype("DejaVuSans.ttf", 46)
+        detalhe = ImageFont.truetype("DejaVuSans.ttf", 30)
     except OSError:
-        fonte = ImageFont.load_default(size=29)
-    desenho.text((260, 90), mensagem, font=fonte, fill="#414141", anchor="mm")
+        titulo = ImageFont.load_default(size=46)
+        detalhe = ImageFont.load_default(size=30)
+
+    linhas = []
+    if data_retirada is not None or entregue_por is not None:
+        linhas.append(f"Retirado em: {data_retirada or 'Não informado'}")
+        linhas.append(f"Entregue por: {entregue_por or 'Não informado'}")
+    # Nomes longos devem continuar legíveis no espaço do QR dentro do e-mail.
+    medidor = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    ajustadas = []
+    for linha in linhas:
+        atual = ''
+        for palavra in linha.split():
+            candidata = f'{atual} {palavra}'.strip()
+            if atual and medidor.textlength(candidata, font=detalhe) > 480:
+                ajustadas.append(atual)
+                atual = palavra
+            else:
+                atual = candidata
+            while medidor.textlength(atual, font=detalhe) > 480:
+                corte = len(atual)
+                while corte > 1 and medidor.textlength(atual[:corte], font=detalhe) > 480:
+                    corte -= 1
+                ajustadas.append(atual[:corte])
+                atual = atual[corte:]
+        if atual:
+            ajustadas.append(atual)
+    altura = max(180, 120 + 40 * len(ajustadas))
+    imagem = Image.new("RGB", (520, altura), "white")
+    desenho = ImageDraw.Draw(imagem)
+    desenho.text((260, 55 if ajustadas else 90), mensagem, font=titulo, fill="#222222", anchor="mm")
+    for indice, linha in enumerate(ajustadas):
+        desenho.text((260, 110 + indice * 40), linha, font=detalhe, fill="#414141", anchor="mm")
     arquivo = BytesIO()
     imagem.save(arquivo, format="PNG")
     return arquivo.getvalue()
@@ -32,8 +62,8 @@ def _imagem_situacao_produto(mensagem: str) -> bytes:
 def baixar_qr_produto(token: str, db: Session = Depends(get_db)):
     """Retorna o QR válido ou uma imagem informando que ele não pode ser usado.
 
-    O token opaco é aleatório; a rota não expõe nome, e-mail ou outros dados
-    do cliente. O anexo PNG do e-mail continua disponível offline.
+    O token opaco é aleatório; após a retirada, a imagem pode incluir a data
+    e o nome de quem registrou a entrega. O anexo permanece disponível offline.
     """
     if len(token) < 24:
         raise HTTPException(status_code=404, detail="Produto não encontrado.")
@@ -53,7 +83,10 @@ def baixar_qr_produto(token: str, db: Session = Depends(get_db)):
     if item.sititvenda == "CANCELADO" or situacao_venda == "CANCELADA":
         conteudo = _imagem_situacao_produto("Produto cancelado")
     elif item.identregaitvenda == "SIM":
-        conteudo = _imagem_situacao_produto("Produto já retirado")
+        data = item.dtentregaitvenda
+        data_formatada = data.strftime('%d/%m/%Y às %H:%M') if data else 'Não informado'
+        nome = (item.nmuserentregaitvenda or '').strip() or 'Não informado'
+        conteudo = _imagem_situacao_produto("Produto retirado", data_retirada=data_formatada, entregue_por=nome)
     elif item.sititvenda == "ATIVO" and situacao_venda == "PAGA":
         conteudo = gerar_qr_png(dados_qr_produto(item.qrtokenitvenda))
     else:
