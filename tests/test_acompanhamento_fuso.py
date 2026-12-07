@@ -1,9 +1,11 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from app.routers.acompanhamento_vendas import listar_compras_produtos, _estimar_liquido_produto
+from app.routers.acompanhamento_vendas import listar_compras_produtos, _estimar_liquido_produto, _filtro_situacao_produto, _FUSO_BRASIL
+from app.models.itvenda import ItVenda
+from sqlalchemy import create_engine, select, text
 from app.core.responses import ClubbarJSONResponse
 import json
 
@@ -30,7 +32,7 @@ def test_compras_filtram_dias_e_informam_fuso_de_brasilia():
         nmcliente="Cliente", emailcliente="", produto_id=1, nmproduto="Água",
         urlfotoproduto=None, quantidade=1, qtitvenda=1, vrunititvenda=3, vrtaxaitvenda=Decimal('0.03'),
         dtcompra=datetime(2026, 11, 16, 0, 53, 57), identregaitvenda="NAO",
-        dtentregaitvenda=datetime(2026, 11, 29, 20, 32, 5), nmuserentregaitvenda=None,
+        dtentregaitvenda=datetime(2026, 11, 29, 20, 32, 5), nmuserentregaitvenda=None, dtexpiraitvenda=None,
     )]
     with patch("app.routers.acompanhamento_vendas._validar_loja"):
         resultado = listar_compras_produtos(
@@ -68,3 +70,38 @@ def test_compras_aplicam_offset_da_paginacao():
         )
     query.offset.assert_called_once_with(500)
     query.limit.assert_called_once_with(500)
+
+
+def test_filtros_separam_expirados_pendentes_e_retirados():
+    hoje = date(2026, 12, 7)
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE itvenda (itvenda_id INTEGER, identregaitvenda TEXT, dtexpiraitvenda DATE)'))
+        conn.execute(text("INSERT INTO itvenda VALUES (1, 'NAO', NULL), (2, 'NAO', '2026-12-07'), (3, 'NAO', '2026-12-06'), (4, 'SIM', '2026-12-06')"))
+        def ids(situacao):
+            return set(conn.execute(select(ItVenda.__table__.c.itvenda_id).where(_filtro_situacao_produto(situacao, hoje))).scalars())
+        assert ids('PENDENTES') == {1, 2}
+        assert ids('EXPIRADOS') == {3}
+        assert ids('RETIRADOS') == {4}
+    engine.dispose()
+
+
+def test_api_informa_validade_e_expiracao_sem_contar_retirado():
+    banco = MagicMock()
+    query = banco.query.return_value
+    for metodo in ('join', 'outerjoin', 'filter', 'order_by', 'offset', 'limit'):
+        getattr(query, metodo).return_value = query
+    ontem = datetime.now(_FUSO_BRASIL).date() - timedelta(days=1)
+    base = dict(itvenda_id=1, venda_id=34, loja_id=1, nmloja='Loja', cliente_id=1,
+        nmcliente='Cliente', emailcliente='', produto_id=1, nmproduto='Água',
+        urlfotoproduto=None, qtitvenda=1, vrunititvenda=3, vrtaxaitvenda=None,
+        dtcompra=datetime(2026, 1, 1), dtentregaitvenda=None, nmuserentregaitvenda=None,
+        dtexpiraitvenda=ontem)
+    query.all.return_value = [SimpleNamespace(**base, identregaitvenda='NAO'),
+                              SimpleNamespace(**{**base, 'itvenda_id': 2}, identregaitvenda='SIM')]
+    with patch('app.routers.acompanhamento_vendas._validar_loja'):
+        resultado = listar_compras_produtos(situacao='TODOS', loja_id=1, inicio=None, fim=None,
+            limite=500, offset=0, db=banco, usuario={'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 1})
+    assert resultado['itens'][0]['expirado'] is True
+    assert resultado['itens'][0]['data_validade'] == ontem.isoformat()
+    assert resultado['itens'][1]['expirado'] is False

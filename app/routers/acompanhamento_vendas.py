@@ -191,9 +191,21 @@ def _resumo_financeiro_ingressos(db, evento_id):
     }
 
 
+def _filtro_situacao_produto(situacao: str, hoje: date):
+    if situacao == "PENDENTES":
+        return (ItVenda.identregaitvenda != "SIM") & or_(
+            ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= hoje,
+        )
+    if situacao == "RETIRADOS":
+        return ItVenda.identregaitvenda == "SIM"
+    if situacao == "EXPIRADOS":
+        return (ItVenda.identregaitvenda != "SIM") & (ItVenda.dtexpiraitvenda < hoje)
+    return None
+
+
 @router.get("/produtos")
 def listar_compras_produtos(
-    situacao: str = Query(default="TODOS", pattern="^(TODOS|PENDENTES|RETIRADOS)$"),
+    situacao: str = Query(default="TODOS", pattern="^(TODOS|PENDENTES|RETIRADOS|EXPIRADOS)$"),
     loja_id: int | None = Query(default=None, ge=1),
     inicio: date | None = Query(default=None),
     fim: date | None = Query(default=None),
@@ -236,6 +248,7 @@ def listar_compras_produtos(
             pagamentos_por_venda.c.metodo_pagamento,
             pagamentos_por_venda.c.provedor_pagamento,
             ItVenda.identregaitvenda,
+            ItVenda.dtexpiraitvenda,
             ItVenda.dtentregaitvenda,
             ItVenda.nmuserentregaitvenda,
             Venda.venda_id,
@@ -271,10 +284,10 @@ def listar_compras_produtos(
         query = query.filter(
             Venda.dtcriacao < datetime.combine(fim + timedelta(days=1), time.min),
         )
-    if situacao == "PENDENTES":
-        query = query.filter(ItVenda.identregaitvenda != "SIM")
-    elif situacao == "RETIRADOS":
-        query = query.filter(ItVenda.identregaitvenda == "SIM")
+    hoje = datetime.now(_FUSO_BRASIL).date()
+    filtro_situacao = _filtro_situacao_produto(situacao, hoje)
+    if filtro_situacao is not None:
+        query = query.filter(filtro_situacao)
 
     rows = (
         query.order_by(Venda.dtcriacao.desc(), ItVenda.itvenda_id.desc())
@@ -285,6 +298,7 @@ def listar_compras_produtos(
     itens = []
     for row in rows:
         retirado = (row.identregaitvenda or "NAO").upper() == "SIM"
+        validade = row.dtexpiraitvenda
         quantidade = int(row.qtitvenda or 0)
         preco_unitario = _dinheiro(row.vrunititvenda)
         bruto = Decimal(str(row.vrunititvenda or 0)) * quantidade
@@ -315,6 +329,8 @@ def listar_compras_produtos(
                 "liquido_estimado": float(liquido) if liquido is not None else None,
                 "dtcompra": iso_utc(row.dtcompra),
                 "retirado": retirado,
+                "expirado": not retirado and validade is not None and validade < hoje,
+                "data_validade": validade.isoformat() if validade else None,
                 "dtretirada": iso_utc(row.dtentregaitvenda),
                 "responsavel_retirada": row.nmuserentregaitvenda or "",
                 "cortesia": Decimal(str(row.vrunititvenda or 0)) <= 0,
