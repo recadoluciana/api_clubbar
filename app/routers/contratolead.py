@@ -22,6 +22,8 @@ from app.models.taxapadrao import TaxaPadrao
 from app.services.taxa_service import taxa_padrao_vigente
 from app.models.leadestabelecimento import LeadEstabelecimento, StatusLeadEstabelecimento
 from app.models.leadmensagem import LeadMensagem
+from app.services.email_service import enviar_aviso_retificacao
+import logging
 from app.models.leadparceiro import LeadParceiro
 from app.models.loja import Loja
 from app.models.cobrancaimplantacao import CobrancaImplantacao
@@ -482,14 +484,23 @@ def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn,
         dtdisponibilizacao=datetime.now(),
     )
     db.add(item)
+    estabelecimento = db.get(LeadEstabelecimento, leadestabelecimento_id)
+    lead = db.get(LeadParceiro, estabelecimento.leadparceiro_id)
     db.add(LeadMensagem(
-        leadparceiro_id=db.get(LeadEstabelecimento, leadestabelecimento_id).leadparceiro_id,
+        leadparceiro_id=estabelecimento.leadparceiro_id,
         leadestabelecimento_id=leadestabelecimento_id, origem="CLUBBAR",
         mensagem=f"Retificação nº {numero} do contrato disponível para revisão e assinatura.", lida="N",
     ))
     db.commit()
     db.refresh(item)
-    return _out(item)
+    resultado = _out(item)
+    try:
+        enviar_aviso_retificacao(lead.email, lead.nmresponsavel, estabelecimento.nmestabelecimento, numero)
+        resultado['email_enviado'] = True
+    except Exception:
+        logging.getLogger(__name__).exception('Falha ao enviar aviso de retificação id=%s', item.leadestabelecimentocontrato_id)
+        resultado['email_enviado'] = False
+    return resultado
 
 
 @router.patch("/retificacoes/{retificacao_id}/cancelar")

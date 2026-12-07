@@ -122,6 +122,27 @@ def enviar_convite_parceiro(
     )
 
 
+def enviar_aviso_retificacao(destinatario: str, nome: str, estabelecimento: str, numero: int) -> None:
+    portal = f'{url_site_publico()}/portal-lead.html'
+    conteudo = f"""
+    <p>Olá, <b>{escape(nome)}</b>.</p>
+    <p>A retificação nº {numero} do contrato de <b>{escape(estabelecimento)}</b>
+    está disponível para sua revisão e assinatura.</p>
+    <p>Acesse o portal, entre com os dados da sua conta e selecione o estabelecimento.
+    Em seguida, escolha <b>Visualizar e assinar retificação</b>.</p>
+    <p><a href="{escape(portal, quote=True)}" style="display:inline-block;padding:14px 22px;background:#ffc107;color:#000;text-decoration:none;border-radius:10px;font-weight:bold">Acessar o portal Clubbar</a></p>
+    """
+    _enviar_email(
+        destinatario,
+        'Retificação de contrato disponível para assinatura',
+        template_email_clubbar(
+            titulo='Retificação disponível',
+            subtitulo='Revise e assine a retificação do seu contrato.',
+            conteudo_html=conteudo,
+        ),
+    )
+
+
 def enviar_acesso_portal_lead(destinatario: str, nome: str, token: str) -> None:
     site = url_site_publico()
     link = f'{site}/portal-lead.html#acesso={token}'

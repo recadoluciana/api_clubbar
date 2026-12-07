@@ -46,6 +46,9 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.conversao_patch = patch("app.routers.contratolead._converter_apos_assinatura", side_effect=conversao_simulada)
         self.conversao_patch.start()
         self.addCleanup(self.conversao_patch.stop)
+        self.email_patch = patch('app.routers.contratolead.enviar_aviso_retificacao')
+        self.email = self.email_patch.start()
+        self.addCleanup(self.email_patch.stop)
 
     def tearDown(self):
         self.db.close()
@@ -304,6 +307,8 @@ class ContratoAutomaticoTest(unittest.TestCase):
         previa = previsualizar_retificacao(1, dados, {}, self.db)
         self.assertIn("200", previa["conteudocontrato"])
         termo = criar_retificacao(1, dados, {}, self.db)
+        self.assertTrue(termo['email_enviado'])
+        self.email.assert_called_once_with('teste@example.com', 'Pessoa', 'Clubbar', 1)
         self.assertEqual(termo["nrretificacao"], 1)
         self.assertEqual(termo["contratoorigem_id"], original.leadestabelecimentocontrato_id)
         self.assertEqual(self.est.numero, "100")
@@ -320,6 +325,19 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertEqual(original.status, "ACEITO")
         self.assertEqual(self.est.status.value, "ACEITOU_PARCERIA")
         self.assertEqual(self.db.get(LeadEstabelecimentoContrato, termo["leadestabelecimentocontrato_id"]).status, "ACEITO")
+
+    def test_falha_no_email_mantem_retificacao_e_informa_admin(self):
+        self.contrato_aceito()
+        self.email.side_effect = RuntimeError('provedor indisponível')
+        resultado = criar_retificacao(1, self.dados_retificacao(), {}, self.db)
+        self.assertFalse(resultado['email_enviado'])
+        self.assertEqual('ENVIADO', self.db.get(LeadEstabelecimentoContrato, resultado['leadestabelecimentocontrato_id']).status)
+        self.assertTrue(self.db.query(LeadMensagem).filter(LeadMensagem.mensagem.contains('Retificação nº 1')).first())
+
+    def test_previa_nao_envia_email(self):
+        self.contrato_aceito()
+        previsualizar_retificacao(1, self.dados_retificacao(), {}, self.db)
+        self.email.assert_not_called()
 
     def test_reabertura_de_contrato_assinado_recupera_aceite_da_parceria(self):
         original = self.contrato_aceito()
