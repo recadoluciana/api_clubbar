@@ -1,0 +1,98 @@
+"""Cartões do comprador no cofre central, sem alterar cartões antigos da loja."""
+import re
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.cliente_auth import exigir_cliente_autenticado
+from app.core.security import get_usuario_logado
+from app.database import get_db
+from app.models.cliente import Cliente
+from app.models.cliente_mercadopago_global import ClienteMercadoPagoGlobal
+from app.services.mercado_pago_cartao_global import buscar, credencial_central
+from app.services.mercado_pago_service import obter_token_loja
+from app.routers.mercado_pago_cartoes import requisitar
+
+router = APIRouter(prefix='/pagamentos/mercado-pago/cartoes-globais', tags=['Cartões Clubbar'])
+
+
+class CartaoIn(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+async def contexto(loja_id, usuario, db):
+    try:
+        cliente_id = int(usuario['sub'])
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(403, 'Cliente inválido.')
+    exigir_cliente_autenticado(usuario, cliente_id)
+    cliente = db.query(Cliente).filter_by(cliente_id=cliente_id, sitcliente='ATIVO').first()
+    if not cliente:
+        raise HTTPException(403, 'Cliente indisponível.')
+    await obter_token_loja(db, loja_id)
+    token, conta_id, public_key = await credencial_central()
+    return cliente, token, conta_id, public_key
+
+
+@router.get('/lojas/{loja_id}')
+async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    cliente, token, conta_id, public_key = await contexto(loja_id, usuario, db)
+    vinculo = buscar(db, cliente.cliente_id, conta_id)
+    cards = []
+    if vinculo:
+        resultado = await requisitar('GET', f'/v1/customers/{vinculo.customer_id}/cards', token)
+        if not isinstance(resultado, list):
+            raise HTTPException(502, 'Resposta inválida do Mercado Pago.')
+        for item in resultado:
+            if isinstance(item, dict) and item.get('id'):
+                metodo = item.get('payment_method') or {}
+                cards.append({'id': str(item['id']), 'final': str(item.get('last_four_digits') or ''),
+                              'bandeira': metodo.get('id') if isinstance(metodo, dict) else None})
+    return {'customer_id': vinculo.customer_id if vinculo else None, 'cards': cards, 'public_key': public_key}
+
+
+@router.post('/lojas/{loja_id}')
+async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    cliente, token, conta_id, _ = await contexto(loja_id, usuario, db)
+    db.query(Cliente).filter_by(cliente_id=cliente.cliente_id).with_for_update().one()
+    vinculo = buscar(db, cliente.cliente_id, conta_id)
+    if not vinculo:
+        if cliente.emailconf != 'S':
+            raise HTTPException(409, 'Confirme seu e-mail antes de salvar um cartão.')
+        busca = await requisitar('GET', '/v1/customers/search', token, params={'email': cliente.emailcliente})
+        resultados = busca.get('results') if isinstance(busca, dict) else None
+        if not isinstance(resultados, list):
+            raise HTTPException(502, 'Não foi possível consultar o cliente Mercado Pago.')
+        encontrados = [item for item in resultados if isinstance(item, dict)
+                       and str(item.get('email') or '').strip().lower() == cliente.emailcliente.strip().lower() and item.get('id')]
+        if len(encontrados) > 1:
+            raise HTTPException(409, 'Não foi possível identificar um único cadastro de cartão.')
+        if encontrados:
+            customer_id = str(encontrados[0]['id'])
+            outro = db.query(ClienteMercadoPagoGlobal).filter_by(conta_mp_id=conta_id, customer_id=customer_id).first()
+            if outro and outro.cliente_id != cliente.cliente_id:
+                raise HTTPException(409, 'Este cartão já está vinculado a outro cliente.')
+        else:
+            data = await requisitar('POST', '/v1/customers', token, json={'email': cliente.emailcliente})
+            customer_id = str(data.get('id') or '') if isinstance(data, dict) else ''
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', customer_id):
+            raise HTTPException(502, 'Cliente Mercado Pago inválido.')
+        vinculo = ClienteMercadoPagoGlobal(cliente_id=cliente.cliente_id, conta_mp_id=conta_id, customer_id=customer_id)
+        db.add(vinculo)
+        db.commit()
+    result = await requisitar('POST', f'/v1/customers/{vinculo.customer_id}/cards', token, json={'token': payload.token})
+    if not isinstance(result, dict) or not result.get('id'):
+        raise HTTPException(502, 'Resposta de cartão inválida.')
+    metodo = result.get('payment_method') or {}
+    return {'customer_id': vinculo.customer_id, 'id': str(result['id']),
+            'final': str(result.get('last_four_digits') or ''),
+            'bandeira': metodo.get('id') if isinstance(metodo, dict) else None}
+
+
+@router.delete('/lojas/{loja_id}/{cartao_id}', status_code=204)
+async def excluir(loja_id: int, cartao_id: str, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    cliente, token, conta_id, _ = await contexto(loja_id, usuario, db)
+    vinculo = buscar(db, cliente.cliente_id, conta_id)
+    if not vinculo or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cartao_id):
+        raise HTTPException(404, 'Cartão não encontrado.')
+    await requisitar('DELETE', f'/v1/customers/{vinculo.customer_id}/cards/{cartao_id}', token)

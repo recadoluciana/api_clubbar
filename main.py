@@ -51,6 +51,7 @@ from app.routers import lojaasaas
 from app.routers import lojamercadopago
 from app.routers import mercado_pago_cartoes_teste
 from app.routers import mercado_pago_cartoes
+from app.routers import mercado_pago_cartoes_globais
 from app.routers import mercado_pago_webhook
 from app.routers import operadores
 from app.routers import atracoes
@@ -199,6 +200,7 @@ app.include_router(lojaasaas.router)
 app.include_router(lojamercadopago.router)
 app.include_router(mercado_pago_cartoes_teste.router)
 app.include_router(mercado_pago_cartoes.router)
+app.include_router(mercado_pago_cartoes_globais.router)
 app.include_router(mercado_pago_webhook.router)
 app.include_router(operadores.router)
 app.include_router(atracoes.router)
