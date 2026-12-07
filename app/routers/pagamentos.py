@@ -816,6 +816,8 @@ async def pagar_mercado_pago_cliente(
     email_teste = None
     if payload.usar_cartao_salvo and payload.usar_cartao_salvo_teste:
         raise HTTPException(422, 'Seleção de cartão inválida.')
+    if payload.usar_cartao_global and (payload.usar_cartao_salvo or payload.usar_cartao_salvo_teste or metodo not in {'CREDIT_CARD', 'CREDITO'}):
+        raise HTTPException(422, 'Seleção de cartão inválida.')
     if payload.usar_cartao_salvo and metodo not in {'CREDIT_CARD', 'CREDITO'}:
         raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
     if payload.usar_cartao_salvo_teste:
@@ -887,6 +889,13 @@ async def pagar_mercado_pago_cliente(
         # A tentativa anterior não pode continuar elegível enquanto o novo
         # método é criado. O webhook também ignora checkouts cancelados.
         token, conta_mp = await obter_token_mercado_pago_loja(db, payload.loja_id)
+        if payload.usar_cartao_global:
+            from app.services.mercado_pago_cartao_global import buscar, credencial_central
+            _, conta_central_id, _ = await credencial_central()
+            vinculo_global = buscar(db, payload.cliente_id, conta_central_id)
+            if not vinculo_global:
+                raise HTTPException(404, 'Cartão Clubbar não encontrado.')
+            customer_teste = vinculo_global.customer_id
         if payload.usar_cartao_salvo:
             from app.services.cliente_mercadopago_service import buscar_vinculo
             conta_cartao = conta_mp

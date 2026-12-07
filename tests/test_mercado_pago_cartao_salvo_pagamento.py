@@ -38,3 +38,21 @@ def test_pedido_teste_em_producao_nao_chega_ao_carrinho(monkeypatch):
     with pytest.raises(HTTPException) as erro:
         asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, None, {'role': 'cliente', 'sub': '42'}))
     assert erro.value.status_code == 403
+
+
+def test_cartao_global_nao_pode_ser_combinado_com_cartao_de_loja():
+    payload = PagarNovoIn(cliente_id=42, loja_id=7, organizacao_id=1,
+                          dsmetodopag='CREDIT_CARD', card_token='x',
+                          payment_method_id='master', usar_cartao_salvo=True,
+                          usar_cartao_global=True)
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, None, {'role': 'cliente', 'sub': '42'}))
+    assert erro.value.status_code == 422
+
+
+def test_cartao_global_nao_pode_ser_usado_com_pix():
+    payload = PagarNovoIn(cliente_id=42, loja_id=7, organizacao_id=1,
+                          dsmetodopag='PIX', usar_cartao_global=True)
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, None, {'role': 'cliente', 'sub': '42'}))
+    assert erro.value.status_code == 422
