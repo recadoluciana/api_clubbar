@@ -53,7 +53,7 @@ def baixar_qr_produto(token: str, db: Session = Depends(get_db)):
     if item.sititvenda == "CANCELADO" or situacao_venda == "CANCELADA":
         conteudo = _imagem_situacao_produto("Produto cancelado")
     elif item.identregaitvenda == "SIM":
-        conteudo = _imagem_situacao_produto("Produto já resgatado")
+        conteudo = _imagem_situacao_produto("Produto já retirado")
     elif item.sititvenda == "ATIVO" and situacao_venda == "PAGA":
         conteudo = gerar_qr_png(dados_qr_produto(item.qrtokenitvenda))
     else:
