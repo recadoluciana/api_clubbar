@@ -945,7 +945,7 @@ async def converter_lead_em_parceiro(
         CobrancaImplantacao.leadestabelecimentocontrato_id
         == contrato_cobranca_id
     ).first()
-    senha_inicial = secrets.token_urlsafe(9)
+    senha_inicial = f"{secrets.randbelow(1_000_000):06d}"
     primeira_conversao = organizacao_existente is None
 
     try:
