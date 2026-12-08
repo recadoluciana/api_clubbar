@@ -89,6 +89,24 @@ class EmailResponsavelJaCadastrado(HTTPException):
         )
 
 
+def _validar_email_organizacao(db: Session, email: str, lead_id: int | None = None):
+    """Evita reservar o mesmo acesso para organizações diferentes."""
+    email = email.strip().lower()
+    outros_leads = db.query(LeadParceiro).filter(func.lower(LeadParceiro.email) == email)
+    if lead_id is not None:
+        outros_leads = outros_leads.filter(LeadParceiro.leadparceiro_id != lead_id)
+    if outros_leads.first():
+        raise HTTPException(409, "Este e-mail já está vinculado a outro cadastro. Use um e-mail próprio para esta organização ou acesse o cadastro existente para adicionar estabelecimentos.")
+    usuario = db.query(Usuario).filter(func.lower(Usuario.emailuser) == email).first()
+    if usuario:
+        organizacao = db.query(Organizacao).filter(
+            Organizacao.organizacao_id == usuario.organizacao_id,
+            Organizacao.leadparceiro_id == lead_id,
+        ).first() if lead_id is not None else None
+        if not organizacao:
+            raise HTTPException(409, "Este e-mail já pertence a um usuário de outra organização. Use um e-mail próprio para esta organização.")
+
+
 router = APIRouter(
     prefix="/parceiros",
     tags=["Parceiros"],
@@ -237,6 +255,7 @@ def criar_interesse_parceiro(
     db: Session = Depends(get_db),
 ):
     email_normalizado = str(payload.email).strip().lower()
+    _validar_email_organizacao(db, email_normalizado)
     telefone_normalizado = "".join(
         caractere for caractere in payload.telefone if caractere.isdigit()
     )
@@ -643,6 +662,8 @@ def atualizar_interesse_parceiro(
 
     if payload.email is not None:
         email_normalizado = str(payload.email).strip().lower()
+        if email_normalizado != (lead.email or "").strip().lower():
+            _validar_email_organizacao(db, email_normalizado, leadparceiro_id)
         payload.email = email_normalizado
 
     if payload.telefone is not None:

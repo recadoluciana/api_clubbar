@@ -11,6 +11,7 @@ from starlette.requests import Request
 from app.models.titularfinanceiro import TitularFinanceiro
 from app.models.leadmensagem import LeadMensagem
 from app.models.loja import Loja
+from app.models.usuario import Usuario
 from app.models.organizacao import Organizacao
 from app.models.taxapadrao import TaxaPadrao
 from app.services.contrato_automatico import (
@@ -28,7 +29,7 @@ def sqlite_integer(type_, compiler, **kw):
 class ContratoAutomaticoTest(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite://")
-        for model in [Estado, Cidade, LeadParceiro, Organizacao, TitularFinanceiro, LeadEstabelecimento, ContratoPadrao, TaxaPadrao, LeadEstabelecimentoContrato, LeadMensagem, Loja]:
+        for model in [Estado, Cidade, LeadParceiro, Organizacao, TitularFinanceiro, LeadEstabelecimento, ContratoPadrao, TaxaPadrao, LeadEstabelecimentoContrato, LeadMensagem, Loja, Usuario]:
             model.__table__.create(self.engine)
         self.db = Session(self.engine)
         self.db.add_all([
@@ -159,7 +160,7 @@ class ContratoAutomaticoTest(unittest.TestCase):
         from app.models.usuario import Usuario
         from app.models.cobrancaimplantacao import CobrancaImplantacao
         for model in [CategoriaPadrao, Categoria, Usuario, CobrancaImplantacao]:
-            model.__table__.create(self.engine)
+            model.__table__.create(self.engine, checkfirst=True)
         self.conversao_patch.stop()
         lead = self.db.get(LeadParceiro, 1)
         lead.nmorganizacao = "Empresa Exemplo"
@@ -555,16 +556,35 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 422)
         self.assertEqual(item.status, "ENVIADO")
 
-    def test_cadastro_com_contato_repetido_e_documento_novo_sem_sessao(self):
+    def test_cadastro_com_email_repetido_e_documento_novo_e_recusado(self):
         from app.routers.leadparceiro import criar_interesse_parceiro
         from app.schemas.leadparceiro import LeadParceiroCreate
         dados = LeadParceiroCreate(nmresponsavel="Pessoa", nmorganizacao="Outra Empresa", telefone="11999990000", email="teste@example.com", estabelecimentos=[dict(nmestabelecimento="Novo bar", tipo="BAR", cpfcnpj="52998224725", estado_id=1, cidade_id=1, cep="30130000", endereco="Rua da Bahia", numero="100", bairro="Centro")])
-        with patch("app.routers.leadparceiro.validar_cep_lead"), patch("app.routers.leadparceiro.enviar_confirmacao_cadastro_lead"), patch("app.routers.leadparceiro.enviar_notificacao_interesse_suporte"):
-            resultado = criar_interesse_parceiro(dados, self.db)
-        self.assertIsNone(resultado["acesso_portal"])
         with self.assertRaises(HTTPException) as erro:
             criar_interesse_parceiro(dados, self.db)
         self.assertEqual(erro.exception.status_code, 409)
+        self.assertIn("e-mail", erro.exception.detail)
+
+    def test_cadastro_rejeita_email_ja_usado_por_outra_organizacao(self):
+        from app.routers.leadparceiro import criar_interesse_parceiro
+        from app.schemas.leadparceiro import LeadParceiroCreate
+        self.db.add(Organizacao(organizacao_id=2, nmorganizacao="Outra empresa", emailorganizacao="empresa@example.com", telorganizacao="11999999999"))
+        self.db.add(Usuario(organizacao_id=2, nmusuario="Pessoa", emailuser="existente@example.com", senhahashuser="hash"))
+        self.db.commit()
+        dados = LeadParceiroCreate(nmresponsavel="Pessoa", nmorganizacao="Nova", telefone="11999990000", email="EXISTENTE@example.com", estabelecimentos=[dict(nmestabelecimento="Bar", tipo="BAR", cpfcnpj="52998224725", estado_id=1, cidade_id=1, cep="30130000", endereco="Rua da Bahia", numero="100", bairro="Centro")])
+        with self.assertRaises(HTTPException) as erro:
+            criar_interesse_parceiro(dados, self.db)
+        self.assertEqual(409, erro.exception.status_code)
+        self.assertIn("outra organização", erro.exception.detail)
+
+    def test_validacao_permite_email_da_propria_organizacao(self):
+        from app.routers.leadparceiro import _validar_email_organizacao
+        self.db.add(Organizacao(organizacao_id=2, leadparceiro_id=1, nmorganizacao="Empresa", emailorganizacao="teste@example.com", telorganizacao="11999999999"))
+        self.db.add(Usuario(organizacao_id=2, nmusuario="Pessoa", emailuser="teste@example.com", senhahashuser="hash"))
+        self.db.commit()
+        _validar_email_organizacao(self.db, " TESTE@example.com ", lead_id=1)
+        with self.assertRaises(HTTPException):
+            _validar_email_organizacao(self.db, "teste@example.com", lead_id=2)
 
     def test_cadastro_inicial_aceita_duas_lojas_com_mesmo_documento(self):
         from app.routers.leadparceiro import criar_interesse_parceiro
