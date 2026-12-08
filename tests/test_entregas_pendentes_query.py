@@ -59,6 +59,26 @@ class EntregasPendentesQueryTest(unittest.TestCase):
         self.assertIsNone(itens[1]['vrtaxaitvenda'])
         self.assertEqual([7, 7], [item['evento_id'] for item in itens])
 
+    def test_carteira_devolve_descricao_e_horario_do_pedido_delivery(self):
+        class Linha:
+            idtipoproduto = 'P'
+            qtitvenda = 1
+            nmproduto = 'Xeque Mate'
+            dsproduto = 'Bebida gelada'
+            nmcliente = 'Luciana'
+            situacaoentrega = 'EM_ROTA'
+            dtpedidoentrega = datetime(2026, 12, 7, 20, 15)
+
+            def __getattr__(self, nome):
+                return None
+
+        engine = create_engine('sqlite://')
+        with Session(engine) as db, patch.object(Query, 'all', return_value=[Linha()]):
+            itens = listar_itens_nao_entregues(cliente_id=1, loja_id=1, db=db, usuario={'role': 'cliente', 'sub': '1'})
+        self.assertEqual(itens[0]['dsproduto'], 'Bebida gelada')
+        self.assertEqual(itens[0]['nmcliente'], 'Luciana')
+        self.assertEqual(itens[0]['dtpedidoentrega'], '2026-12-07T20:15:00-03:00')
+
     def test_carteira_inclui_historico_dos_ingressos_do_cliente(self):
         class Linha:
             idtipoproduto = 'I'
