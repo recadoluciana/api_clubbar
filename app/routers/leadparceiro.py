@@ -1234,7 +1234,7 @@ def reenviar_convite_parceiro_convertido(
             detail="O usuário administrador do parceiro não foi encontrado.",
         )
 
-    senha_inicial = secrets.token_urlsafe(9)
+    senha_inicial = f"{secrets.randbelow(1_000_000):06d}"
     try:
         superadmin.senhahashuser = hash_senha(senha_inicial)
         db.commit()
