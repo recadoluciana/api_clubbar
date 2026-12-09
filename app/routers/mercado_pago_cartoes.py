@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models.cliente import Cliente
 from app.services.cliente_mercadopago_service import buscar_vinculo, registrar_vinculo
 from app.services.mercado_pago_service import obter_token_loja
+from app.services import mercado_pago_cartao_central_experimento as central_experimento
 
 router = APIRouter(prefix='/pagamentos/mercado-pago/cartoes', tags=['Cartões'])
 
@@ -30,7 +31,10 @@ async def contexto(loja_id: int, usuario: dict, db: Session):
     cliente = db.query(Cliente).filter_by(cliente_id=cliente_id, sitcliente='ATIVO').first()
     if not cliente:
         raise HTTPException(403, 'Cliente indisponível.')
-    token, conta = await obter_token_loja(db, loja_id)
+    if central_experimento.elegivel(loja_id, cliente_id):
+        token, conta = await central_experimento.contexto_central(db)
+    else:
+        token, conta = await obter_token_loja(db, loja_id)
     if not conta.public_key:
         raise HTTPException(409, 'Chave pública do vendedor indisponível.')
     return cliente, token, conta

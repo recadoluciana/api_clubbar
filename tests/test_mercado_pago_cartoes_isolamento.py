@@ -42,6 +42,25 @@ def test_contexto_rejeita_papel_que_nao_e_cliente(monkeypatch):
     obter.assert_not_awaited()
 
 
+def test_contexto_de_experimento_usa_conta_central(monkeypatch):
+    cliente = SimpleNamespace(cliente_id=8)
+    conta_central = SimpleNamespace(public_key='chave-central')
+    class Query:
+        def filter_by(self, **kwargs): return self
+        def first(self): return cliente
+    class DB:
+        def query(self, model): return Query()
+    monkeypatch.setattr(routes.central_experimento, 'elegivel', lambda loja, comprador: loja == 7 and comprador == 8)
+    central = AsyncMock(return_value=('token-central', conta_central))
+    vendedor = AsyncMock()
+    monkeypatch.setattr(routes.central_experimento, 'contexto_central', central)
+    monkeypatch.setattr(routes, 'obter_token_loja', vendedor)
+    resultado = asyncio.run(routes.contexto(7, {'role': 'cliente', 'sub': '8'}, DB()))
+    assert resultado == (cliente, 'token-central', conta_central)
+    central.assert_awaited_once()
+    vendedor.assert_not_awaited()
+
+
 def test_criacao_exige_email_confirmado(monkeypatch):
     cliente = SimpleNamespace(cliente_id=8, emailconf='N')
     conta = SimpleNamespace(lojamercadopago_id=9, public_key='public-key')

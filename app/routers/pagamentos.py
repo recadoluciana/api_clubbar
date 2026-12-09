@@ -862,6 +862,11 @@ async def pagar_mercado_pago_cliente(
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)
         _exigir_valor_positivo(valor_total)
 
+        from app.services import mercado_pago_cartao_central_experimento as central_experimento
+        experimento_central = payload.usar_cartao_salvo and central_experimento.elegivel(payload.loja_id, payload.cliente_id)
+        if experimento_central and Decimal(str(valor_total)) > Decimal('5.00'):
+            raise HTTPException(422, 'O teste de cartão central está limitado a R$ 5,00.')
+
         # Serializa as tentativas do mesmo carrinho. Um Pix anterior pode
         # continuar pagável no provedor mesmo se cancelado apenas no Clubbar.
         db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().one()
@@ -893,7 +898,12 @@ async def pagar_mercado_pago_cliente(
             customer_teste = vinculo_global.customer_id
         if payload.usar_cartao_salvo:
             from app.services.cliente_mercadopago_service import buscar_vinculo
-            vinculo = buscar_vinculo(db, payload.cliente_id, conta_mp.lojamercadopago_id)
+            conta_cartao = conta_mp
+            if experimento_central:
+                _, conta_cartao = await central_experimento.contexto_central(db)
+                if conta_cartao.mercadopago_user_id == conta_mp.mercadopago_user_id:
+                    raise HTTPException(409, 'O teste exige vendedor diferente da conta central.')
+            vinculo = buscar_vinculo(db, payload.cliente_id, conta_cartao.lojamercadopago_id)
             if not vinculo:
                 raise HTTPException(404, 'Cartão salvo não encontrado para este estabelecimento.')
             customer_teste = vinculo.customer_id
@@ -908,6 +918,8 @@ async def pagar_mercado_pago_cliente(
         valor_cobrado = Decimal(str(valor_total)).quantize(Decimal('0.01')) - valor_cashback
         _exigir_valor_positivo(valor_cobrado)
         valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
+        if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
+            raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
         checkout = CheckoutMercadoPago(
             lojamercadopago_id=conta_mp.lojamercadopago_id, carrinho_id=carrinho_id,
             cliente_id=payload.cliente_id, loja_id=payload.loja_id,
