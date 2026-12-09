@@ -67,6 +67,7 @@ from app.routers import leadatendimento
 from app.routers import contratolead
 from app.routers import contratopadrao
 from app.routers import cardapios
+from app.routers import receitas
 from app.routers import auditoria
 from app.routers import eventosetores
 from app.routers import eventomodelos
@@ -217,6 +218,7 @@ app.include_router(contratolead.router)
 app.include_router(contratolead.portal_router)
 app.include_router(contratopadrao.router)
 app.include_router(cardapios.router)
+app.include_router(receitas.router)
 app.include_router(auditoria.router)
 app.include_router(eventosetores.router)
 app.include_router(acompanhamento_vendas.router)

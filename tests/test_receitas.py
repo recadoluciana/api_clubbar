@@ -1,0 +1,97 @@
+from decimal import Decimal
+
+import pytest
+from fastapi import HTTPException
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import BigInteger, Boolean, Numeric, create_engine, text
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.models.organizacao import Organizacao
+from app.models.produto import Produto
+from app.models.receita import Receita, ReceitaIngrediente
+from app.routers.receitas import IngredienteIn, ReceitaIn, adicionar_ingrediente, alterar, alterar_ingrediente, excluir, ingredientes, listar, criar
+from app.routers.cardapios import ProdutoOrganizacaoIn
+from app.routers import receitas
+from app.core.security import get_usuario_logado
+from app.database import get_db
+
+
+@pytest.fixture
+def db():
+    engine = create_engine('sqlite:///:memory:', connect_args={'check_same_thread': False}, poolclass=StaticPool)
+    with engine.begin() as conn:
+        for model in (Organizacao, Produto, Receita, ReceitaIngrediente):
+            colunas = []
+            for col in model.__table__.columns:
+                if col.primary_key:
+                    colunas.append(f'{col.name} INTEGER PRIMARY KEY AUTOINCREMENT')
+                elif isinstance(col.type, (BigInteger, Boolean)):
+                    colunas.append(f'{col.name} INTEGER')
+                elif isinstance(col.type, Numeric):
+                    colunas.append(f'{col.name} NUMERIC')
+                else:
+                    colunas.append(f'{col.name} TEXT')
+            conn.execute(text(f'CREATE TABLE {model.__tablename__} ({", ".join(colunas)})'))
+        conn.execute(text("INSERT INTO organizacao (organizacao_id, nmorganizacao) VALUES (1, 'Um'), (2, 'Dois')"))
+        conn.execute(text("INSERT INTO produto (produto_id, organizacao_id, nmproduto, produto_venda) VALUES (1, 1, 'Farinha', 1), (2, 2, 'Outro', 1)"))
+        conn.execute(text("INSERT INTO receita (receita_id, organizacao_id, pai_id, nome, tipo) VALUES (1, 1, NULL, 'Massas', 'GRUPO'), (2, 1, 1, 'Massa', 'RECEITA'), (3, 1, 1, 'Molho', 'RECEITA'), (4, 2, NULL, 'Privada', 'RECEITA')"))
+    with Session(engine) as sessao:
+        yield sessao
+    engine.dispose()
+
+
+AUTH = {'role': 'usuario', 'dscargo': 'SUPERADMIN', 'organizacao_id': 1}
+
+
+def test_arvore_profunda_e_isolamento(db):
+    grupo = criar(1, ReceitaIn(nome='Nível 2', tipo='GRUPO', pai_id=1), AUTH, db)
+    receita = criar(1, ReceitaIn(nome='Nível 3', tipo='RECEITA', pai_id=grupo['receita_id']), AUTH, db)
+    assert receita['pai_id'] == grupo['receita_id']
+    assert all(item['nome'] != 'Privada' for item in listar(1, AUTH, db))
+    with pytest.raises(HTTPException) as erro:
+        criar(1, ReceitaIn(nome='Inválido', tipo='GRUPO', pai_id=4), AUTH, db)
+    assert erro.value.status_code == 404
+    with pytest.raises(HTTPException):
+        alterar(1, 1, ReceitaIn(nome='Massas', tipo='GRUPO', pai_id=grupo['receita_id']), AUTH, db)
+
+
+def test_ingredientes_produtos_subreceitas_e_ciclos(db):
+    produto = IngredienteIn(produto_id=1, quantidade=Decimal('0.5'), unidade='kg')
+    adicionar_ingrediente(1, 2, produto, AUTH, db)
+    criado = adicionar_ingrediente(1, 2, IngredienteIn(subreceita_id=3, quantidade=1, unidade='porção'), AUTH, db)
+    alterar_ingrediente(1, 2, criado['ingrediente_id'], IngredienteIn(subreceita_id=3, quantidade=Decimal('2.5'), unidade='kg'), AUTH, db)
+    itens = ingredientes(1, 2, AUTH, db)
+    assert any(i['nome'] == 'Molho' and Decimal(i['quantidade']) == Decimal('2.5') and i['unidade'] == 'kg' for i in itens)
+    with pytest.raises(HTTPException):
+        excluir(1, 3, AUTH, db)
+    with pytest.raises(HTTPException, match='ciclos'):
+        adicionar_ingrediente(1, 3, IngredienteIn(subreceita_id=2, quantidade=1, unidade='un'), AUTH, db)
+    with pytest.raises(HTTPException):
+        adicionar_ingrediente(1, 2, IngredienteIn(produto_id=2, quantidade=1, unidade='un'), AUTH, db)
+    with pytest.raises(HTTPException):
+        adicionar_ingrediente(1, 2, IngredienteIn(subreceita_id=4, quantidade=1, unidade='un'), AUTH, db)
+
+
+def test_quantidade_unidade_e_tipo_sao_obrigatorios():
+    for valores in [dict(produto_id=1, quantidade=0, unidade='g'), dict(produto_id=1, quantidade=1, unidade=' '), dict(produto_id=1, subreceita_id=2, quantidade=1, unidade='g')]:
+        with pytest.raises(ValueError):
+            IngredienteIn(**valores)
+
+
+def test_ingrediente_sem_venda_pode_ter_preco_zero():
+    produto = ProdutoOrganizacaoIn(nmproduto='Farinha', vrprecopadrao=0, produto_venda=False)
+    assert produto.produto_venda is False
+    with pytest.raises(ValueError):
+        ProdutoOrganizacaoIn(nmproduto='Bebida', vrprecopadrao=0, produto_venda=True)
+
+
+def test_api_recusa_acesso_a_outra_organizacao(db):
+    app = FastAPI()
+    app.include_router(receitas.router)
+    app.dependency_overrides[get_usuario_logado] = lambda: AUTH
+    app.dependency_overrides[get_db] = lambda: db
+    with TestClient(app) as client:
+        assert client.get('/organizacoes/2/receitas').status_code == 403
+        assert client.get('/organizacoes/1/receitas').status_code == 200
