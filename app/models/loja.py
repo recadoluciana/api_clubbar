@@ -62,9 +62,9 @@ class Loja(Base):
     vrtaxaprod = Column(Numeric(10, 2), nullable=False, default=5)
     vrtaxaing = Column(Numeric(10, 2), nullable=False, default=10)
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, default=2.99)
-    # Mantém Asaas como padrão para todas as lojas existentes. A alteração é
-    # explícita, após a conta Mercado Pago ser autorizada pelo parceiro.
-    provedor_pagamento = Column(String(20), nullable=False, default="ASAAS")
+    # Novos estabelecimentos utilizam Mercado Pago como provedor padrão.
+    # O recebimento continua condicionado à conexão do titular financeiro.
+    provedor_pagamento = Column(String(20), nullable=False, default="MERCADO_PAGO", server_default="MERCADO_PAGO")
     
     __table_args__ = (
         CheckConstraint("length(trim(cpfcnpjloja)) > 0", name="ck_loja_cpfcnpj_preenchido"),
