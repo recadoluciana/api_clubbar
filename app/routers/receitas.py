@@ -32,7 +32,7 @@ class ReceitaIn(BaseModel):
 class IngredienteIn(BaseModel):
     produto_id: int | None = Field(default=None, gt=0)
     subreceita_id: int | None = Field(default=None, gt=0)
-    quantidade: Decimal = Field(gt=0, max_digits=14, decimal_places=4)
+    quantidade: Decimal = Field(gt=0, max_digits=13, decimal_places=3)
     unidade: str = Field(min_length=1, max_length=30)
 
     @model_validator(mode='after')
