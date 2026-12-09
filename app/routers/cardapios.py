@@ -23,6 +23,7 @@ from app.models.cardapio import (
 from app.models.categoria import Categoria
 from app.models.loja import Loja
 from app.models.produto import Produto
+from app.models.unidade_medida import UnidadeMedida
 from app.services.storage_service import salvar_bytes
 from app.services.precos_cardapio import preco_item_loja
 from app.services.programacao_cardapio import hora_programacao, programacao_vigente
@@ -619,6 +620,11 @@ def _validar_organizacao_do_produto(organizacao_id: int, payload: dict) -> None:
         raise HTTPException(403, "A organização não pertence ao usuário.")
 
 
+def _validar_unidade_medida(db: Session, unidade: str | None) -> None:
+    if unidade and not db.query(UnidadeMedida).filter_by(codigo=unidade).first():
+        raise HTTPException(422, "Selecione uma unidade de medida do cadastro geral.")
+
+
 @router.get("/organizacoes/{organizacao_id}/produtos/fotos-pixabay")
 def buscar_fotos_padronizadas_pixabay(
     organizacao_id: int,
@@ -708,6 +714,8 @@ def importar_foto_padronizada_pixabay(
 @router.post("/organizacoes/{organizacao_id}/produtos", status_code=201)
 def criar_produto_organizacao(organizacao_id: int, dados: ProdutoOrganizacaoIn, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
     _validar_organizacao_do_produto(organizacao_id, payload)
+    if dados.produto_venda is False:
+        _validar_unidade_medida(db, dados.unidade_medida)
     existente = db.query(Produto).filter(
         Produto.organizacao_id == organizacao_id,
         func.lower(Produto.nmproduto) == dados.nmproduto.lower(),
@@ -733,6 +741,10 @@ def alterar_produto_organizacao(organizacao_id: int, produto_id: int, dados: Pro
     ).first()
     if produto is None:
         raise HTTPException(404, "Produto não encontrado na organização.")
+    if ((dados.produto_venda is False or (dados.produto_venda is None and not produto.produto_venda))
+            and dados.unidade_medida is not None
+            and dados.unidade_medida != produto.unidade_medida):
+        _validar_unidade_medida(db, dados.unidade_medida)
     for campo, valor in dados.model_dump().items():
         if campo == 'produto_venda' and valor is None:
             continue

@@ -11,9 +11,11 @@ from sqlalchemy.pool import StaticPool
 from app.models.organizacao import Organizacao
 from app.models.produto import Produto
 from app.models.receita import Receita, ReceitaIngrediente
+from app.models.unidade_medida import UnidadeMedida
 from app.routers.receitas import IngredienteIn, ReceitaIn, adicionar_ingrediente, alterar, alterar_ingrediente, excluir, ingredientes, listar, criar
 from app.routers.cardapios import ProdutoOrganizacaoIn, criar_produto_organizacao, alterar_produto_organizacao
 from app.routers import receitas
+from app.routers import unidades_medida
 from app.core.security import get_usuario_logado
 from app.database import get_db
 
@@ -22,11 +24,13 @@ from app.database import get_db
 def db():
     engine = create_engine('sqlite:///:memory:', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     with engine.begin() as conn:
-        for model in (Organizacao, Produto, Receita, ReceitaIngrediente):
+        for model in (Organizacao, Produto, Receita, ReceitaIngrediente, UnidadeMedida):
             colunas = []
             for col in model.__table__.columns:
-                if col.primary_key:
+                if col.primary_key and model is not UnidadeMedida:
                     colunas.append(f'{col.name} INTEGER PRIMARY KEY AUTOINCREMENT')
+                elif col.primary_key:
+                    colunas.append(f'{col.name} TEXT PRIMARY KEY')
                 elif isinstance(col.type, (BigInteger, Boolean)):
                     colunas.append(f'{col.name} INTEGER')
                 elif isinstance(col.type, Numeric):
@@ -36,6 +40,7 @@ def db():
             conn.execute(text(f'CREATE TABLE {model.__tablename__} ({", ".join(colunas)})'))
         conn.execute(text("INSERT INTO organizacao (organizacao_id, nmorganizacao) VALUES (1, 'Um'), (2, 'Dois')"))
         conn.execute(text("INSERT INTO produto (produto_id, organizacao_id, nmproduto, produto_venda) VALUES (1, 1, 'Farinha', 1), (2, 2, 'Outro', 1)"))
+        conn.execute(text("INSERT INTO unidade_medida (codigo, nome, grandeza) VALUES ('kg', 'Quilograma', 'Massa'), ('un', 'Unidade', 'Contagem')"))
         conn.execute(text("INSERT INTO receita (receita_id, organizacao_id, pai_id, nome, tipo) VALUES (1, 1, NULL, 'Massas', 'GRUPO'), (2, 1, 1, 'Massa', 'RECEITA'), (3, 1, 1, 'Molho', 'RECEITA'), (4, 2, NULL, 'Privada', 'RECEITA')"))
     with Session(engine) as sessao:
         yield sessao
@@ -78,6 +83,9 @@ def test_quantidade_unidade_e_tipo_sao_obrigatorios():
     for valores in [dict(produto_id=1, quantidade=0, unidade='g'), dict(produto_id=1, quantidade=1, unidade=' '), dict(produto_id=1, subreceita_id=2, quantidade=1, unidade='g')]:
         with pytest.raises(ValueError):
             IngredienteIn(**valores)
+    with pytest.raises(ValueError):
+        IngredienteIn(produto_id=1, quantidade=Decimal('0.0001'), unidade='kg')
+    assert IngredienteIn(produto_id=1, quantidade=Decimal('0.2000'), unidade='kg').quantidade == Decimal('0.2')
 
 
 def test_ingrediente_sem_venda_pode_ter_preco_zero():
@@ -117,3 +125,25 @@ def test_materia_prima_e_unidade_preservada_por_edicao_antiga(db):
     assert produto['unidade_medida'] == 'kg'
     atualizado = alterar_produto_organizacao(1, produto['produto_id'], ProdutoOrganizacaoIn(nmproduto='Cebola', vrprecopadrao='13', produto_venda=False), AUTH, db)
     assert atualizado['unidade_medida'] == 'kg'
+    with pytest.raises(HTTPException):
+        criar_produto_organizacao(1, ProdutoOrganizacaoIn(nmproduto='Alho', vrprecopadrao='1', produto_venda=False, unidade_medida='desconhecida'), AUTH, db)
+    with pytest.raises(HTTPException):
+        alterar_produto_organizacao(1, produto['produto_id'], ProdutoOrganizacaoIn(nmproduto='Cebola', vrprecopadrao='13', unidade_medida='desconhecida'), AUTH, db)
+
+
+def test_unidade_antiga_desconhecida_pode_ser_preservada(db):
+    db.execute(text("UPDATE produto SET produto_venda = 0, unidade_medida = 'medida antiga' WHERE produto_id = 1"))
+    db.commit()
+    atual = alterar_produto_organizacao(1, 1, ProdutoOrganizacaoIn(nmproduto='Farinha', vrprecopadrao=1, produto_venda=False, unidade_medida='medida antiga'), AUTH, db)
+    assert atual['unidade_medida'] == 'medida antiga'
+
+
+def test_catalogo_unidades_compartilhado_e_autenticado(db):
+    app = FastAPI()
+    app.include_router(unidades_medida.router)
+    app.dependency_overrides[get_usuario_logado] = lambda: AUTH
+    app.dependency_overrides[get_db] = lambda: db
+    with TestClient(app) as client:
+        resposta = client.get('/unidades-medida')
+        assert resposta.status_code == 200
+        assert {item['codigo'] for item in resposta.json()} == {'kg', 'un'}
