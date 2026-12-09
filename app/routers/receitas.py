@@ -1,4 +1,5 @@
 from decimal import Decimal
+import json
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -42,6 +43,17 @@ class IngredienteIn(BaseModel):
         return self
 
 
+class DetalhesReceitaIn(BaseModel):
+    modo_preparo: str = Field(default='', max_length=20000)
+    fotos: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode='after')
+    def validar_fotos(self):
+        if any(not foto.startswith('/uploads/produtos/produto_') or len(foto) > 255 for foto in self.fotos):
+            raise ValueError('Foto inválida.')
+        return self
+
+
 def _autorizar(payload, organizacao_id):
     validar_gerenciamento_organizacao(payload, organizacao_id)
     if int(payload.get('organizacao_id') or 0) != organizacao_id:
@@ -56,7 +68,20 @@ def _item(db, organizacao_id, receita_id):
 
 
 def _serializar(item):
-    return {'receita_id': item.receita_id, 'pai_id': item.pai_id, 'nome': item.nome, 'tipo': item.tipo}
+    return {'receita_id': item.receita_id, 'pai_id': item.pai_id, 'nome': item.nome, 'tipo': item.tipo,
+            'modo_preparo': item.modo_preparo or '', 'fotos': json.loads(item.fotos_json or '[]')}
+
+
+@router.patch('/{receita_id}/detalhes')
+def alterar_detalhes(organizacao_id: int, receita_id: int, dados: DetalhesReceitaIn, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
+    _autorizar(payload, organizacao_id)
+    item = _item(db, organizacao_id, receita_id)
+    if item.tipo != 'RECEITA':
+        raise HTTPException(422, 'Somente receitas possuem modo de preparo e fotos.')
+    item.modo_preparo = dados.modo_preparo.strip()
+    item.fotos_json = json.dumps(dados.fotos)
+    db.commit()
+    return _serializar(item)
 
 
 def _bloquear_organizacao(db, organizacao_id):

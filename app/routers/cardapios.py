@@ -101,6 +101,7 @@ class ProdutoOrganizacaoIn(BaseModel):
     skuproduto: str | None = Field(default=None, max_length=100)
     urlfotoproduto: str | None = Field(default=None, max_length=255)
     produto_venda: bool | None = None
+    unidade_medida: str | None = Field(default=None, max_length=30)
 
     @model_validator(mode="after")
     def validar_valores(self):
@@ -108,6 +109,8 @@ class ProdutoOrganizacaoIn(BaseModel):
         self.dsproduto = (self.dsproduto or "").strip() or None
         self.skuproduto = (self.skuproduto or "").strip() or None
         self.urlfotoproduto = (self.urlfotoproduto or "").strip() or None
+        if self.unidade_medida is not None:
+            self.unidade_medida = self.unidade_medida.strip() or None
         if len(self.nmproduto) < 2:
             raise ValueError("Informe o nome do produto com pelo menos dois caracteres.")
         if self.produto_venda is not False and self.vrprecopadrao <= 0:
@@ -599,6 +602,7 @@ def _saida_produto_organizacao(produto: Produto) -> dict:
         "organizacao_id": produto.organizacao_id,
         "nmproduto": produto.nmproduto,
         "produto_venda": produto.produto_venda,
+        "unidade_medida": produto.unidade_medida,
         "dsproduto": produto.dsproduto,
         "vrprecopadrao": float(produto.vrprecopadrao or 0),
         "sitproduto": produto.sitproduto,
@@ -731,6 +735,8 @@ def alterar_produto_organizacao(organizacao_id: int, produto_id: int, dados: Pro
         raise HTTPException(404, "Produto não encontrado na organização.")
     for campo, valor in dados.model_dump().items():
         if campo == 'produto_venda' and valor is None:
+            continue
+        if campo == 'unidade_medida' and campo not in dados.model_fields_set:
             continue
         setattr(produto, campo, valor)
     db.commit()

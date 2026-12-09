@@ -12,7 +12,7 @@ from app.models.organizacao import Organizacao
 from app.models.produto import Produto
 from app.models.receita import Receita, ReceitaIngrediente
 from app.routers.receitas import IngredienteIn, ReceitaIn, adicionar_ingrediente, alterar, alterar_ingrediente, excluir, ingredientes, listar, criar
-from app.routers.cardapios import ProdutoOrganizacaoIn
+from app.routers.cardapios import ProdutoOrganizacaoIn, criar_produto_organizacao, alterar_produto_organizacao
 from app.routers import receitas
 from app.core.security import get_usuario_logado
 from app.database import get_db
@@ -95,3 +95,25 @@ def test_api_recusa_acesso_a_outra_organizacao(db):
     with TestClient(app) as client:
         assert client.get('/organizacoes/2/receitas').status_code == 403
         assert client.get('/organizacoes/1/receitas').status_code == 200
+
+
+def test_detalhes_receita_sao_persistidos_e_preservados_ao_renomear(db):
+    dados = receitas.DetalhesReceitaIn(modo_preparo='  Cozinhe e sirva.  ', fotos=['/uploads/produtos/produto_foto.jpg'])
+    atualizado = receitas.alterar_detalhes(1, 2, dados, AUTH, db)
+    assert atualizado['modo_preparo'] == 'Cozinhe e sirva.'
+    assert atualizado['fotos'] == ['/uploads/produtos/produto_foto.jpg']
+    renomeada = alterar(1, 2, ReceitaIn(nome='Massa nova', tipo='RECEITA', pai_id=1), AUTH, db)
+    assert renomeada['fotos'] == atualizado['fotos']
+    assert renomeada['modo_preparo'] == atualizado['modo_preparo']
+    with pytest.raises(HTTPException):
+        receitas.alterar_detalhes(1, 4, dados, AUTH, db)
+    with pytest.raises(ValueError):
+        receitas.DetalhesReceitaIn(fotos=['https://outro-site.com/foto.jpg'])
+
+
+def test_materia_prima_e_unidade_preservada_por_edicao_antiga(db):
+    produto = criar_produto_organizacao(1, ProdutoOrganizacaoIn(nmproduto='Cebola', vrprecopadrao='12.50', produto_venda=False, unidade_medida='kg'), AUTH, db)
+    assert produto['produto_venda'] is False
+    assert produto['unidade_medida'] == 'kg'
+    atualizado = alterar_produto_organizacao(1, produto['produto_id'], ProdutoOrganizacaoIn(nmproduto='Cebola', vrprecopadrao='13', produto_venda=False), AUTH, db)
+    assert atualizado['unidade_medida'] == 'kg'
