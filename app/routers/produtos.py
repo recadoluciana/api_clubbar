@@ -11,6 +11,7 @@ from app.database import get_db
 from app.models.categoria import Categoria
 from app.models.cardapio_padrao import ProdutoCategoriaOrg
 from app.services.precos_cardapio import preco_item_loja
+from app.services.programacao_cardapio import programacao_vigente
 from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioProgramacao, CardapioVersao, CardapioVersaoCategoria
 from app.models.produto import Produto
 from app.models.itvenda import ItVenda
@@ -109,19 +110,7 @@ def calcular_preco_final(
 
 
 def _programacao_vigente(programacao: CardapioProgramacao, agora: datetime) -> bool:
-    if programacao.sitprogramacao != "ATIVA":
-        return False
-    if programacao.diasemana and programacao.diasemana != agora.isoweekday():
-        return False
-    if programacao.dtinicio and agora.date() < programacao.dtinicio:
-        return False
-    if programacao.dtfim and agora.date() > programacao.dtfim:
-        return False
-    if programacao.hrinicio and agora.time() < programacao.hrinicio:
-        return False
-    if programacao.hrfim and agora.time() > programacao.hrfim:
-        return False
-    return True
+    return programacao_vigente(programacao, agora)
 
 
 def _itens_cardapio_em_exibicao(db: Session, loja_id: int, agora: datetime) -> dict[int, CardapioItem]:

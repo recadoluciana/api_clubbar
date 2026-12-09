@@ -25,6 +25,7 @@ from app.models.loja import Loja
 from app.models.produto import Produto
 from app.services.storage_service import salvar_bytes
 from app.services.precos_cardapio import preco_item_loja
+from app.services.programacao_cardapio import hora_programacao, programacao_vigente
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
@@ -1044,13 +1045,13 @@ def _saida_programacao(item: CardapioProgramacao) -> dict:
 
 
 def _inicio_programacao(item: ProgramacaoIn | CardapioProgramacao) -> datetime:
-    return datetime.combine(item.dtinicio, item.hrinicio)
+    return datetime.combine(item.dtinicio, hora_programacao(item.hrinicio))
 
 
 def _fim_programacao(item: ProgramacaoIn | CardapioProgramacao) -> datetime | None:
     if item.dtfim is None:
         return None
-    return datetime.combine(item.dtfim, item.hrfim or time.max)
+    return datetime.combine(item.dtfim, hora_programacao(item.hrfim) or time.max)
 
 
 def _validar_sem_sobreposicao(
@@ -1240,13 +1241,7 @@ def reajustar(versao_id: int, dados: ReajusteIn, payload=Depends(get_usuario_log
 
 
 def _programacao_valida(item: CardapioProgramacao, agora: datetime) -> bool:
-    if item.sitprogramacao != "ATIVA": return False
-    if item.diasemana and item.diasemana != agora.isoweekday(): return False
-    if item.dtinicio and agora.date() < item.dtinicio: return False
-    if item.dtfim and agora.date() > item.dtfim: return False
-    if item.hrinicio and agora.time() < item.hrinicio: return False
-    if item.hrfim and agora.time() > item.hrfim: return False
-    return True
+    return programacao_vigente(item, agora)
 
 
 @router.get("/lojas/{loja_id}/cardapio-publicado")
