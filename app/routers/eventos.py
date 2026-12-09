@@ -43,9 +43,6 @@ from app.models.usuario import Usuario
 from app.schemas.evento import EventoOutBR
 from app.core.config import APP_ENV, UPLOAD_EVENTOS, PUBLIC_API_BASE_URL
 from app.services.evento_imagem_service import imagem_evento
-from app.services.evento_disponibilidade_service import (
-    validar_evento_unico_por_loja_data,
-)
 from app.services.reserva_ingresso_service import (
     lote_global_ativo,
     quantidade_disponivel_configuracao,
@@ -1180,7 +1177,6 @@ def atualizar_evento(
         validar_mutacao_loja(usuario, evento.organizacao_id, evento.loja_id)
         validar_evento_editavel(evento)
 
-        nova_loja_id = loja_id if loja_id is not None else evento.loja_id
         novo_inicio = (
             datetime.fromisoformat(dtinicioevento)
             if dtinicioevento is not None
@@ -1196,25 +1192,11 @@ def atualizar_evento(
                 status_code=422,
                 detail="O término do evento deve ser posterior ao início.",
             )
-        novo_local = (
-            nmlocalevento if nmlocalevento is not None else evento.nmlocalevento
-        )
         novo_status = (
             normalizar_status_evento(statusevento)
             if statusevento is not None
             else evento.statusevento
         )
-
-        if novo_status != "CANCELADO" and any(
-            valor is not None
-            for valor in (loja_id, dtinicioevento, nmlocalevento, statusevento)
-        ):
-            validar_evento_unico_por_loja_data(
-                db,
-                loja_id=nova_loja_id,
-                inicio=novo_inicio,
-                ignorar_evento_id=evento.evento_id,
-            )
 
         if organizacao_id is not None:
             evento.organizacao_id = organizacao_id
