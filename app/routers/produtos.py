@@ -14,6 +14,7 @@ from app.services.precos_cardapio import preco_item_loja
 from app.services.programacao_cardapio import programacao_vigente
 from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioProgramacao, CardapioVersao, CardapioVersaoCategoria
 from app.models.produto import Produto
+from app.models.receita import Receita, ReceitaIngrediente
 from app.models.itvenda import ItVenda
 from app.models.itcarrinho import ItCarrinho
 from app.models.loja import Loja
@@ -221,6 +222,35 @@ def listar_produtos_mais_vendidos(
     return resultado[:limite]
 
 
+def _receitas_com_produto(db: Session, produto_id: int):
+    return (
+        db.query(Receita.receita_id, Receita.nome)
+        .join(ReceitaIngrediente, ReceitaIngrediente.receita_id == Receita.receita_id)
+        .filter(ReceitaIngrediente.produto_id == produto_id)
+        .distinct()
+        .order_by(Receita.nome, Receita.receita_id)
+        .all()
+    )
+
+
+@router.get("/organizacoes/{organizacao_id}/materias-primas/{produto_id}/receitas")
+def receitas_da_materia_prima(
+    organizacao_id: int,
+    produto_id: int,
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
+):
+    validar_gerenciamento_organizacao(usuario, organizacao_id)
+    if int(usuario.get('organizacao_id') or 0) != organizacao_id:
+        raise HTTPException(403, 'A organização não pertence ao usuário.')
+    produto = db.query(Produto).filter_by(
+        organizacao_id=organizacao_id, produto_id=produto_id, produto_venda=False,
+    ).first()
+    if produto is None:
+        raise HTTPException(404, 'Matéria-prima não encontrada.')
+    return [{'receita_id': r.receita_id, 'nome': r.nome} for r in _receitas_com_produto(db, produto_id)]
+
+
 @router.delete("/produtos/{produto_id}")
 def excluir_produto(
     produto_id: int,
@@ -234,6 +264,13 @@ def excluir_produto(
     if not produto:
         raise HTTPException(status_code=404, detail="Produto não encontrado")
     validar_gerenciamento_organizacao(usuario, produto.organizacao_id)
+    if int(usuario.get('organizacao_id') or 0) != int(produto.organizacao_id):
+        raise HTTPException(403, 'O produto não pertence à sua organização.')
+
+    # A mesma trava é utilizada ao adicionar ingredientes a uma receita.
+    db.query(Organizacao).filter_by(organizacao_id=produto.organizacao_id).with_for_update().first()
+    if _receitas_com_produto(db, produto_id):
+        raise HTTPException(409, 'Esta matéria-prima é utilizada em receitas. Remova-a das receitas antes de excluí-la.')
 
     usado_itcarrinho = db.query(
         exists().where(ItCarrinho.produto_id == produto_id)

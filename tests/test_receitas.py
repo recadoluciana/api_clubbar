@@ -12,10 +12,14 @@ from app.models.organizacao import Organizacao
 from app.models.produto import Produto
 from app.models.receita import Receita, ReceitaIngrediente
 from app.models.unidade_medida import UnidadeMedida
+from app.models.itcarrinho import ItCarrinho
+from app.models.itvenda import ItVenda
+from app.models.cardapio import CardapioItem
 from app.routers.receitas import IngredienteIn, ReceitaIn, adicionar_ingrediente, alterar, alterar_ingrediente, excluir, ingredientes, listar, criar
 from app.routers.cardapios import ProdutoOrganizacaoIn, criar_produto_organizacao, alterar_produto_organizacao
 from app.routers import receitas
 from app.routers import unidades_medida
+from app.routers import produtos
 from app.core.security import get_usuario_logado
 from app.database import get_db
 
@@ -24,7 +28,7 @@ from app.database import get_db
 def db():
     engine = create_engine('sqlite:///:memory:', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     with engine.begin() as conn:
-        for model in (Organizacao, Produto, Receita, ReceitaIngrediente, UnidadeMedida):
+        for model in (Organizacao, Produto, Receita, ReceitaIngrediente, UnidadeMedida, ItCarrinho, ItVenda, CardapioItem):
             colunas = []
             for col in model.__table__.columns:
                 if col.primary_key and model is not UnidadeMedida:
@@ -147,3 +151,22 @@ def test_catalogo_unidades_compartilhado_e_autenticado(db):
         resposta = client.get('/unidades-medida')
         assert resposta.status_code == 200
         assert {item['codigo'] for item in resposta.json()} == {'kg', 'un'}
+
+
+def test_exclusao_de_materia_prima_respeita_receitas_e_organizacao(db):
+    db.execute(text("UPDATE produto SET produto_venda = 0 WHERE produto_id = 1"))
+    db.commit()
+    assert produtos.receitas_da_materia_prima(1, 1, db, AUTH) == []
+    adicionar_ingrediente(1, 2, IngredienteIn(produto_id=1, quantidade=1, unidade='kg'), AUTH, db)
+    assert produtos.receitas_da_materia_prima(1, 1, db, AUTH) == [{'receita_id': 2, 'nome': 'Massa'}]
+    with pytest.raises(HTTPException) as erro:
+        produtos.excluir_produto(1, db, AUTH)
+    assert erro.value.status_code == 409
+    assert db.query(Produto).filter_by(produto_id=1).first() is not None
+    with pytest.raises(HTTPException) as erro:
+        produtos.receitas_da_materia_prima(2, 1, db, AUTH)
+    assert erro.value.status_code == 403
+    db.query(ReceitaIngrediente).filter_by(produto_id=1).delete()
+    db.commit()
+    produtos.excluir_produto(1, db, AUTH)
+    assert db.query(Produto).filter_by(produto_id=1).first() is None
