@@ -95,10 +95,11 @@ class CardapioAtualizarIn(BaseModel):
 class ProdutoOrganizacaoIn(BaseModel):
     nmproduto: str = Field(min_length=2, max_length=100)
     dsproduto: str | None = Field(default=None, max_length=255)
-    vrprecopadrao: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    vrprecopadrao: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
     sitproduto: Literal["ATIVO", "INATIVO"] = "ATIVO"
     skuproduto: str | None = Field(default=None, max_length=100)
     urlfotoproduto: str | None = Field(default=None, max_length=255)
+    produto_venda: bool | None = None
 
     @model_validator(mode="after")
     def validar_valores(self):
@@ -108,6 +109,8 @@ class ProdutoOrganizacaoIn(BaseModel):
         self.urlfotoproduto = (self.urlfotoproduto or "").strip() or None
         if len(self.nmproduto) < 2:
             raise ValueError("Informe o nome do produto com pelo menos dois caracteres.")
+        if self.produto_venda is not False and self.vrprecopadrao <= 0:
+            raise ValueError("Informe um preço maior que zero para produtos de venda.")
         return self
 
 
@@ -118,9 +121,10 @@ class FotoProdutoIn(BaseModel):
 class DadosProdutoIn(BaseModel):
     nmproduto: str = Field(min_length=2, max_length=100)
     dsproduto: str | None = Field(default=None, max_length=255)
-    vrprecopadrao: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    vrprecopadrao: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
     sitproduto: Literal["ATIVO", "INATIVO"]
     cardapioloja_ids: list[int] = Field(default_factory=list)
+    produto_venda: bool | None = None
 
     @model_validator(mode="after")
     def limpar_campos(self):
@@ -593,6 +597,7 @@ def _saida_produto_organizacao(produto: Produto) -> dict:
         "produto_id": produto.produto_id,
         "organizacao_id": produto.organizacao_id,
         "nmproduto": produto.nmproduto,
+        "produto_venda": produto.produto_venda,
         "dsproduto": produto.dsproduto,
         "vrprecopadrao": float(produto.vrprecopadrao or 0),
         "sitproduto": produto.sitproduto,
@@ -705,6 +710,8 @@ def criar_produto_organizacao(organizacao_id: int, dados: ProdutoOrganizacaoIn, 
     if existente:
         raise HTTPException(409, "Este produto já existe na organização.")
     campos = dados.model_dump()
+    if campos['produto_venda'] is None:
+        campos.pop('produto_venda')
     produto = Produto(organizacao_id=organizacao_id, **campos)
     db.add(produto)
     db.commit()
@@ -722,6 +729,8 @@ def alterar_produto_organizacao(organizacao_id: int, produto_id: int, dados: Pro
     if produto is None:
         raise HTTPException(404, "Produto não encontrado na organização.")
     for campo, valor in dados.model_dump().items():
+        if campo == 'produto_venda' and valor is None:
+            continue
         setattr(produto, campo, valor)
     db.commit()
     db.refresh(produto)
@@ -782,6 +791,11 @@ def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProd
     produto = db.query(Produto).filter(Produto.produto_id == produto_id, Produto.organizacao_id == organizacao_id).first()
     if produto is None:
         raise HTTPException(404, "Produto não encontrado na organização.")
+    venda = produto.produto_venda if dados.produto_venda is None else dados.produto_venda
+    if venda and dados.vrprecopadrao <= 0:
+        raise HTTPException(422, "Informe um preço maior que zero para produtos de venda.")
+    if dados.cardapioloja_ids and dados.vrprecopadrao <= 0:
+        raise HTTPException(422, "O preço dos cardápios deve ser maior que zero.")
     ids = set(dados.cardapioloja_ids)
     if ids:
         vinculos = (db.query(CardapioLoja, Loja)
@@ -818,6 +832,8 @@ def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProd
                 ),
             ).update({CardapioVersaoPrecoLoja.vrpreco: dados.vrprecopadrao}, synchronize_session=False)
     for campo, valor in dados.model_dump(exclude={"cardapioloja_ids"}).items():
+        if campo == "produto_venda" and valor is None:
+            continue
         setattr(produto, campo, valor)
     db.commit()
     db.refresh(produto)
