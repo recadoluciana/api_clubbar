@@ -174,6 +174,25 @@ def _preparar_pix(monkeypatch):
     return pix
 
 
+@pytest.mark.parametrize('metodo', ['PIX', 'CREDIT_CARD'])
+def test_venda_com_prazo_da_taxa_expirado(db, monkeypatch, metodo):
+    loja = db.query(Loja).filter_by(loja_id=1).one()
+    loja.vrtaxaprod = 2
+    loja.prazo_taxa_produtos_meses = 1
+    loja.dtinicio_taxa_produtos = datetime(2020, 1, 1)
+    db.commit()
+    pix = _preparar_pix(monkeypatch)
+    cartao = AsyncMock(return_value={'id': 456, 'status': 'approved'})
+    monkeypatch.setattr(pagamentos, 'criar_pagamento_cartao_mercado_pago', cartao)
+    payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=1, dsmetodopag=metodo,
+                          card_token='token' if metodo == 'CREDIT_CARD' else None,
+                          payment_method_id='visa' if metodo == 'CREDIT_CARD' else None)
+    resultado = asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, db, {}))
+    assert db.query(CheckoutMercadoPago).one().valor == Decimal('20')
+    assert resultado
+    (pix if metodo == 'PIX' else cartao).assert_awaited_once()
+
+
 def test_pix_cobra_total_menos_cashback_e_bloqueia_nova_tentativa(db, monkeypatch):
     pix = _preparar_pix(monkeypatch)
     payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=1, dsmetodopag='PIX', usar_cashback=True, valor_cashback=6)
