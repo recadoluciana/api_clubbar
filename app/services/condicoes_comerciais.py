@@ -16,8 +16,6 @@ def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=No
         meses = 'mês' if prazo == 1 else 'meses'
         resultado = (f"{inicio} durante {prazo} {meses}, contados da assinatura. "
                      "Após esse prazo, o valor será negociado entre as partes.")
-        if percentual:
-            resultado += " Novas vendas de produtos ficarão bloqueadas até o registro de novo acordo."
         return resultado
     return '\n'.join((linha('Anuidade', anuidade, prazo_anuidade),
                       linha('Mensalidade', mensalidade, prazo_mensalidade),

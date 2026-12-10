@@ -44,7 +44,6 @@ from app.models.reserva_ingresso import ReservaIngresso
 from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MERCADO_PAGO_PUBLIC_KEY
 
 from app.services.carrinho_service import get_carrinho
-from app.services.prazo_condicoes_comerciais import exigir_condicao_para_itens
 from app.services.precos_cardapio import preco_item_loja
 from app.services.cliente_service import get_cliente
 from app.services.localidade_entrega_service import resolver_localidade_entrega
@@ -849,7 +848,6 @@ async def pagar_mercado_pago_cliente(
         carrinho = get_carrinho(db, payload.cliente_id, payload.loja_id, None)
         if not carrinho or not carrinho.get('itens'):
             raise HTTPException(400, 'Carrinho vazio')
-        exigir_condicao_para_itens(loja, carrinho['itens'])
         cliente = db.query(Cliente).filter(
             Cliente.cliente_id == payload.cliente_id
         ).first()
@@ -1195,7 +1193,6 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
         loja = db.query(Loja).filter(Loja.loja_id == payload.loja_id).first()
         if not loja:
             raise HTTPException(404, 'Estabelecimento não encontrado.')
-        exigir_condicao_para_itens(loja, itens)
         if payload.entrega and (not loja or loja.permiteentrega != 'S'):
             raise HTTPException(status_code=400, detail='Este estabelecimento não aceita delivery.')
         carrinho_id = int(carrinho.get('carrinho_id') or 0)
@@ -1376,7 +1373,6 @@ async def criar_pedido_entrega(
             'mensagem': 'Este pedido de entrega já foi criado.',
         }
 
-    exigir_condicao_para_itens(loja, carrinho.get('itens') or [])
     try:
         itens_recalculados, total = _recalcular_itens_carrinho(
             db,
@@ -1509,7 +1505,6 @@ async def pagar_asaas(
         if not itens_car:
             raise HTTPException(status_code=400, detail="Carrinho vazio")
 
-        exigir_condicao_para_itens(loja, itens_car)
 
         itens_recalculados, total_recalculado = _recalcular_itens_carrinho(
             db,
