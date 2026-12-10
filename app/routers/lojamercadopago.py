@@ -439,13 +439,7 @@ def selecionar_provedor_pagamento(
         if pendente_mp or pendente_asaas:
             raise HTTPException(409, 'Há pagamentos pendentes. Aguarde a conclusão ou o cancelamento antes de alterar os recebimentos.')
     config = _conta_titular(db, titular_id)
-    if payload.provedor_pagamento == "MERCADO_PAGO":
-        if not config or config.statusintegracao != "ATIVA" or not config.access_token_criptografado:
-            raise HTTPException(
-                status_code=409,
-                detail="Conecte uma conta Mercado Pago ativa antes de selecioná-la.",
-            )
-    else:
+    if payload.provedor_pagamento != "MERCADO_PAGO":
         sincronizar_integracao_asaas_da_loja(db, loja, titular)
         db.flush()
         obter_conta_asaas_da_loja(db, loja_id, validar_provedor=False)
