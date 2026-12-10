@@ -196,6 +196,8 @@ def _out(item: LeadEstabelecimentoContrato) -> dict:
         "vrtaxaprod": float(item.vrtaxaprod),
         "vrtaxaing": float(item.vrtaxaing),
         "vrtaxaminimaingresso": float(item.vrtaxaminimaingresso),
+        "vranuidade": float(item.vranuidade) if item.vranuidade is not None else None,
+        "vrmensalidade": float(item.vrmensalidade) if item.vrmensalidade is not None else None,
         "vrimplantacao": float(item.vrimplantacao),
         "modalidade_comercial": item.modalidade_comercial,
         "mensalidade_acordada": float(item.mensalidade_acordada) if item.mensalidade_acordada is not None else None,
@@ -249,10 +251,9 @@ def _contexto_contrato(
     taxa = taxa_padrao_vigente(db)
     # O contrato sempre congela a versão vigente; valores enviados pela tela não podem
     # alterar silenciosamente a política comercial versionada.
-    novo_plano = "{{CONDICOES_COMERCIAIS}}" in modelo.conteudomodelo
-    taxa_produtos = 0.0 if novo_plano else float(taxa.pctaxaproduto)
-    taxa_ingressos = 8.0 if novo_plano else float(taxa.pctaxaingresso)
-    taxa_minima = 0.0 if novo_plano else float(taxa.vrtaxaminimaingresso)
+    taxa_produtos = float(taxa.pctaxaproduto)
+    taxa_ingressos = float(taxa.pctaxaingresso)
+    taxa_minima = float(taxa.vrtaxaminimaingresso)
     return estabelecimento, modelo, taxa, _gerar_conteudo(
         estabelecimento,
         lead,
@@ -265,6 +266,7 @@ def _contexto_contrato(
         modelo,
         razao_social,
         cpfcnpj,
+        anuidade_padrao=taxa.vranuidade, mensalidade_padrao=taxa.vrmensalidade,
     ), cpfcnpj, razao_social, taxa_produtos, taxa_ingressos
 
 
@@ -332,7 +334,9 @@ def criar_contrato(
         versao=modelo.versao,
         vrtaxaprod=taxa_produtos,
         vrtaxaing=taxa_ingressos,
-        vrtaxaminimaingresso=0 if "{{CONDICOES_COMERCIAIS}}" in modelo.conteudomodelo else taxa.vrtaxaminimaingresso,
+        vrtaxaminimaingresso=taxa.vrtaxaminimaingresso,
+        vranuidade=taxa.vranuidade,
+        vrmensalidade=taxa.vrmensalidade,
         vrimplantacao=0,
         tipopessoa="PJ" if len(cpfcnpj) == 14 else "PF",
         cpfcnpjcontratante=cpfcnpj,
@@ -351,6 +355,8 @@ def criar_contrato(
     estabelecimento.vrtaxaprod = taxa_produtos
     estabelecimento.vrtaxaing = taxa_ingressos
     estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
+    estabelecimento.vranuidade = item.vranuidade
+    estabelecimento.vrmensalidade = item.vrmensalidade
     db.add(item)
     db.add(
         LeadMensagem(
@@ -466,7 +472,7 @@ def previsualizar_retificacao(leadestabelecimento_id: int, dados: RetificacaoCon
 
 @router.post("/estabelecimento/{leadestabelecimento_id}/retificacoes", status_code=201)
 def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db)):
-    original, _, numero, documento, texto = _preparar_retificacao(db, leadestabelecimento_id, dados)
+    original, anterior, numero, documento, texto = _preparar_retificacao(db, leadestabelecimento_id, dados)
     item = LeadEstabelecimentoContrato(
         tipoinstrumento="RETIFICACAO", contratoorigem_id=original.leadestabelecimentocontrato_id,
         nrretificacao=numero, dsjustificativa=dados.motivo.strip(),
@@ -475,6 +481,7 @@ def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn,
         taxapadrao_id=original.taxapadrao_id, status="ENVIADO", versao=original.versao,
         vrtaxaprod=dados.vrtaxaprod, vrtaxaing=dados.vrtaxaing,
         vrtaxaminimaingresso=dados.vrtaxaminimaingresso, vrimplantacao=original.vrimplantacao,
+        vranuidade=anterior.vranuidade, vrmensalidade=anterior.vrmensalidade,
         tipopessoa="PJ" if len(documento) == 14 else "PF", cpfcnpjcontratante=documento,
         nmrazaosocial=dados.nmrazaosocial.strip(), cepcontratante=dados.cep,
         enderecocontratante=dados.endereco.strip(), numerocontratante=dados.numero.strip(),
@@ -663,6 +670,8 @@ async def aceitar_contrato(
             estabelecimento.vrtaxaprod = item.vrtaxaprod
             estabelecimento.vrtaxaing = item.vrtaxaing
             estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
+            estabelecimento.vranuidade = item.vranuidade
+            estabelecimento.vrmensalidade = item.vrmensalidade
             loja = db.query(Loja).filter(Loja.leadestabelecimento_id == estabelecimento.leadestabelecimento_id).first()
             if loja is not None:
                 loja.endloja = item.enderecocontratante
@@ -675,6 +684,8 @@ async def aceitar_contrato(
                 loja.vrtaxaprod = item.vrtaxaprod
                 loja.vrtaxaing = item.vrtaxaing
                 loja.vrtaxaminimaingresso = item.vrtaxaminimaingresso
+                loja.vranuidade = item.vranuidade
+                loja.vrmensalidade = item.vrmensalidade
         else:
             pendentes = campos_endereco_pendentes(estabelecimento)
             if pendentes:
@@ -696,6 +707,8 @@ async def aceitar_contrato(
             estabelecimento.vrtaxaprod = item.vrtaxaprod
             estabelecimento.vrtaxaing = item.vrtaxaing
             estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
+            estabelecimento.vranuidade = item.vranuidade
+            estabelecimento.vrmensalidade = item.vrmensalidade
         item.status = "ACEITO"
         item.nmsignatario = lead.nmresponsavel
         item.cpfcnpjsignatario = item.cpfcnpjcontratante

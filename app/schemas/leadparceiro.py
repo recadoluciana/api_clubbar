@@ -101,6 +101,8 @@ class LeadEstabelecimentoUpdate(LeadEstabelecimentoCreate):
     vrtaxaprod: float | None = Field(default=None, ge=0, le=100)
     vrtaxaing: float | None = Field(default=None, ge=0, le=100)
     vrtaxaminimaingresso: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    vranuidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    vrmensalidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
 
 
 class LeadEstabelecimentoOut(BaseModel):
@@ -129,6 +131,8 @@ class LeadEstabelecimentoOut(BaseModel):
     vrtaxaprod: float
     vrtaxaing: float
     vrtaxaminimaingresso: float
+    vranuidade: float | None = None
+    vrmensalidade: float | None = None
     contrato_assinado: bool = False
     dtcriacao: datetime
     dtaceite: datetime | None = None

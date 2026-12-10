@@ -726,6 +726,8 @@ def listar_lojas_por_organizacao_todas(
             "vrtaxaprod": float(loja.vrtaxaprod or 0),
             "vrtaxaing": float(loja.vrtaxaing or 0),
             "vrtaxaminimaingresso": float(loja.vrtaxaminimaingresso or 0),
+            "vranuidade": float(loja.vranuidade) if loja.vranuidade is not None else None,
+            "vrmensalidade": float(loja.vrmensalidade) if loja.vrmensalidade is not None else None,
             "qtcpdloja": loja.qtcpdloja,
             "usacashback": "S" if configs.get(loja.loja_id) and configs[loja.loja_id].sitcashback == "ATIVO" else "N",
             "pccashback": float(configs[loja.loja_id].pccashback) if configs.get(loja.loja_id) else 0.0,

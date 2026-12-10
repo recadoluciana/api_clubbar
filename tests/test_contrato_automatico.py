@@ -164,6 +164,8 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.conversao_patch.stop()
         lead = self.db.get(LeadParceiro, 1)
         lead.nmorganizacao = "Empresa Exemplo"
+        self.db.get(TaxaPadrao, 1).vranuidade = Decimal('100.00')
+        self.db.get(TaxaPadrao, 1).vrmensalidade = Decimal('49.90')
         self.est.cpfcnpj = "52998224725"
         self.est.documento_conferido = "52998224725"
         self.est.nome_titular_conferido = "Titular conferido"
@@ -171,6 +173,9 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.db.get(ContratoPadrao, 1).conteudomodelo = gerar_modelo_comercial(CONTRATO_V1)
         contrato = garantir_contrato(self.db, self.est)
         preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "EXPERIENCIA", None)
+        self.assertIn('primeiros três meses', contrato.conteudocontrato)
+        self.assertIn('Anuidade: R$ 100,00', contrato.conteudocontrato)
+        self.assertIn('mensalidade: R$ 49,90', contrato.conteudocontrato)
         self.completar_endereco(contrato.leadestabelecimentocontrato_id)
         req = Request({"type": "http", "client": ("127.0.0.1", 123)})
         # Reproduz SessionLocal de produção, que desativa o autoflush.
@@ -181,7 +186,9 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertEqual("CONVERTIDO", getattr(self.est.status, "value", self.est.status))
         self.assertEqual(1, self.db.query(Loja).count())
         loja = self.db.query(Loja).one()
-        self.assertEqual((0, 8, 0), tuple(float(v) for v in (loja.vrtaxaprod, loja.vrtaxaing, loja.vrtaxaminimaingresso)))
+        self.assertEqual(Decimal('100.00'), loja.vranuidade)
+        self.assertEqual(Decimal('49.90'), loja.vrmensalidade)
+        self.assertEqual((5, 10, 2.99), tuple(float(v) for v in (loja.vrtaxaprod, loja.vrtaxaing, loja.vrtaxaminimaingresso)))
         self.assertEqual(1, self.db.query(Organizacao).count())
         self.assertGreater(self.db.query(Usuario).count(), 0)
         usuarios = self.db.query(Usuario).count()
@@ -195,15 +202,21 @@ class ContratoAutomaticoTest(unittest.TestCase):
         from scripts.database.seed.seed_contrato_padrao import CONTRATO_V1, gerar_modelo_comercial
         modelo = self.db.get(ContratoPadrao, 1)
         modelo.conteudomodelo = gerar_modelo_comercial(CONTRATO_V1)
+        taxa = self.db.get(TaxaPadrao, 1)
+        taxa.vranuidade = Decimal('100.00')
+        taxa.vrmensalidade = Decimal('49.90')
         contrato = garantir_contrato(self.db, self.est)
-        self.assertEqual((0, 8, 0), tuple(float(v) for v in (contrato.vrtaxaprod, contrato.vrtaxaing, contrato.vrtaxaminimaingresso)))
+        self.assertEqual((5, 10, 2.99), tuple(float(v) for v in (contrato.vrtaxaprod, contrato.vrtaxaing, contrato.vrtaxaminimaingresso)))
+        self.assertEqual(Decimal('100.00'), contrato.vranuidade)
+        self.assertEqual(Decimal('49.90'), contrato.vrmensalidade)
         preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "MENSALIDADE", "49.90")
         self.assertEqual("MENSALIDADE", contrato.modalidade_comercial)
         self.assertIn("R$ 49,90", contrato.conteudocontrato)
         self.assertNotIn("{{CONDICOES_COMERCIAIS}}", contrato.conteudocontrato)
         self.completar_endereco(contrato.leadestabelecimentocontrato_id)
         self.assertIn("R$ 49,90", contrato.conteudocontrato)
-        self.assertIn("8%", contrato.conteudocontrato)
+        self.assertIn("10%", contrato.conteudocontrato)
+        self.assertIn("Anuidade: R$ 100,00", contrato.conteudocontrato)
 
     def test_admin_edita_minimo_do_ingresso_no_contrato_pendente(self):
         from app.routers.leadparceiro import atualizar_estabelecimento
@@ -225,7 +238,11 @@ class ContratoAutomaticoTest(unittest.TestCase):
             return LeadEstabelecimentoOut.model_validate(resposta).vrtaxaminimaingresso
 
         self.assertEqual(salvar(vrtaxaminimaingresso="125.49"), 125.49)
+        self.assertEqual(salvar(vranuidade="150.00", vrmensalidade="0.00"), 125.49)
+        self.assertEqual(contrato.vranuidade, Decimal('150.00'))
+        self.assertEqual(contrato.vrmensalidade, Decimal('0.00'))
         self.assertEqual(salvar(), 125.49)
+        self.assertEqual(contrato.vranuidade, Decimal('150.00'))
         self.assertEqual(contrato.vrtaxaminimaingresso, Decimal("125.49"))
         self.assertIn("mínimo de R$ 125,49 por ingresso", contrato.conteudocontrato)
         self.assertNotIn("sem valor mínimo", contrato.conteudocontrato)
@@ -246,7 +263,7 @@ class ContratoAutomaticoTest(unittest.TestCase):
             preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa")
         preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "EXPERIENCIA", None)
         self.assertIn("três meses", contrato.conteudocontrato)
-        self.assertIsNone(contrato.mensalidade_acordada)
+        self.assertEqual(Decimal('0.00'), contrato.mensalidade_acordada)
         self.assertEqual("EXPERIENCIA", contrato.modalidade_comercial)
 
     def test_migracao_atualiza_so_pendentes_e_e_idempotente(self):
@@ -254,6 +271,11 @@ class ContratoAutomaticoTest(unittest.TestCase):
         from scripts.database.migrations import ativar_contrato_comercial
         self.db.get(ContratoPadrao, 1).conteudomodelo = CONTRATO_V1
         contrato = garantir_contrato(self.db, self.est)
+        # Simula um contrato anterior aos campos de anuidade e mensalidade.
+        contrato.vranuidade = None
+        contrato.vrmensalidade = None
+        self.est.vranuidade = None
+        self.est.vrmensalidade = None
         self.db.commit()
         contrato_id = contrato.leadestabelecimentocontrato_id
         with patch.object(ativar_contrato_comercial, "SessionLocal", return_value=self.db):

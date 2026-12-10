@@ -77,6 +77,8 @@ def _gerar_conteudo(
     cpfcnpj_contratante: str,
     modalidade_comercial: str | None = None,
     mensalidade_acordada = None,
+    anuidade_padrao = None,
+    mensalidade_padrao = None,
 ) -> str:
     endereco = endereco_contrato(estabelecimento, cidade, estado)
     responsavel = _valor(estabelecimento.nmresponsavel, lead.nmresponsavel)
@@ -101,6 +103,15 @@ def _gerar_conteudo(
     }
     conteudo = modelo.conteudomodelo
     if "{{CONDICOES_COMERCIAIS}}" in conteudo:
+        percentual_produtos = f"{taxa_produtos:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+        regra_produtos = (
+            "Não há cobrança de taxa Clubbar sobre vendas de produtos."
+            if taxa_produtos == 0 else
+            f"A taxa Clubbar sobre vendas de produtos é de {percentual_produtos}%."
+        )
+        conteudo = conteudo.replace(
+            "Não há cobrança de taxa Clubbar sobre vendas de produtos.", regra_produtos
+        )
         # Os modelos comerciais já cadastrados trazem a regra padrão por extenso.
         conteudo = conteudo.replace(
             "8% sobre o preço do ingresso, sem valor mínimo.",
@@ -115,12 +126,20 @@ def _gerar_conteudo(
             regra += ", sem valor mínimo."
         valores["{{REGRA_TAXA_INGRESSOS}}"] = regra
         if modalidade_comercial:
-            valores["{{CONDICOES_COMERCIAIS}}"] = condicoes_comerciais(modalidade_comercial, mensalidade_acordada)[0]
+            valores["{{CONDICOES_COMERCIAIS}}"] = condicoes_comerciais(
+                modalidade_comercial, mensalidade_acordada,
+                anuidade_padrao=anuidade_padrao, mensalidade_padrao=mensalidade_padrao,
+            )[0]
     if "{{TAXA_MINIMA_INGRESSO}}" not in conteudo and "{{CONDICOES_COMERCIAIS}}" not in conteudo:
         conteudo += (
             "\n- Regra da taxa de conveniência: {{TAXA_INGRESSOS}}% por ingresso "
             "ou o mínimo de R$ {{TAXA_MINIMA_INGRESSO}}, prevalecendo o maior valor."
         )
+    if "{{CONDICOES_COMERCIAIS}}" not in conteudo and anuidade_padrao is not None and mensalidade_padrao is not None:
+        conteudo += "\n" + condicoes_comerciais(
+            "MENSALIDADE", None, anuidade_padrao=anuidade_padrao,
+            mensalidade_padrao=mensalidade_padrao,
+        )[0]
     for marcador, valor in valores.items():
         conteudo = conteudo.replace(marcador, valor)
     return conteudo.strip()
@@ -143,10 +162,11 @@ def garantir_contrato(db, estabelecimento):
     if not modelo:
         raise HTTPException(422, "Nenhum contrato padrão ativo está disponível.")
     taxa = taxa_padrao_vigente(db)
-    novo_plano = "{{CONDICOES_COMERCIAIS}}" in modelo.conteudomodelo
-    estabelecimento.vrtaxaprod = 0 if novo_plano else taxa.pctaxaproduto
-    estabelecimento.vrtaxaing = 8 if novo_plano else taxa.pctaxaingresso
-    estabelecimento.vrtaxaminimaingresso = 0 if novo_plano else taxa.vrtaxaminimaingresso
+    estabelecimento.vrtaxaprod = taxa.pctaxaproduto
+    estabelecimento.vrtaxaing = taxa.pctaxaingresso
+    estabelecimento.vrtaxaminimaingresso = taxa.vrtaxaminimaingresso
+    estabelecimento.vranuidade = taxa.vranuidade
+    estabelecimento.vrmensalidade = taxa.vrmensalidade
     lead = db.get(LeadParceiro, estabelecimento.leadparceiro_id)
     documento = normalizar_cpf_cnpj(estabelecimento.cpfcnpj) or ""
     item = LeadEstabelecimentoContrato(
@@ -155,6 +175,7 @@ def garantir_contrato(db, estabelecimento):
         status="RASCUNHO", versao=modelo.versao,
         vrtaxaprod=estabelecimento.vrtaxaprod, vrtaxaing=estabelecimento.vrtaxaing,
         vrtaxaminimaingresso=estabelecimento.vrtaxaminimaingresso, vrimplantacao=0,
+        vranuidade=estabelecimento.vranuidade, vrmensalidade=estabelecimento.vrmensalidade,
         cpfcnpjcontratante=documento or None,
         nmrazaosocial=estabelecimento.nmestabelecimento,
         cepcontratante=estabelecimento.cep, enderecocontratante=estabelecimento.endereco,
@@ -168,6 +189,7 @@ def garantir_contrato(db, estabelecimento):
         db.get(Estado, estabelecimento.estado_id), modelo.versao,
         float(item.vrtaxaprod), float(item.vrtaxaing), float(item.vrtaxaminimaingresso), modelo,
         "[Nome completo ou razão social a preencher]", "[CPF/CNPJ a preencher]",
+        anuidade_padrao=item.vranuidade, mensalidade_padrao=item.vrmensalidade,
     )
     item.hashdocumento = sha256(item.conteudocontrato.encode("utf-8")).hexdigest()
     db.add(item)
@@ -210,6 +232,10 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
     contrato.vrtaxaprod = estabelecimento.vrtaxaprod
     contrato.vrtaxaing = estabelecimento.vrtaxaing
     contrato.vrtaxaminimaingresso = estabelecimento.vrtaxaminimaingresso
+    contrato.vranuidade = estabelecimento.vranuidade
+    contrato.vrmensalidade = estabelecimento.vrmensalidade
+    if contrato.modalidade_comercial and contrato.vranuidade is not None and contrato.vrmensalidade is not None:
+        contrato.mensalidade_acordada = contrato.vrmensalidade
 
     nome_contratante = (
         contrato.nmrazaosocial
@@ -232,6 +258,7 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
         nome_contratante,
         cpfcnpj_contratante,
         contrato.modalidade_comercial, contrato.mensalidade_acordada,
+        anuidade_padrao=contrato.vranuidade, mensalidade_padrao=contrato.vrmensalidade,
     )
     contrato.cepcontratante = estabelecimento.cep
     contrato.enderecocontratante = estabelecimento.endereco
@@ -260,7 +287,10 @@ def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome, modalid
     if len(documento) not in (11, 14) or len(nome) < 2:
         raise HTTPException(422, "Informe CPF/CNPJ e nome completo ou razão social.")
     if "{{CONDICOES_COMERCIAIS}}" in item.conteudocontrato:
-        texto_plano, valor = condicoes_comerciais(modalidade_comercial, mensalidade_acordada)
+        texto_plano, valor = condicoes_comerciais(
+            modalidade_comercial, mensalidade_acordada,
+            anuidade_padrao=item.vranuidade, mensalidade_padrao=item.vrmensalidade,
+        )
         item.modalidade_comercial = modalidade_comercial
         item.mensalidade_acordada = valor
         item.conteudocontrato = item.conteudocontrato.replace("{{CONDICOES_COMERCIAIS}}", texto_plano)

@@ -18,6 +18,8 @@ class TaxaPadraoIn(BaseModel):
     pctaxaproduto: Decimal = Field(ge=0, le=100)
     pctaxaingresso: Decimal = Field(ge=0, le=100)
     vrtaxaminimaingresso: Decimal = Field(ge=0)
+    vranuidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    vrmensalidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
 
 
 def _out(item: TaxaPadrao) -> dict:
@@ -25,6 +27,7 @@ def _out(item: TaxaPadrao) -> dict:
         "taxapadrao_id": item.taxapadrao_id, "nrversao": item.nrversao,
         "pctaxaproduto": float(item.pctaxaproduto), "pctaxaingresso": float(item.pctaxaingresso),
         "vrtaxaminimaingresso": float(item.vrtaxaminimaingresso),
+        "vranuidade": float(item.vranuidade), "vrmensalidade": float(item.vrmensalidade),
         "sittaxapadrao": item.sittaxapadrao, "dtiniciovigencia": item.dtiniciovigencia,
         "dtfimvigencia": item.dtfimvigencia, "dtcriacao": item.dtcriacao,
     }
@@ -43,7 +46,7 @@ def listar(_: dict = Depends(get_operador_logado), db: Session = Depends(get_db)
 @router.post("", status_code=status.HTTP_201_CREATED)
 def criar(dados: TaxaPadraoIn, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db)):
     ultima = db.query(TaxaPadrao).order_by(TaxaPadrao.nrversao.desc()).first()
-    item = TaxaPadrao(nrversao=(ultima.nrversao + 1 if ultima else 1), **dados.model_dump(), sittaxapadrao="RASCUNHO")
+    item = TaxaPadrao(nrversao=(ultima.nrversao + 1 if ultima else 1), **dados.model_dump(exclude_none=True), sittaxapadrao="RASCUNHO")
     db.add(item); db.commit(); db.refresh(item)
     return _out(item)
 
@@ -53,7 +56,7 @@ def alterar(taxapadrao_id: int, dados: TaxaPadraoIn, _: dict = Depends(get_opera
     item = db.query(TaxaPadrao).filter(TaxaPadrao.taxapadrao_id == taxapadrao_id).first()
     if not item: raise HTTPException(404, "Versão de taxas não encontrada")
     if item.sittaxapadrao != "RASCUNHO": raise HTTPException(409, "Somente uma versão em rascunho pode ser alterada")
-    for campo, valor in dados.model_dump().items(): setattr(item, campo, valor)
+    for campo, valor in dados.model_dump(exclude_none=True).items(): setattr(item, campo, valor)
     db.commit(); db.refresh(item)
     return _out(item)
 

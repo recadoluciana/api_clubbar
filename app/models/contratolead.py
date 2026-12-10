@@ -34,6 +34,8 @@ class LeadEstabelecimentoContrato(Base):
     vrtaxaprod = Column(Numeric(10, 2), nullable=False, server_default="5")
     vrtaxaing = Column(Numeric(10, 2), nullable=False, server_default="10")
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, server_default="2.99")
+    vranuidade = Column(Numeric(10, 2), nullable=True)
+    vrmensalidade = Column(Numeric(10, 2), nullable=True)
     vrimplantacao = Column(Numeric(10, 2), nullable=False, server_default="0")
     modalidade_comercial = Column(String(20), nullable=True)
     mensalidade_acordada = Column(Numeric(10, 2), nullable=True)

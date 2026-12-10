@@ -55,6 +55,8 @@ class LeadEstabelecimento(Base):
     vrtaxaprod = Column(Numeric(10, 2), nullable=False, server_default="5")
     vrtaxaing = Column(Numeric(10, 2), nullable=False, server_default="10")
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, server_default="2.99")
+    vranuidade = Column(Numeric(10, 2), nullable=True)
+    vrmensalidade = Column(Numeric(10, 2), nullable=True)
     dtaceite = Column(DateTime, nullable=True)
     dtconversao = Column(DateTime, nullable=True)
     dtcriacao = Column(DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP"))
