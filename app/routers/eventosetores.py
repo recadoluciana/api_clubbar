@@ -20,6 +20,7 @@ class SetorIn(BaseModel):
     qtcapacidade: int = Field(gt=0)
     nrordem: int = Field(default=1, gt=0)
     sitsetor: str = "ATIVO"
+    aumentar_capacidade_evento: bool = False
 
 def _evento(db, evento_id, usuario):
     evento=db.query(Evento).filter(Evento.evento_id==evento_id).first()
@@ -37,6 +38,7 @@ def _validar_e_ajustar_reserva_interna(
     capacidade_setor: int,
     situacao_setor: str,
     setor_id_atual: int | None = None,
+    preservar_reserva: bool = False,
 ) -> None:
     """Fecha a capacidade do evento entre setores ativos e reserva interna."""
     outros_setores = db.query(func.coalesce(func.sum(EventoSetor.qtcapacidade), 0)).filter(
@@ -55,6 +57,12 @@ def _validar_e_ajustar_reserva_interna(
         evento.qtcapacidadeevento = total
         evento.qtreservainterna = 0
         return
+    if preservar_reserva:
+        # Amplia a lotação do evento apenas pelo necessário para acomodar o
+        # setor, sem transformar reservas internas existentes em ingressos.
+        reserva_atual = max(int(evento.qtreservainterna or 0), 0)
+        capacidade_atual = max(capacidade_atual, total + reserva_atual)
+        evento.qtcapacidadeevento = capacidade_atual
     reserva_resultante = capacidade_atual - total
     if reserva_resultante < 0:
         raise HTTPException(
@@ -76,7 +84,7 @@ def criar(evento_id:int,dados:SetorIn,db:Session=Depends(get_db),usuario=Depends
     validar_evento_editavel(evento)
     if db.query(EventoSetor).filter(EventoSetor.evento_id==evento_id,EventoSetor.nmsetor==dados.nmsetor.strip()).first(): raise HTTPException(409,"Já existe um setor com esse nome")
     _validar_e_ajustar_reserva_interna(db, evento, dados.qtcapacidade, dados.sitsetor)
-    x=EventoSetor(organizacao_id=evento.organizacao_id,loja_id=evento.loja_id,evento_id=evento_id,**dados.model_dump())
+    x=EventoSetor(organizacao_id=evento.organizacao_id,loja_id=evento.loja_id,evento_id=evento_id,**dados.model_dump(exclude={'aumentar_capacidade_evento'}))
     db.add(x);db.commit();db.refresh(x);return _item(x)
 
 @router.put("/setores/{setor_id}")
@@ -121,9 +129,15 @@ def editar(setor_id:int,dados:SetorIn,db:Session=Depends(get_db),usuario=Depends
             f"deste setor ({maior_limite_lote}). Atualize primeiro os lotes.",
         )
     _validar_e_ajustar_reserva_interna(
-        db, evento, dados.qtcapacidade, dados.sitsetor, x.eventosetor_id
+        db, evento, dados.qtcapacidade, dados.sitsetor, x.eventosetor_id,
+        preservar_reserva=(
+            dados.aumentar_capacidade_evento
+            and x.sitsetor.upper() == 'ATIVO'
+            and dados.sitsetor.upper() == 'ATIVO'
+            and dados.qtcapacidade > int(x.qtcapacidade)
+        ),
     )
-    for k,v in dados.model_dump().items():setattr(x,k,v)
+    for k,v in dados.model_dump(exclude={'aumentar_capacidade_evento'}).items():setattr(x,k,v)
     db.commit();db.refresh(x);return _item(x)
 
 @router.delete("/setores/{setor_id}",status_code=204)
