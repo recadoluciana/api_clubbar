@@ -81,6 +81,28 @@ def test_nao_troca_titular_enquanto_existir_pagamento_pendente():
     db.commit.assert_not_called()
 
 
+def test_associa_mercado_pago_sem_conta_conectada():
+    loja = SimpleNamespace(loja_id=1, organizacao_id=1, titularfinanceiro_id=None, provedor_pagamento='ASAAS')
+    titular = SimpleNamespace(titularfinanceiro_id=11, sittitular='ATIVO')
+    db = MagicMock()
+    def consulta(modelo):
+        query = MagicMock()
+        if modelo is Loja:
+            query.filter.return_value.with_for_update.return_value.first.return_value = loja
+        elif modelo is TitularFinanceiro:
+            query.filter.return_value.first.return_value = titular
+        else:
+            query.filter.return_value.first.return_value = None
+        return query
+    db.query.side_effect = consulta
+    with patch('app.routers.lojamercadopago._loja_autorizada', return_value=loja), patch('app.routers.lojamercadopago._conta_titular', return_value=None):
+        resultado = selecionar_provedor_pagamento(1, ProvedorPagamentoIn(titularfinanceiro_id=11, provedor_pagamento='MERCADO_PAGO'), {}, db)
+    assert loja.titularfinanceiro_id == 11
+    assert resultado['provedor_pagamento'] == 'MERCADO_PAGO'
+    assert resultado['conectada'] is False
+    db.commit.assert_called_once()
+
+
 def test_consulta_conta_do_titular_sem_revelar_credenciais():
     db = MagicMock()
     db.query.return_value.filter_by.return_value.first.return_value = None
