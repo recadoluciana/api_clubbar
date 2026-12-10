@@ -46,6 +46,7 @@ from app.services.evento_imagem_service import imagem_evento
 from app.services.reserva_ingresso_service import (
     lote_global_ativo,
     quantidade_disponivel_configuracao,
+    quantidade_disponivel_modalidade,
 )
 from app.services.evento_edicao_service import validar_evento_editavel
 
@@ -668,6 +669,16 @@ def listar_eventos_proximos_global(
     ]
 
 
+def _cortesia_disponivel(db: Session, preco: EventoLotePreco) -> bool:
+    if preco.situacao != "ATIVO" or not (
+        (preco.tipopreco or "").strip().upper() == "CORTESIA"
+        or (preco.vrpreco or 0) <= 0
+    ):
+        return False
+    disponivel = quantidade_disponivel_modalidade(db, preco)
+    return disponivel is None or disponivel > 0
+
+
 @router.get("/cortesias-disponiveis", response_model=list[EventoOutBR])
 def listar_eventos_com_cortesias_disponiveis(
     cidade_id: int | None = None,
@@ -695,7 +706,10 @@ def listar_eventos_com_cortesias_disponiveis(
             EventoLoteGlobal.situacao == "ATIVO",
             EventoLote.situacao == "ATIVO",
             EventoLotePreco.situacao == "ATIVO",
-            func.upper(EventoLotePreco.tipopreco) == "CORTESIA",
+            or_(
+                func.upper(func.trim(EventoLotePreco.tipopreco)) == "CORTESIA",
+                EventoLotePreco.vrpreco <= 0,
+            ),
         )
     )
     if cidade_id:
@@ -718,8 +732,7 @@ def listar_eventos_com_cortesias_disponiveis(
             and configuracao.setor.sitsetor == "ATIVO"
             and quantidade_disponivel_configuracao(db, configuracao) > 0
             and any(
-                preco.situacao == "ATIVO"
-                and (preco.tipopreco or "").upper() == "CORTESIA"
+                _cortesia_disponivel(db, preco)
                 for preco in configuracao.precos
             )
             for configuracao in lote_atual.configuracoes_setor
