@@ -22,3 +22,16 @@ class CondicoesComerciaisTest(unittest.TestCase):
                 condicoes_comerciais("MENSALIDADE", valor)
         with self.assertRaises(HTTPException):
             condicoes_comerciais("EXPERIENCIA", 1)
+
+    def test_valores_independentes_e_isencao_na_experiencia(self):
+        texto, mensal = condicoes_comerciais("EXPERIENCIA", None, anuidade_padrao=120, mensalidade_padrao=0)
+        self.assertEqual(Decimal('0'), mensal)
+        self.assertIn('primeiros três meses', texto)
+        self.assertIn('Anuidade: R$ 120,00', texto)
+        self.assertIn('mensalidade: isenta', texto)
+        texto, mensal = condicoes_comerciais("MENSALIDADE", None, anuidade_padrao=0, mensalidade_padrao=25)
+        self.assertEqual(Decimal('25'), mensal)
+        self.assertIn('Anuidade: isenta', texto)
+        self.assertIn('mensalidade: R$ 25,00', texto)
+        with self.assertRaises(HTTPException):
+            condicoes_comerciais("MENSALIDADE", 40, anuidade_padrao=0, mensalidade_padrao=25)

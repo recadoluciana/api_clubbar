@@ -487,6 +487,8 @@ def obter_resumo(
                     "versao": contrato.versao,
                     "status": contrato.status,
                     "conteudocontrato": contrato.conteudocontrato,
+                    "vranuidade": float(contrato.vranuidade) if contrato.vranuidade is not None else None,
+                    "vrmensalidade": float(contrato.vrmensalidade) if contrato.vrmensalidade is not None else None,
                     "hashdocumento": contrato.hashdocumento,
                     "nmsignatario": contrato.nmsignatario,
                     "cpfcnpjsignatario": contrato.cpfcnpjsignatario,

@@ -11,6 +11,8 @@ class TaxaPadrao(Base):
     pctaxaproduto = Column(Numeric(10, 2), nullable=False)
     pctaxaingresso = Column(Numeric(10, 2), nullable=False)
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, server_default="2.99")
+    vranuidade = Column(Numeric(10, 2), nullable=False, server_default="0")
+    vrmensalidade = Column(Numeric(10, 2), nullable=False, server_default="0")
     sittaxapadrao = Column(String(15), nullable=False, server_default="RASCUNHO", index=True)
     dtiniciovigencia = Column(DateTime, nullable=True)
     dtfimvigencia = Column(DateTime, nullable=True)

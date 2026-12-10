@@ -3,8 +3,27 @@ from decimal import Decimal, InvalidOperation
 from fastapi import HTTPException
 
 
-def condicoes_comerciais(modalidade: str, mensalidade: object | None) -> tuple[str, Decimal | None]:
+def condicoes_comerciais(modalidade: str, mensalidade: object | None, *, anuidade_padrao=None, mensalidade_padrao=None) -> tuple[str, Decimal | None]:
     """Valida a modalidade e devolve o texto a ser incluído no contrato."""
+    if anuidade_padrao is not None and mensalidade_padrao is not None:
+        if modalidade not in ("EXPERIENCIA", "MENSALIDADE"):
+            raise HTTPException(422, "Selecione a modalidade comercial do contrato.")
+        anuidade = Decimal(str(anuidade_padrao))
+        mensal = Decimal(str(mensalidade_padrao))
+        if mensalidade is not None:
+            try:
+                informado = Decimal(str(mensalidade))
+                if not informado.is_finite() or informado != mensal:
+                    raise ValueError
+            except (InvalidOperation, TypeError, ValueError):
+                raise HTTPException(422, "A mensalidade informada difere do valor acordado no contrato. Atualize a página e tente novamente.")
+        def valor_texto(nome, valor):
+            return f"{nome}: isenta" if valor == 0 else f"{nome}: R$ {valor:.2f}".replace('.', ',')
+        valores = f"{valor_texto('Anuidade', anuidade)}; {valor_texto('mensalidade', mensal)}."
+        if modalidade == "EXPERIENCIA":
+            return ("A anuidade e a mensalidade são isentas nos primeiros três meses a partir da assinatura. "
+                    f"Após esse período, aplicam-se os valores acordados: {valores}"), mensal
+        return f"Valores acordados desde o início da parceria: {valores}", mensal
     if modalidade == "EXPERIENCIA":
         if mensalidade is not None:
             raise HTTPException(422, "A mensalidade será negociada após o período gratuito.")

@@ -62,6 +62,8 @@ class Loja(Base):
     vrtaxaprod = Column(Numeric(10, 2), nullable=False, default=5)
     vrtaxaing = Column(Numeric(10, 2), nullable=False, default=10)
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, default=2.99)
+    vranuidade = Column(Numeric(10, 2), nullable=True)
+    vrmensalidade = Column(Numeric(10, 2), nullable=True)
     # Novos estabelecimentos utilizam Mercado Pago como provedor padrão.
     # O recebimento continua condicionado à conexão do titular financeiro.
     provedor_pagamento = Column(String(20), nullable=False, default="MERCADO_PAGO", server_default="MERCADO_PAGO")

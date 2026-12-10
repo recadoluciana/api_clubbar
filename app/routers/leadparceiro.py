@@ -210,6 +210,8 @@ def _serializar_estabelecimento(db: Session, item: LeadEstabelecimento) -> dict:
         "vrtaxaprod": float(item.vrtaxaprod),
         "vrtaxaing": float(item.vrtaxaing),
         "vrtaxaminimaingresso": float(item.vrtaxaminimaingresso),
+        "vranuidade": float(item.vranuidade) if item.vranuidade is not None else None,
+        "vrmensalidade": float(item.vrmensalidade) if item.vrmensalidade is not None else None,
         "contrato_assinado": contrato_assinado,
         "dtcriacao": item.dtcriacao,
         "dtaceite": item.dtaceite,
@@ -618,6 +620,8 @@ def atualizar_estabelecimento(
     taxa_produtos = dados.pop("vrtaxaprod", None)
     taxa_ingressos = dados.pop("vrtaxaing", None)
     minimo_ingresso = dados.pop("vrtaxaminimaingresso", None)
+    anuidade = dados.pop("vranuidade", None)
+    mensalidade = dados.pop("vrmensalidade", None)
     for campo, valor in dados.items():
         setattr(item, campo, valor)
     if taxa_produtos is not None:
@@ -626,6 +630,10 @@ def atualizar_estabelecimento(
         item.vrtaxaing = taxa_ingressos
     if minimo_ingresso is not None:
         item.vrtaxaminimaingresso = minimo_ingresso
+    if anuidade is not None:
+        item.vranuidade = anuidade
+    if mensalidade is not None:
+        item.vrmensalidade = mensalidade
     try:
         atualizar_contrato_pendente(db, item)
         db.commit()
@@ -1001,6 +1009,8 @@ async def converter_lead_em_parceiro(
             vrtaxaprod=contrato_aceito.vrtaxaprod,
             vrtaxaing=contrato_aceito.vrtaxaing,
             vrtaxaminimaingresso=contrato_aceito.vrtaxaminimaingresso,
+            vranuidade=contrato_aceito.vranuidade,
+            vrmensalidade=contrato_aceito.vrmensalidade,
             tipoloja=dados.tipo_loja,
             atendimentofisico="N" if dados.tipo_loja == "PRODUTOR_EVENTOS" else "S",
             vendaprodutos="S" if estabelecimento.tipovenda in {"PRODUTOS", "AMBOS"} else "N",
