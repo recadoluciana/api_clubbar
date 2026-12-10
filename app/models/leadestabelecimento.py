@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, Enum, ForeignKey, Numeric, String, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, text
 
 from app.database import Base
 
@@ -57,6 +57,9 @@ class LeadEstabelecimento(Base):
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, server_default="2.99")
     vranuidade = Column(Numeric(10, 2), nullable=True)
     vrmensalidade = Column(Numeric(10, 2), nullable=True)
+    prazo_anuidade_meses = Column(Integer, nullable=True)
+    prazo_mensalidade_meses = Column(Integer, nullable=True)
+    prazo_taxa_produtos_meses = Column(Integer, nullable=True)
     dtaceite = Column(DateTime, nullable=True)
     dtconversao = Column(DateTime, nullable=True)
     dtcriacao = Column(DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP"))

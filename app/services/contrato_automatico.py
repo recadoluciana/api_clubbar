@@ -8,7 +8,7 @@ from app.models.contratopadrao import ContratoPadrao
 from app.models.leadestabelecimento import LeadEstabelecimento, StatusLeadEstabelecimento
 from app.models.leadparceiro import LeadParceiro
 from app.services.taxa_service import taxa_padrao_vigente
-from app.services.condicoes_comerciais import condicoes_comerciais
+from app.services.condicoes_comerciais import condicoes_comerciais, condicoes_negociadas
 from app.utils.documento import normalizar_cpf_cnpj
 
 def _valor(valor: object | None, padrao: str = "não informado") -> str:
@@ -102,6 +102,12 @@ def _gerar_conteudo(
         "{{TAXA_IMPLANTACAO}}": f"{float(modelo.vrimplantacao):.2f}",
     }
     conteudo = modelo.conteudomodelo
+    termos_novos = anuidade_padrao is not None and mensalidade_padrao is not None
+    condicoes = condicoes_negociadas(
+        anuidade_padrao, mensalidade_padrao, taxa_produtos,
+        estabelecimento.prazo_anuidade_meses, estabelecimento.prazo_mensalidade_meses,
+        estabelecimento.prazo_taxa_produtos_meses,
+    ) if termos_novos else None
     if "{{CONDICOES_COMERCIAIS}}" in conteudo:
         percentual_produtos = f"{taxa_produtos:.2f}".rstrip("0").rstrip(".").replace(".", ",")
         regra_produtos = (
@@ -110,7 +116,8 @@ def _gerar_conteudo(
             f"A taxa Clubbar sobre vendas de produtos é de {percentual_produtos}%."
         )
         conteudo = conteudo.replace(
-            "Não há cobrança de taxa Clubbar sobre vendas de produtos.", regra_produtos
+            "Não há cobrança de taxa Clubbar sobre vendas de produtos.",
+            "" if termos_novos else regra_produtos,
         )
         # Os modelos comerciais já cadastrados trazem a regra padrão por extenso.
         conteudo = conteudo.replace(
@@ -125,7 +132,9 @@ def _gerar_conteudo(
         else:
             regra += ", sem valor mínimo."
         valores["{{REGRA_TAXA_INGRESSOS}}"] = regra
-        if modalidade_comercial:
+        if termos_novos:
+            valores["{{CONDICOES_COMERCIAIS}}"] = condicoes
+        elif modalidade_comercial:
             valores["{{CONDICOES_COMERCIAIS}}"] = condicoes_comerciais(
                 modalidade_comercial, mensalidade_acordada,
                 anuidade_padrao=anuidade_padrao, mensalidade_padrao=mensalidade_padrao,
@@ -135,11 +144,12 @@ def _gerar_conteudo(
             "\n- Regra da taxa de conveniência: {{TAXA_INGRESSOS}}% por ingresso "
             "ou o mínimo de R$ {{TAXA_MINIMA_INGRESSO}}, prevalecendo o maior valor."
         )
-    if "{{CONDICOES_COMERCIAIS}}" not in conteudo and anuidade_padrao is not None and mensalidade_padrao is not None:
-        conteudo += "\n" + condicoes_comerciais(
-            "MENSALIDADE", None, anuidade_padrao=anuidade_padrao,
-            mensalidade_padrao=mensalidade_padrao,
-        )[0]
+    if "{{CONDICOES_COMERCIAIS}}" not in conteudo and termos_novos:
+        conteudo = conteudo.replace(
+            "- Produtos: {{TAXA_PRODUTOS}}% sobre o valor definido para incidência.",
+            "As condições de produtos estão descritas abaixo.",
+        )
+        conteudo += "\n" + condicoes
     for marcador, valor in valores.items():
         conteudo = conteudo.replace(marcador, valor)
     return conteudo.strip()
@@ -176,6 +186,9 @@ def garantir_contrato(db, estabelecimento):
         vrtaxaprod=estabelecimento.vrtaxaprod, vrtaxaing=estabelecimento.vrtaxaing,
         vrtaxaminimaingresso=estabelecimento.vrtaxaminimaingresso, vrimplantacao=0,
         vranuidade=estabelecimento.vranuidade, vrmensalidade=estabelecimento.vrmensalidade,
+        prazo_anuidade_meses=estabelecimento.prazo_anuidade_meses,
+        prazo_mensalidade_meses=estabelecimento.prazo_mensalidade_meses,
+        prazo_taxa_produtos_meses=estabelecimento.prazo_taxa_produtos_meses,
         cpfcnpjcontratante=documento or None,
         nmrazaosocial=estabelecimento.nmestabelecimento,
         cepcontratante=estabelecimento.cep, enderecocontratante=estabelecimento.endereco,
@@ -234,6 +247,9 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
     contrato.vrtaxaminimaingresso = estabelecimento.vrtaxaminimaingresso
     contrato.vranuidade = estabelecimento.vranuidade
     contrato.vrmensalidade = estabelecimento.vrmensalidade
+    contrato.prazo_anuidade_meses = estabelecimento.prazo_anuidade_meses
+    contrato.prazo_mensalidade_meses = estabelecimento.prazo_mensalidade_meses
+    contrato.prazo_taxa_produtos_meses = estabelecimento.prazo_taxa_produtos_meses
     if contrato.modalidade_comercial and contrato.vranuidade is not None and contrato.vrmensalidade is not None:
         contrato.mensalidade_acordada = contrato.vrmensalidade
 
@@ -287,12 +303,18 @@ def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome, modalid
     if len(documento) not in (11, 14) or len(nome) < 2:
         raise HTTPException(422, "Informe CPF/CNPJ e nome completo ou razão social.")
     if "{{CONDICOES_COMERCIAIS}}" in item.conteudocontrato:
-        texto_plano, valor = condicoes_comerciais(
-            modalidade_comercial, mensalidade_acordada,
-            anuidade_padrao=item.vranuidade, mensalidade_padrao=item.vrmensalidade,
-        )
-        item.modalidade_comercial = modalidade_comercial
-        item.mensalidade_acordada = valor
+        if item.vranuidade is not None and item.vrmensalidade is not None:
+            texto_plano = condicoes_negociadas(
+                item.vranuidade, item.vrmensalidade, item.vrtaxaprod,
+                item.prazo_anuidade_meses, item.prazo_mensalidade_meses,
+                item.prazo_taxa_produtos_meses,
+            )
+            item.modalidade_comercial = 'NEGOCIADA'
+            item.mensalidade_acordada = item.vrmensalidade
+        else:
+            texto_plano, valor = condicoes_comerciais(modalidade_comercial, mensalidade_acordada)
+            item.modalidade_comercial = modalidade_comercial
+            item.mensalidade_acordada = valor
         item.conteudocontrato = item.conteudocontrato.replace("{{CONDICOES_COMERCIAIS}}", texto_plano)
     # Replace only the draft identity, preserving its original clauses and negotiated values.
     import re

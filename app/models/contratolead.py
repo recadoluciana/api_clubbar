@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, CHAR, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CHAR, Column, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, text
 
 from app.database import Base
 
@@ -36,6 +36,12 @@ class LeadEstabelecimentoContrato(Base):
     vrtaxaminimaingresso = Column(Numeric(10, 2), nullable=False, server_default="2.99")
     vranuidade = Column(Numeric(10, 2), nullable=True)
     vrmensalidade = Column(Numeric(10, 2), nullable=True)
+    prazo_anuidade_meses = Column(Integer, nullable=True)
+    prazo_mensalidade_meses = Column(Integer, nullable=True)
+    prazo_taxa_produtos_meses = Column(Integer, nullable=True)
+    renova_taxa_produtos = Column(Boolean, nullable=False, server_default="0")
+    renova_anuidade = Column(Boolean, nullable=False, server_default="0")
+    renova_mensalidade = Column(Boolean, nullable=False, server_default="0")
     vrimplantacao = Column(Numeric(10, 2), nullable=False, server_default="0")
     modalidade_comercial = Column(String(20), nullable=True)
     mensalidade_acordada = Column(Numeric(10, 2), nullable=True)

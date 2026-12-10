@@ -1,4 +1,5 @@
 from app.services.lead_documento_service import tratar_integridade_documento
+from app.services.prazo_condicoes_comerciais import inicios_condicoes
 from app.services.contrato_automatico import (
     atualizar_contrato_pendente,
     garantir_contrato,
@@ -212,6 +213,9 @@ def _serializar_estabelecimento(db: Session, item: LeadEstabelecimento) -> dict:
         "vrtaxaminimaingresso": float(item.vrtaxaminimaingresso),
         "vranuidade": float(item.vranuidade) if item.vranuidade is not None else None,
         "vrmensalidade": float(item.vrmensalidade) if item.vrmensalidade is not None else None,
+        "prazo_anuidade_meses": item.prazo_anuidade_meses,
+        "prazo_mensalidade_meses": item.prazo_mensalidade_meses,
+        "prazo_taxa_produtos_meses": item.prazo_taxa_produtos_meses,
         "contrato_assinado": contrato_assinado,
         "dtcriacao": item.dtcriacao,
         "dtaceite": item.dtaceite,
@@ -622,6 +626,11 @@ def atualizar_estabelecimento(
     minimo_ingresso = dados.pop("vrtaxaminimaingresso", None)
     anuidade = dados.pop("vranuidade", None)
     mensalidade = dados.pop("vrmensalidade", None)
+    prazos = {campo: dados.pop(campo) for campo in (
+        "prazo_anuidade_meses", "prazo_mensalidade_meses", "prazo_taxa_produtos_meses"
+    ) if campo in payload.model_fields_set}
+    for campo in ("prazo_anuidade_meses", "prazo_mensalidade_meses", "prazo_taxa_produtos_meses"):
+        dados.pop(campo, None)
     for campo, valor in dados.items():
         setattr(item, campo, valor)
     if taxa_produtos is not None:
@@ -634,6 +643,8 @@ def atualizar_estabelecimento(
         item.vranuidade = anuidade
     if mensalidade is not None:
         item.vrmensalidade = mensalidade
+    for campo, valor in prazos.items():
+        setattr(item, campo, valor)
     try:
         atualizar_contrato_pendente(db, item)
         db.commit()
@@ -984,6 +995,11 @@ async def converter_lead_em_parceiro(
                     detail="Titular financeiro não pertence à organização deste lead.",
                 )
 
+        contratos_aceitos = db.query(LeadEstabelecimentoContrato).filter(
+            LeadEstabelecimentoContrato.leadestabelecimento_id == estabelecimento.leadestabelecimento_id,
+            LeadEstabelecimentoContrato.status == "ACEITO",
+        ).order_by(LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.asc()).all()
+        inicios = inicios_condicoes(contratos_aceitos)
         nova_loja = Loja(
             organizacao_id=nova_organizacao.organizacao_id,
             leadestabelecimento_id=estabelecimento.leadestabelecimento_id,
@@ -1011,6 +1027,12 @@ async def converter_lead_em_parceiro(
             vrtaxaminimaingresso=contrato_aceito.vrtaxaminimaingresso,
             vranuidade=contrato_aceito.vranuidade,
             vrmensalidade=contrato_aceito.vrmensalidade,
+            prazo_anuidade_meses=contrato_aceito.prazo_anuidade_meses,
+            prazo_mensalidade_meses=contrato_aceito.prazo_mensalidade_meses,
+            prazo_taxa_produtos_meses=contrato_aceito.prazo_taxa_produtos_meses,
+            dtinicio_anuidade=inicios['anuidade'],
+            dtinicio_mensalidade=inicios['mensalidade'],
+            dtinicio_taxa_produtos=inicios['produtos'],
             tipoloja=dados.tipo_loja,
             atendimentofisico="N" if dados.tipo_loja == "PRODUTOR_EVENTOS" else "S",
             vendaprodutos="S" if estabelecimento.tipovenda in {"PRODUTOS", "AMBOS"} else "N",

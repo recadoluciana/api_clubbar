@@ -34,6 +34,7 @@ from app.routers.pagamentos import (
 from app.schemas.carrinho import AddItemIn
 from app.schemas.pagamentos import PagarNovoIn
 from app.services.carrinho_service import get_carrinho
+from app.services.prazo_condicoes_comerciais import exigir_condicao_para_itens
 from app.services.titular_financeiro_service import ambiente_asaas
 from app.services.asaas_service import (
     criar_qrcode_pix_estatico_asaas,
@@ -227,6 +228,7 @@ async def checkout_pix(payload: dict = Depends(get_usuario_logado), db: Session 
     itens = carrinho.get("itens") or []
     if not itens:
         raise HTTPException(400, "Carrinho vazio")
+    exigir_condicao_para_itens(loja, itens)
 
     itens_recalculados, _ = _recalcular_itens_carrinho(db, itens)
     if any(item.get('produto_brinde_id') for item in itens_recalculados):

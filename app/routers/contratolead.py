@@ -198,6 +198,9 @@ def _out(item: LeadEstabelecimentoContrato) -> dict:
         "vrtaxaminimaingresso": float(item.vrtaxaminimaingresso),
         "vranuidade": float(item.vranuidade) if item.vranuidade is not None else None,
         "vrmensalidade": float(item.vrmensalidade) if item.vrmensalidade is not None else None,
+        "prazo_anuidade_meses": item.prazo_anuidade_meses,
+        "prazo_mensalidade_meses": item.prazo_mensalidade_meses,
+        "prazo_taxa_produtos_meses": item.prazo_taxa_produtos_meses,
         "vrimplantacao": float(item.vrimplantacao),
         "modalidade_comercial": item.modalidade_comercial,
         "mensalidade_acordada": float(item.mensalidade_acordada) if item.mensalidade_acordada is not None else None,
@@ -337,6 +340,9 @@ def criar_contrato(
         vrtaxaminimaingresso=taxa.vrtaxaminimaingresso,
         vranuidade=taxa.vranuidade,
         vrmensalidade=taxa.vrmensalidade,
+        prazo_anuidade_meses=estabelecimento.prazo_anuidade_meses,
+        prazo_mensalidade_meses=estabelecimento.prazo_mensalidade_meses,
+        prazo_taxa_produtos_meses=estabelecimento.prazo_taxa_produtos_meses,
         vrimplantacao=0,
         tipopessoa="PJ" if len(cpfcnpj) == 14 else "PF",
         cpfcnpjcontratante=cpfcnpj,
@@ -386,6 +392,14 @@ class RetificacaoContratoIn(BaseModel):
     vrtaxaprod: Decimal = Field(ge=0, le=100, max_digits=10, decimal_places=2)
     vrtaxaing: Decimal = Field(ge=0, le=100, max_digits=10, decimal_places=2)
     vrtaxaminimaingresso: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    vranuidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    vrmensalidade: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    prazo_anuidade_meses: int | None = Field(default=None, ge=1, le=1200)
+    prazo_mensalidade_meses: int | None = Field(default=None, ge=1, le=1200)
+    prazo_taxa_produtos_meses: int | None = Field(default=None, ge=1, le=1200)
+    renovar_taxa_produtos: bool = False
+    renovar_anuidade: bool = False
+    renovar_mensalidade: bool = False
     confirma_mesma_parte: bool = False
 
 
@@ -450,6 +464,26 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
     registrar("Taxa de produtos", f"{Decimal(anterior.vrtaxaprod):.2f}%", f"{dados.vrtaxaprod:.2f}%")
     registrar("Taxa de ingressos", f"{Decimal(anterior.vrtaxaing):.2f}%", f"{dados.vrtaxaing:.2f}%")
     registrar("Valor mínimo cobrado por ingresso", f"R$ {Decimal(anterior.vrtaxaminimaingresso):.2f}", f"R$ {dados.vrtaxaminimaingresso:.2f}")
+    def valor_novo(campo):
+        return getattr(dados, campo) if campo in dados.model_fields_set else getattr(anterior, campo)
+    for campo, rotulo in (("vranuidade", "Anuidade"), ("vrmensalidade", "Mensalidade")):
+        antigo, novo = getattr(anterior, campo), valor_novo(campo)
+        if antigo != novo:
+            registrar(rotulo, 'não informado' if antigo is None else f'R$ {antigo:.2f}',
+                      'não informado' if novo is None else f'R$ {novo:.2f}')
+    for campo, rotulo in (("prazo_anuidade_meses", "Prazo da anuidade"),
+                          ("prazo_mensalidade_meses", "Prazo da mensalidade"),
+                          ("prazo_taxa_produtos_meses", "Prazo da taxa de produtos")):
+        antigo, novo = getattr(anterior, campo), valor_novo(campo)
+        if antigo != novo:
+            registrar(rotulo, f'{antigo} mês(es)' if antigo else 'sem prazo determinado',
+                      f'{novo} mês(es)' if novo else 'sem prazo determinado')
+    if dados.renovar_taxa_produtos:
+        alteracoes.append('Renovação da taxa de produtos a partir da assinatura deste termo.')
+    if dados.renovar_anuidade:
+        alteracoes.append('Renovação da anuidade a partir da assinatura deste termo.')
+    if dados.renovar_mensalidade:
+        alteracoes.append('Renovação da mensalidade a partir da assinatura deste termo.')
     if not alteracoes:
         raise HTTPException(422, "Nenhum dado foi alterado em relação ao instrumento vigente.")
     texto = (
@@ -459,6 +493,7 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
         f"Justificativa: {dados.motivo.strip()}\n"
         "As partes retificam os dados abaixo, com efeitos a partir do aceite deste termo:\n"
         + "\n".join(f"- {linha}" for linha in alteracoes)
+        + "\nOs prazos das condições comerciais alteradas ou renovadas contam do aceite deste termo; as demais mantêm seu início anterior."
         + "\nPermanecem ratificadas as demais cláusulas e condições do contrato original e dos termos anteriores que não forem incompatíveis com esta retificação."
     )
     return original, anterior, nrretificacao, documento, texto
@@ -473,6 +508,8 @@ def previsualizar_retificacao(leadestabelecimento_id: int, dados: RetificacaoCon
 @router.post("/estabelecimento/{leadestabelecimento_id}/retificacoes", status_code=201)
 def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db)):
     original, anterior, numero, documento, texto = _preparar_retificacao(db, leadestabelecimento_id, dados)
+    def valor_novo(campo):
+        return getattr(dados, campo) if campo in dados.model_fields_set else getattr(anterior, campo)
     item = LeadEstabelecimentoContrato(
         tipoinstrumento="RETIFICACAO", contratoorigem_id=original.leadestabelecimentocontrato_id,
         nrretificacao=numero, dsjustificativa=dados.motivo.strip(),
@@ -481,7 +518,13 @@ def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn,
         taxapadrao_id=original.taxapadrao_id, status="ENVIADO", versao=original.versao,
         vrtaxaprod=dados.vrtaxaprod, vrtaxaing=dados.vrtaxaing,
         vrtaxaminimaingresso=dados.vrtaxaminimaingresso, vrimplantacao=original.vrimplantacao,
-        vranuidade=anterior.vranuidade, vrmensalidade=anterior.vrmensalidade,
+        vranuidade=valor_novo('vranuidade'), vrmensalidade=valor_novo('vrmensalidade'),
+        prazo_anuidade_meses=valor_novo('prazo_anuidade_meses'),
+        prazo_mensalidade_meses=valor_novo('prazo_mensalidade_meses'),
+        prazo_taxa_produtos_meses=valor_novo('prazo_taxa_produtos_meses'),
+        renova_taxa_produtos=dados.renovar_taxa_produtos,
+        renova_anuidade=dados.renovar_anuidade,
+        renova_mensalidade=dados.renovar_mensalidade,
         tipopessoa="PJ" if len(documento) == 14 else "PF", cpfcnpjcontratante=documento,
         nmrazaosocial=dados.nmrazaosocial.strip(), cepcontratante=dados.cep,
         enderecocontratante=dados.endereco.strip(), numerocontratante=dados.numero.strip(),
@@ -645,6 +688,7 @@ async def aceitar_contrato(
     if item.status not in ("ENVIADO", "ACEITO"):
         raise HTTPException(409, "Este instrumento não está disponível para assinatura.")
     if item.status != "ACEITO":
+        instante_aceite = datetime.now()
         estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
         if item.tipoinstrumento == "RETIFICACAO":
             origem = db.get(LeadEstabelecimentoContrato, item.contratoorigem_id)
@@ -672,8 +716,14 @@ async def aceitar_contrato(
             estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
             estabelecimento.vranuidade = item.vranuidade
             estabelecimento.vrmensalidade = item.vrmensalidade
+            estabelecimento.prazo_anuidade_meses = item.prazo_anuidade_meses
+            estabelecimento.prazo_mensalidade_meses = item.prazo_mensalidade_meses
+            estabelecimento.prazo_taxa_produtos_meses = item.prazo_taxa_produtos_meses
             loja = db.query(Loja).filter(Loja.leadestabelecimento_id == estabelecimento.leadestabelecimento_id).first()
             if loja is not None:
+                mudou_anuidade = loja.vranuidade != item.vranuidade or loja.prazo_anuidade_meses != item.prazo_anuidade_meses or item.renova_anuidade
+                mudou_mensalidade = loja.vrmensalidade != item.vrmensalidade or loja.prazo_mensalidade_meses != item.prazo_mensalidade_meses or item.renova_mensalidade
+                mudou_produtos = loja.vrtaxaprod != item.vrtaxaprod or loja.prazo_taxa_produtos_meses != item.prazo_taxa_produtos_meses or item.renova_taxa_produtos
                 loja.endloja = item.enderecocontratante
                 loja.nrendeloja = item.numerocontratante
                 loja.nrceploja = item.cepcontratante
@@ -686,6 +736,12 @@ async def aceitar_contrato(
                 loja.vrtaxaminimaingresso = item.vrtaxaminimaingresso
                 loja.vranuidade = item.vranuidade
                 loja.vrmensalidade = item.vrmensalidade
+                loja.prazo_anuidade_meses = item.prazo_anuidade_meses
+                loja.prazo_mensalidade_meses = item.prazo_mensalidade_meses
+                loja.prazo_taxa_produtos_meses = item.prazo_taxa_produtos_meses
+                if mudou_anuidade: loja.dtinicio_anuidade = instante_aceite
+                if mudou_mensalidade: loja.dtinicio_mensalidade = instante_aceite
+                if mudou_produtos: loja.dtinicio_taxa_produtos = instante_aceite
         else:
             pendentes = campos_endereco_pendentes(estabelecimento)
             if pendentes:
@@ -709,11 +765,14 @@ async def aceitar_contrato(
             estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
             estabelecimento.vranuidade = item.vranuidade
             estabelecimento.vrmensalidade = item.vrmensalidade
+            estabelecimento.prazo_anuidade_meses = item.prazo_anuidade_meses
+            estabelecimento.prazo_mensalidade_meses = item.prazo_mensalidade_meses
+            estabelecimento.prazo_taxa_produtos_meses = item.prazo_taxa_produtos_meses
         item.status = "ACEITO"
         item.nmsignatario = lead.nmresponsavel
         item.cpfcnpjsignatario = item.cpfcnpjcontratante
         item.ipaceite = request.client.host if request.client else None
-        item.dtaceite = datetime.now()
+        item.dtaceite = instante_aceite
         if item.tipoinstrumento != "RETIFICACAO":
             estabelecimento.status = StatusLeadEstabelecimento.ACEITOU_PARCERIA
             estabelecimento.dtaceite = item.dtaceite
