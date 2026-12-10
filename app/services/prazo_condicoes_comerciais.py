@@ -1,10 +1,6 @@
 from calendar import monthrange
 from datetime import datetime
 
-from fastapi import HTTPException
-
-from app.utils.datetime_utils import FUSO_BRASIL
-
 
 def fim_prazo_meses(inicio: datetime, meses: int) -> datetime:
     indice = inicio.year * 12 + inicio.month - 1 + meses
@@ -31,23 +27,3 @@ def inicios_condicoes(contratos):
                 inicios[nome] = data
         anterior = contrato
     return inicios
-
-
-def exigir_taxa_produtos_negociada(loja, agora: datetime | None = None) -> None:
-    prazo = getattr(loja, 'prazo_taxa_produtos_meses', None)
-    if prazo is None:
-        return
-    inicio = getattr(loja, 'dtinicio_taxa_produtos', None)
-    if not isinstance(prazo, int) or prazo < 1 or inicio is None:
-        raise HTTPException(409, 'A condição comercial de produtos precisa ser regularizada pelo estabelecimento.')
-    atual = agora or datetime.now(FUSO_BRASIL)
-    # Datas contratuais são registradas no horário civil de Brasília sem fuso.
-    atual = atual.replace(tzinfo=None)
-    inicio = inicio.replace(tzinfo=None)
-    if atual >= fim_prazo_meses(inicio, prazo):
-        raise HTTPException(409, 'As vendas de produtos estão temporariamente indisponíveis enquanto o estabelecimento negocia suas condições comerciais.')
-
-
-def exigir_condicao_para_itens(loja, itens) -> None:
-    if any((item.get('idtipoproduto') or 'P').upper() != 'I' for item in itens):
-        exigir_taxa_produtos_negociada(loja)
