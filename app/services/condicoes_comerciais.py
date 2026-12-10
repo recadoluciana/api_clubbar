@@ -3,6 +3,27 @@ from decimal import Decimal, InvalidOperation
 from fastapi import HTTPException
 
 
+def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=None,
+                         prazo_mensalidade=None, prazo_produtos=None) -> str:
+    def linha(nome, valor, prazo, percentual=False):
+        valor = Decimal(str(valor))
+        unidade = f"{valor:.2f}%".replace('.', ',') if percentual else f"R$ {valor:.2f}".replace('.', ',')
+        inicio = f"{nome}: {unidade}"
+        if valor == 0:
+            inicio += " (isenção)"
+        if prazo is None:
+            return inicio + ", sem prazo determinado."
+        meses = 'mês' if prazo == 1 else 'meses'
+        resultado = (f"{inicio} durante {prazo} {meses}, contados da assinatura. "
+                     "Após esse prazo, o valor será negociado entre as partes.")
+        if percentual:
+            resultado += " Novas vendas de produtos ficarão bloqueadas até o registro de novo acordo."
+        return resultado
+    return '\n'.join((linha('Anuidade', anuidade, prazo_anuidade),
+                      linha('Mensalidade', mensalidade, prazo_mensalidade),
+                      linha('Taxa de produtos', taxa_produtos, prazo_produtos, True)))
+
+
 def condicoes_comerciais(modalidade: str, mensalidade: object | None, *, anuidade_padrao=None, mensalidade_padrao=None) -> tuple[str, Decimal | None]:
     """Valida a modalidade e devolve o texto a ser incluído no contrato."""
     if anuidade_padrao is not None and mensalidade_padrao is not None:
