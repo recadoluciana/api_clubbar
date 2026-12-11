@@ -87,6 +87,7 @@ from app.routers import beneficios_produtos
 from app.routers import consentimento_promocao
 from app.models.consentimento_promocao import ConsentimentoPromocao
 from app.routers import campanhas_promocionais
+from app.routers import lembretes_fichas
 from app.models.campanha_promocional import CampanhaPromocional
 from app.routers import dispositivos_promocao
 from app.models.envio_campanha_promocional import EnvioCampanhaPromocional
@@ -237,6 +238,9 @@ app.include_router(produto_publico.router)
 app.include_router(beneficios_produtos.router)
 app.include_router(consentimento_promocao.router)
 app.include_router(campanhas_promocionais.router)
+app.include_router(lembretes_fichas.router)
+app.add_event_handler('startup', lembretes_fichas.iniciar)
+app.add_event_handler('shutdown', lembretes_fichas.encerrar)
 app.include_router(dispositivos_promocao.router)
 
 
