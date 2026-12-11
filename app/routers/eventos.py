@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.core.security import get_usuario_logado
-from app.services.storage_service import salvar_arquivo, obter_arquivo
+from app.services.storage_service import salvar_arquivo, salvar_bytes, obter_arquivo
 from app.core.permissoes_loja import validar_mutacao_loja
 from app.models.loja import Loja
 from app.services.agenda_service import obter_ou_criar_agenda
@@ -96,6 +96,42 @@ def _evento_gerenciavel(db: Session, evento_id: int, usuario) -> Evento:
         raise HTTPException(404, "Evento não encontrado.")
     validar_mutacao_loja(usuario, evento.organizacao_id, evento.loja_id)
     return evento
+
+
+def _validar_audio_evento(nome: str, dados: bytes) -> tuple[str, str]:
+    extensao = os.path.splitext(nome)[1].lower()
+    valido = {
+        '.mp3': ('audio/mpeg', dados.startswith(b'ID3') or (len(dados) > 1 and dados[0] == 0xff and dados[1] & 0xe0 == 0xe0)),
+        '.m4a': ('audio/mp4', len(dados) >= 12 and dados[4:8] == b'ftyp'),
+        '.wav': ('audio/wav', len(dados) >= 12 and dados[:4] == b'RIFF' and dados[8:12] == b'WAVE'),
+    }
+    if not dados or extensao not in valido or not valido[extensao][1]:
+        raise HTTPException(422, 'Envie um arquivo de áudio MP3, M4A ou WAV válido.')
+    return extensao, valido[extensao][0]
+
+
+@router.put('/{evento_id}/audio')
+async def atualizar_audio_evento(
+    evento_id: int, arquivo: UploadFile = File(...),
+    usuario=Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    evento = _evento_gerenciavel(db, evento_id, usuario)
+    limite = 12 * 1024 * 1024
+    dados = await arquivo.read(limite + 1)
+    if len(dados) > limite:
+        raise HTTPException(413, 'O áudio deve ter no máximo 12 MB.')
+    extensao, tipo = _validar_audio_evento(arquivo.filename or '', dados)
+    evento.urlaudioevento = salvar_bytes(f'eventos/audio/{uuid.uuid4().hex}{extensao}', dados, tipo)
+    db.commit()
+    return {'urlaudioevento': evento.urlaudioevento}
+
+
+@router.delete('/{evento_id}/audio')
+def remover_audio_evento(evento_id: int, usuario=Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    evento = _evento_gerenciavel(db, evento_id, usuario)
+    evento.urlaudioevento = None
+    db.commit()
+    return {'urlaudioevento': None}
 
 
 def _eventos_gerenciaveis(
@@ -238,6 +274,7 @@ def evento_to_out_br(
         "nmlocalevento": ev.nmlocalevento,
         "dsendlocevento": ev.dsendlocevento,
         "urlbannerevento": imagem_evento(db, ev),
+        "urlaudioevento": ev.urlaudioevento,
         "statusevento": ev.statusevento,
         "nmloja": nmloja,
         "nmcidade": nmcidade,
@@ -989,6 +1026,7 @@ def get_evento_por_id(
             "dsorientacoesacesso": politica_loja.dsorientacoesacesso,
         } if politica_loja else None,
         "urlbannerevento": imagem_evento(db, evento_obj),
+        "urlaudioevento": evento_obj.urlaudioevento,
         "statusevento": getattr(evento_obj, "statusevento", None),
         "nmloja": nmloja,
         "nmcidade": nmcidade,

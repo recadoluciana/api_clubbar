@@ -26,6 +26,7 @@ class EventoOutBR(BaseModel):
     nmlocalevento: Optional[str] = None
     dsendlocevento: Optional[str] = None
     urlbannerevento: Optional[str] = None
+    urlaudioevento: Optional[str] = None
 
     statusevento: str
 
