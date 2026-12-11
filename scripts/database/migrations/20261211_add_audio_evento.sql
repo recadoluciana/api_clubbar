@@ -1,0 +1,1 @@
+ALTER TABLE evento ADD COLUMN urlaudioevento VARCHAR(255) NULL;

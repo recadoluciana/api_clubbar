@@ -2,7 +2,7 @@ import os
 import logging
 from datetime import datetime
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -1608,7 +1608,7 @@ def serve_favicon():
 
 @app.head("/uploads/{chave:path}")
 @app.get("/uploads/{chave:path}")
-def servir_upload(chave: str):
+def servir_upload(chave: str, request: Request):
     try:
         arquivo = obter_arquivo(chave)
     except ValueError:
@@ -1616,6 +1616,28 @@ def servir_upload(chave: str):
     if arquivo is None:
         return JSONResponse(status_code=404, content={"detail": "Arquivo não encontrado."})
     conteudo, content_type = arquivo
+    if chave.startswith('eventos/audio/'):
+        total = len(conteudo)
+        headers = {'Cache-Control': 'public, max-age=86400', 'Accept-Ranges': 'bytes'}
+        faixa = request.headers.get('range')
+        if faixa:
+            import re
+            match = re.fullmatch(r'bytes=(\d*)-(\d*)', faixa.strip())
+            if not match or not any(match.groups()) or total == 0:
+                return Response(status_code=416, headers={**headers, 'Content-Range': f'bytes */{total}'})
+            inicio_txt, fim_txt = match.groups()
+            if not inicio_txt:
+                tamanho = int(fim_txt)
+                inicio, fim = max(total - tamanho, 0), total - 1
+            else:
+                inicio = int(inicio_txt)
+                fim = min(int(fim_txt), total - 1) if fim_txt else total - 1
+            if inicio >= total or inicio > fim:
+                return Response(status_code=416, headers={**headers, 'Content-Range': f'bytes */{total}'})
+            headers.update({'Content-Range': f'bytes {inicio}-{fim}/{total}', 'Content-Length': str(fim - inicio + 1)})
+            return Response(content=b'' if request.method == 'HEAD' else conteudo[inicio:fim + 1], status_code=206, media_type=content_type, headers=headers)
+        headers['Content-Length'] = str(total)
+        return Response(content=b'' if request.method == 'HEAD' else conteudo, media_type=content_type, headers=headers)
     return Response(
         content=conteudo,
         media_type=content_type,
