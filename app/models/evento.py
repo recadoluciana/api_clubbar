@@ -31,6 +31,9 @@ class Evento(Base):
     dsendlocevento = Column(String(200), nullable=True)
     urlbannerevento = Column(String(255), nullable=True)
     urlaudioevento = Column(String(255), nullable=True)
+    urlnarracaoevento = Column(String(255), nullable=True)
+    hashnarracaoevento = Column(String(64), nullable=True)
+    dttentativanarracao = Column(DateTime, nullable=True)
     urlmapaingressos = Column(String(255), nullable=True)
     dsmapaingressos = Column(String(255), nullable=True)
 
