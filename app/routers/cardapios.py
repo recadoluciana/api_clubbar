@@ -450,6 +450,8 @@ def _conteudo(
                 "nmcategoria": categoria.nmcategoria,
                 "nmproduto": produto.nmproduto,
                 "dsproduto": produto.dsproduto,
+                "nmproduto_en": produto.nmproduto_en,
+                "dsproduto_en": produto.dsproduto_en,
                 "skuproduto": produto.skuproduto,
                 "urlfotoproduto": produto.urlfotoproduto,
                 "vrpreco": float(preco),
@@ -605,6 +607,8 @@ def _saida_produto_organizacao(produto: Produto) -> dict:
         "produto_venda": produto.produto_venda,
         "unidade_medida": produto.unidade_medida,
         "dsproduto": produto.dsproduto,
+        "nmproduto_en": produto.nmproduto_en,
+        "dsproduto_en": produto.dsproduto_en,
         "vrprecopadrao": float(produto.vrprecopadrao or 0),
         "sitproduto": produto.sitproduto,
         "skuproduto": produto.skuproduto,
@@ -745,6 +749,9 @@ def alterar_produto_organizacao(organizacao_id: int, produto_id: int, dados: Pro
             and dados.unidade_medida is not None
             and dados.unidade_medida != produto.unidade_medida):
         _validar_unidade_medida(db, dados.unidade_medida)
+    if dados.nmproduto != produto.nmproduto or (dados.dsproduto or '') != (produto.dsproduto or ''):
+        produto.nmproduto_en = None
+        produto.dsproduto_en = None
     for campo, valor in dados.model_dump().items():
         if campo == 'produto_venda' and valor is None:
             continue
@@ -850,6 +857,9 @@ def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProd
                     )
                 ),
             ).update({CardapioVersaoPrecoLoja.vrpreco: dados.vrprecopadrao}, synchronize_session=False)
+    if dados.nmproduto != produto.nmproduto or (dados.dsproduto or '') != (produto.dsproduto or ''):
+        produto.nmproduto_en = None
+        produto.dsproduto_en = None
     for campo, valor in dados.model_dump(exclude={"cardapioloja_ids"}).items():
         if campo == "produto_venda" and valor is None:
             continue

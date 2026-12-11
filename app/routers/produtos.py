@@ -6,6 +6,7 @@ import os
 import uuid
 import shutil
 import traceback
+from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.models.categoria import Categoria
@@ -27,6 +28,40 @@ from app.core.permissoes_loja import validar_gerenciamento_organizacao, validar_
 from app.utils.datetime_utils import FUSO_BRASIL
 
 router = APIRouter(tags=["Produtos"])
+
+
+class TraducaoProdutoIn(BaseModel):
+    organizacao_id: int
+    nome: str = Field(min_length=1, max_length=100)
+    descricao: str = Field(default='', max_length=255)
+
+
+@router.post('/produtos/traduzir-ingles')
+async def traduzir_produto_ingles(dados: TraducaoProdutoIn, usuario: dict = Depends(get_usuario_logado)):
+    from app.services.traducao_cardapio import traduzir_produto
+    validar_gerenciamento_organizacao(usuario, dados.organizacao_id)
+    return await traduzir_produto(dados.nome.strip(), dados.descricao.strip())
+
+
+@router.post('/produtos/{produto_id}/traduzir-pendente')
+async def traduzir_produto_pendente(produto_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    from app.services.traducao_cardapio import traduzir_produto
+    produto = db.query(Produto).filter(Produto.produto_id == produto_id).first()
+    if not produto:
+        raise HTTPException(404, 'Produto não encontrado.')
+    validar_gerenciamento_organizacao(usuario, produto.organizacao_id)
+    if produto.nmproduto_en:
+        return {'traduzido': False}
+    nome, descricao = produto.nmproduto, produto.dsproduto or ''
+    traducao = await traduzir_produto(nome, descricao)
+    db.expire_all()
+    produto = db.query(Produto).filter(Produto.produto_id == produto_id).with_for_update().first()
+    if not produto or produto.nmproduto_en or produto.nmproduto != nome or (produto.dsproduto or '') != descricao:
+        return {'traduzido': False}
+    produto.nmproduto_en = traducao['nmproduto_en']
+    produto.dsproduto_en = traducao['dsproduto_en'] or None
+    db.commit()
+    return {'traduzido': True}
 
 os.makedirs(UPLOAD_PRODUTOS, exist_ok=True)
 
@@ -305,6 +340,8 @@ def atualizar_produto(
     categoria_id: int | None = Form(None),
     nmproduto: str | None = Form(None),
     dsproduto: str | None = Form(None),
+    nmproduto_en: str | None = Form(None),
+    dsproduto_en: str | None = Form(None),
     vrprecoprod: float | None = Form(None),
     sitproduto: str | None = Form(None),
     urlfotoproduto: UploadFile | None = File(None),
@@ -341,6 +378,8 @@ def atualizar_produto(
                 raise HTTPException(status_code=404, detail="Categoria não encontrada para esta organização.")
             _definir_categoria_catalogo(db, produto.produto_id, categoria_id)
 
+        nome_original = produto.nmproduto
+        descricao_original = produto.dsproduto or ''
         if nmproduto is not None:
             nmproduto = nmproduto.strip()
             if not nmproduto:
@@ -349,6 +388,16 @@ def atualizar_produto(
 
         if dsproduto is not None:
             produto.dsproduto = dsproduto
+
+        original_mudou = (nmproduto is not None and nmproduto != nome_original) or (dsproduto is not None and dsproduto != descricao_original)
+        if nmproduto_en is not None:
+            produto.nmproduto_en = nmproduto_en.strip()[:200] or None
+        elif original_mudou:
+            produto.nmproduto_en = None
+        if dsproduto_en is not None:
+            produto.dsproduto_en = dsproduto_en.strip()[:500] or None
+        elif original_mudou:
+            produto.dsproduto_en = None
 
         if vrprecoprod is not None:
             if vrprecoprod <= 0:
@@ -448,6 +497,8 @@ def listar_produtos_por_loja(
                 "categorias": [categoria.nmcategoria],
                 "nmproduto": produto.nmproduto,
                 "dsproduto": produto.dsproduto,
+                "nmproduto_en": produto.nmproduto_en,
+                "dsproduto_en": produto.dsproduto_en,
                 "vrprecoprod": float(preco_loja),
                 "sitproduto": produto.sitproduto,
                 "nmcategoria": categoria.nmcategoria,
@@ -474,6 +525,8 @@ async def criar_produto(
     categoria_id: int | None = Form(None),
     nmproduto: str = Form(...),
     dsproduto: str = Form(""),
+    nmproduto_en: str = Form(""),
+    dsproduto_en: str = Form(""),
     vrprecoprod: float = Form(...),
     sitproduto: str = Form(...),
     idtipoproduto: str = Form(...),
@@ -538,6 +591,8 @@ async def criar_produto(
         organizacao_id=organizacao_id,
         nmproduto=nmproduto,
         dsproduto=dsproduto,
+        nmproduto_en=nmproduto_en.strip()[:200] or None,
+        dsproduto_en=dsproduto_en.strip()[:500] or None,
         vrprecopadrao=vrprecoprod,
         sitproduto=sitproduto,
         urlfotoproduto=url_foto,
@@ -588,6 +643,8 @@ def buscar_produto(produto_id: int, db: Session = Depends(get_db)):
         "categoria_id": categoria_catalogo.categoria_id if categoria_catalogo else None,
         "nmproduto": produto.nmproduto,
         "dsproduto": produto.dsproduto,
+        "nmproduto_en": produto.nmproduto_en,
+        "dsproduto_en": produto.dsproduto_en,
         "sitproduto": produto.sitproduto,
         "urlfotoproduto": produto.urlfotoproduto,
     }

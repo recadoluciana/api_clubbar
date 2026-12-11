@@ -1,0 +1,2 @@
+ALTER TABLE produto ADD COLUMN nmproduto_en VARCHAR(200) NULL;
+ALTER TABLE produto ADD COLUMN dsproduto_en VARCHAR(500) NULL;
