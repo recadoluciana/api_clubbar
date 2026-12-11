@@ -85,3 +85,5 @@ def test_email_mostra_banner_antes_da_mensagem(monkeypatch):
     enviar_email_promocional(destinatario='a@teste.com', titulo='Título', mensagem='Mensagem de teste', url_banner='/uploads/campanhas/1/a.jpg')
     html = envio.call_args.args[2]
     assert html.index('Título') < html.index('Banner da campanha') < html.index('Mensagem de teste')
+    assert '/static/logo_coruja_clubbar.png' in html
+    assert 'alt="Clubbar"' in html
