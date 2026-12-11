@@ -11,6 +11,8 @@ class Produto(Base):
     produto_venda = Column(Boolean, nullable=False, server_default=text('1'))
     unidade_medida = Column(String(30), nullable=True)
     dsproduto = Column(String(255), nullable=True)
+    nmproduto_en = Column(String(200), nullable=True)
+    dsproduto_en = Column(String(500), nullable=True)
     # Valor sugerido ao incluir o produto em um cardápio. O preço de venda
     # continua sendo o do CardapioItem (vrpreco), que é independente.
     vrprecopadrao = Column(
