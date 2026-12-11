@@ -241,6 +241,9 @@ app.include_router(campanhas_promocionais.router)
 app.include_router(lembretes_fichas.router)
 app.add_event_handler('startup', lembretes_fichas.iniciar)
 app.add_event_handler('shutdown', lembretes_fichas.encerrar)
+from app.services import narracao_evento_worker
+app.add_event_handler('startup', narracao_evento_worker.iniciar)
+app.add_event_handler('shutdown', narracao_evento_worker.encerrar)
 app.include_router(dispositivos_promocao.router)
 
 

@@ -27,6 +27,8 @@ class EventoOutBR(BaseModel):
     dsendlocevento: Optional[str] = None
     urlbannerevento: Optional[str] = None
     urlaudioevento: Optional[str] = None
+    textonarracaoevento: Optional[str] = None
+    urlnarracaoevento: Optional[str] = None
 
     statusevento: str
 

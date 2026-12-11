@@ -49,6 +49,7 @@ from app.services.reserva_ingresso_service import (
     quantidade_disponivel_modalidade,
 )
 from app.services.evento_edicao_service import validar_evento_editavel
+from app.services.narracao_evento import texto_narracao_evento, gerar_audio_narracao, url_narracao_atual, hash_narracao
 
 router = APIRouter(prefix="/eventos", tags=["eventos"])
 
@@ -132,6 +133,46 @@ def remover_audio_evento(evento_id: int, usuario=Depends(get_usuario_logado), db
     evento.urlaudioevento = None
     db.commit()
     return {'urlaudioevento': None}
+
+
+@router.post('/{evento_id}/narracao/previa')
+async def previa_narracao_evento(
+    evento_id: int, usuario=Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    evento = _evento_gerenciavel(db, evento_id, usuario)
+    loja = db.query(Loja).filter(Loja.loja_id == evento.loja_id).first()
+    texto = texto_narracao_evento(evento, loja.nmloja if loja else None)
+    url_existente = url_narracao_atual(evento, loja.nmloja if loja else None)
+    if url_existente and url_existente.startswith('/uploads/'):
+        arquivo = obter_arquivo(url_existente.removeprefix('/uploads/'))
+        if arquivo:
+            return Response(content=arquivo[0], media_type='audio/wav', headers={'Cache-Control': 'no-store'})
+    try:
+        audio = await gerar_audio_narracao(texto)
+    except Exception:
+        raise HTTPException(503, 'Não foi possível gerar a prévia da narração.')
+    digest = hash_narracao(texto)
+    url = salvar_bytes(f'eventos/narracoes/{evento_id}/{uuid.uuid4().hex}.wav', audio, 'audio/wav')
+    db.rollback()
+    evento = db.query(Evento).filter_by(evento_id=evento_id).with_for_update().first()
+    if not evento:
+        raise HTTPException(404, 'Evento não encontrado.')
+    validar_mutacao_loja(usuario, evento.organizacao_id, evento.loja_id)
+    loja = db.get(Loja, evento.loja_id)
+    nome_loja = loja.nmloja if loja else None
+    if hash_narracao(texto_narracao_evento(evento, nome_loja)) != digest:
+        db.rollback()
+        raise HTTPException(409, 'Os dados do evento foram alterados. Gere a prévia novamente.')
+    atual = url_narracao_atual(evento, nome_loja)
+    if atual and atual.startswith('/uploads/'):
+        arquivo = obter_arquivo(atual.removeprefix('/uploads/'))
+        if arquivo:
+            db.rollback()
+            return Response(content=arquivo[0], media_type='audio/wav', headers={'Cache-Control': 'no-store'})
+    evento.urlnarracaoevento = url
+    evento.hashnarracaoevento = digest
+    db.commit()
+    return Response(content=audio, media_type='audio/wav', headers={'Cache-Control': 'no-store'})
 
 
 def _eventos_gerenciaveis(
@@ -275,6 +316,8 @@ def evento_to_out_br(
         "dsendlocevento": ev.dsendlocevento,
         "urlbannerevento": imagem_evento(db, ev),
         "urlaudioevento": ev.urlaudioevento,
+        "textonarracaoevento": texto_narracao_evento(ev, nmloja),
+        "urlnarracaoevento": url_narracao_atual(ev, nmloja),
         "statusevento": ev.statusevento,
         "nmloja": nmloja,
         "nmcidade": nmcidade,
@@ -1027,6 +1070,8 @@ def get_evento_por_id(
         } if politica_loja else None,
         "urlbannerevento": imagem_evento(db, evento_obj),
         "urlaudioevento": evento_obj.urlaudioevento,
+        "textonarracaoevento": texto_narracao_evento(evento_obj, nmloja),
+        "urlnarracaoevento": url_narracao_atual(evento_obj, nmloja),
         "statusevento": getattr(evento_obj, "statusevento", None),
         "nmloja": nmloja,
         "nmcidade": nmcidade,
