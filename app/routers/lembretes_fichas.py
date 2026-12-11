@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 import logging
 import threading
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -15,6 +15,7 @@ from app.models.dispositivo_promocao import DispositivoPromocao
 from app.models.itvenda import ItVenda
 from app.models.lembrete_ficha import LembreteFichaConfig, LembreteFichaTentativa
 from app.models.pedidoentrega import PedidoEntrega
+from app.models.produto import Produto
 from app.models.venda import Venda
 from app.routers.campanhas_promocionais import _loja_permitida
 from app.services.envio_promocoes_service import enviar_email_promocional, enviar_push_promocional
@@ -32,17 +33,25 @@ def agora_brasil():
 class Configuracao(BaseModel):
     email: bool = False
     push: bool = False
+    ativo: bool | None = None
+
+
+def _ativo(config):
+    return bool(config and config.ativado_em and (config.email or config.push))
 
 
 @router.get('/lojas/{loja_id}')
 def consultar(loja_id: int, usuario=Depends(get_usuario_logado), db: Session = Depends(get_db)):
     _loja_permitida(loja_id, usuario, db)
     config = db.get(LembreteFichaConfig, loja_id)
-    return {'email': bool(config and config.email), 'push': bool(config and config.push)}
+    return {'email': bool(config and config.email), 'push': bool(config and config.push), 'ativo': _ativo(config)}
 
 
 @router.put('/lojas/{loja_id}')
 def configurar(loja_id: int, dados: Configuracao, usuario=Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    ativo = dados.ativo if dados.ativo is not None else (dados.email or dados.push)
+    if ativo and not (dados.email or dados.push):
+        raise HTTPException(422, 'Selecione ao menos um canal para ativar a campanha.')
     # The store lock serializes initial creation and scheduler reservations.
     loja = _loja_permitida(loja_id, usuario, db)
     db.rollback()
@@ -51,22 +60,53 @@ def configurar(loja_id: int, dados: Configuracao, usuario=Depends(get_usuario_lo
     if not config:
         config = LembreteFichaConfig(loja_id=loja_id, email=False, push=False)
         db.add(config)
-    if (dados.email or dados.push) and not (config.email or config.push):
+    if ativo and not _ativo(config):
         config.ativado_em = agora_brasil()
+    elif not ativo:
+        config.ativado_em = None
     config.email, config.push = dados.email, dados.push
     db.commit()
-    return {'email': config.email, 'push': config.push}
+    return {'email': config.email, 'push': config.push, 'ativo': _ativo(config)}
 
 
 def _fichas(db, loja_id, cliente_id, hoje):
-    return (db.query(func.min(ItVenda.dtcriacao))
+    return (db.query(Produto.nmproduto, ItVenda.dtexpiraitvenda,
+                     func.sum(ItVenda.qtitvenda), func.min(ItVenda.dtcriacao))
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
+        .outerjoin(Produto, Produto.produto_id == ItVenda.produto_id)
         .filter(Venda.loja_id == loja_id, Venda.cliente_id == cliente_id,
                 Venda.sitvenda == 'PAGA', ItVenda.tipoitem == 'PRODUTO',
                 ItVenda.sititvenda == 'ATIVO', ItVenda.identregaitvenda == 'NAO',
                 ~db.query(PedidoEntrega.pedidoentrega_id).filter(PedidoEntrega.venda_id == Venda.venda_id).exists(),
                 or_(ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= hoje))
-        .scalar())
+        .group_by(Produto.nmproduto, ItVenda.dtexpiraitvenda)
+        .order_by(ItVenda.dtexpiraitvenda, Produto.nmproduto)
+        .all())
+
+
+def _linhas_fichas(fichas):
+    linhas = []
+    for nome, validade, quantidade, _ in fichas:
+        data = validade.strftime('%d/%m/%Y') if validade else None
+        prazo = f'expira em {data}' if data else 'sem data de expiração'
+        linhas.append(f'{int(quantidade)}x {nome or "Produto"} — {prazo}')
+    return linhas
+
+
+def _mensagens_push(nome_loja, linhas):
+    # FCM limits payload size; keep complete lines and split large inventories.
+    prefixo = f'Fichas disponíveis no {nome_loja}:\n'
+    mensagens, atual = [], prefixo
+    for linha in linhas:
+        separador = '' if atual == prefixo else '\n'
+        if len((atual + separador + linha).encode('utf-8')) > 1800 and atual != prefixo:
+            mensagens.append(atual)
+            atual = prefixo
+            separador = ''
+        atual += separador + linha
+    if atual != prefixo:
+        mensagens.append(atual)
+    return mensagens
 
 
 def _reservar(db, loja_id, cliente_id, canal, agora):
@@ -78,12 +118,12 @@ def _reservar(db, loja_id, cliente_id, canal, agora):
     loja = db.query(Loja).filter_by(loja_id=loja_id).with_for_update().first()
     config = db.get(LembreteFichaConfig, loja_id)
     cliente = db.get(Cliente, cliente_id)
-    ficha_em = _fichas(db, loja_id, cliente_id, agora.date())
+    fichas = _fichas(db, loja_id, cliente_id, agora.date())
+    ficha_em = min((linha[3] for linha in fichas if linha[3]), default=None)
     limite = agora - timedelta(days=3)
     if not (loja and config and getattr(config, canal) and config.ativado_em
             and config.ativado_em <= limite and ficha_em and ficha_em <= limite
-            and cliente and cliente.sitcliente == 'ATIVO'
-            and getattr(cliente, f'recebe_{canal}_promocoes', False)):
+            and cliente and cliente.sitcliente == 'ATIVO'):
         db.rollback()
         return None
     dispositivos = (db.query(DispositivoPromocao).filter_by(cliente_id=cliente_id).all()
@@ -100,14 +140,14 @@ def _reservar(db, loja_id, cliente_id, canal, agora):
         tentativa = LembreteFichaTentativa(loja_id=loja_id, cliente_id=cliente_id, canal=canal)
         db.add(tentativa)
     tentativa.tentado_em, tentativa.situacao = agora, 'PROCESSANDO'
-    destino = (loja.nmloja, email, [(d.token, d.plataforma) for d in dispositivos])
+    destino = (loja.nmloja, email, [(d.token, d.plataforma) for d in dispositivos], _linhas_fichas(fichas))
     db.commit()
     return destino
 
 
 def processar(db, agora=None):
     agora = (agora or agora_brasil()).replace(microsecond=0)
-    configs = db.query(LembreteFichaConfig).filter(or_(LembreteFichaConfig.email.is_(True), LembreteFichaConfig.push.is_(True))).all()
+    configs = db.query(LembreteFichaConfig).filter(LembreteFichaConfig.ativado_em.isnot(None), or_(LembreteFichaConfig.email.is_(True), LembreteFichaConfig.push.is_(True))).all()
     for config in configs:
         loja_id = config.loja_id
         clientes = (db.query(Venda.cliente_id).join(ItVenda, ItVenda.venda_id == Venda.venda_id)
@@ -122,17 +162,18 @@ def processar(db, agora=None):
                 destino = _reservar(db, loja_id, cliente_id, canal, agora)
                 if not destino:
                     continue
-                nome, email, dispositivos = destino
-                mensagem = f'Você tem ficha disponível no {nome}. Acesse sua carteira no Clubbar para utilizar.'
+                nome, email, dispositivos, linhas = destino
+                mensagem = f'Você tem fichas disponíveis no {nome}:\n' + '\n'.join(linhas)
                 sucesso = False
                 try:
                     if canal == 'email':
-                        enviar_email_promocional(destinatario=email, titulo='Você tem ficha disponível', mensagem=mensagem + '\nhttps://app.clubbar.com.br/')
+                        enviar_email_promocional(destinatario=email, titulo='Você tem ficha disponível', mensagem=mensagem + '\n\nAcesse sua carteira no Clubbar para utilizar:\nhttps://app.clubbar.com.br/')
                         sucesso = True
                     else:
                         for token, plataforma in dispositivos:
                             try:
-                                enviar_push_promocional(token_dispositivo=token, titulo='Você tem ficha disponível', mensagem=mensagem, plataforma=plataforma)
+                                for texto in _mensagens_push(nome, linhas):
+                                    enviar_push_promocional(token_dispositivo=token, titulo='Você tem ficha disponível', mensagem=texto, plataforma=plataforma)
                                 sucesso = True
                             except Exception:
                                 logger.warning('Falha ao enviar notificação de lembrete de ficha')
