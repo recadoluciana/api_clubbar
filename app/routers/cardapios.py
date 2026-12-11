@@ -522,6 +522,37 @@ def _quantidade_itens_cardapio(db: Session, cardapio_id: int) -> int:
     )
 
 
+def _quantidades_por_status(db: Session, cardapio_id: int) -> dict:
+    agora = _agora_brasilia()
+
+    def contar(versao_id, somente_disponiveis=False):
+        if versao_id is None:
+            return 0
+        consulta = db.query(func.count(func.distinct(CardapioItem.produto_id))).filter(
+            CardapioItem.cardapioversao_id == versao_id,
+        )
+        if somente_disponiveis:
+            consulta = consulta.join(Produto, Produto.produto_id == CardapioItem.produto_id).filter(
+                CardapioItem.sititem == 'ATIVO', Produto.sitproduto == 'ATIVO',
+            )
+        return consulta.scalar() or 0
+
+    publicada = db.query(CardapioVersao.cardapioversao_id).filter(
+        CardapioVersao.cardapio_id == cardapio_id,
+        CardapioVersao.statusversao.in_(['PUBLICADA', 'PROGRAMADA']),
+        func.coalesce(CardapioVersao.dtiniciovigencia, agora) <= agora,
+        (CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora),
+    ).order_by(CardapioVersao.nrversao.desc()).first()
+    rascunho = db.query(CardapioVersao.cardapioversao_id).filter(
+        CardapioVersao.cardapio_id == cardapio_id,
+        CardapioVersao.statusversao == 'RASCUNHO',
+    ).order_by(CardapioVersao.nrversao.desc()).first()
+    return {
+        'quantidade_produtos_publicados': contar(publicada[0] if publicada else None, True),
+        'quantidade_produtos_rascunho': contar(rascunho[0] if rascunho else None),
+    }
+
+
 @router.get("/organizacoes/{organizacao_id}/cardapios")
 def listar_cardapios_empresa(organizacao_id: int, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
     _validar_organizacao_do_produto(organizacao_id, payload)
@@ -537,6 +568,7 @@ def listar_cardapios_empresa(organizacao_id: int, payload=Depends(get_usuario_lo
         saida = _saida_cardapio(db, cardapio)
         saida.update({
             "quantidade_produtos": _quantidade_itens_cardapio(db, cardapio.cardapio_id),
+            **_quantidades_por_status(db, cardapio.cardapio_id),
             "lojas": [{
                 "loja_id": loja.loja_id,
                 "nmfantasialoja": loja.nmloja,
