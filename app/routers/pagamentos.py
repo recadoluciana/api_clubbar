@@ -773,7 +773,7 @@ async def consultar_provedor_pagamento_loja(
     loja = db.query(Loja).filter(Loja.loja_id == loja_id, Loja.sitloja == 'ATIVA').first()
     if not loja:
         raise HTTPException(404, 'Estabelecimento não encontrado ou indisponível.')
-    provedor = str(getattr(loja, 'provedor_pagamento', None) or 'ASAAS').upper()
+    provedor = str(getattr(loja, 'provedor_pagamento', None) or 'MERCADO_PAGO').upper()
     mercado_pago_pronto = False
     configuracao = None
     if provedor == 'MERCADO_PAGO':
@@ -786,7 +786,7 @@ async def consultar_provedor_pagamento_loja(
         ).first()
         mercado_pago_pronto = bool(configuracao and configuracao.access_token_criptografado)
         if not mercado_pago_pronto:
-            raise HTTPException(409, 'A conta Mercado Pago do titular não está conectada para este estabelecimento.')
+            raise HTTPException(409, 'Conecte sua conta do Mercado Pago antes de vender.')
     public_key = None
     if provedor == 'MERCADO_PAGO' and configuracao:
         public_key = MERCADO_PAGO_PUBLIC_KEY or None
@@ -840,7 +840,7 @@ async def pagar_mercado_pago_cliente(
             raise HTTPException(404, 'Estabelecimento não encontrado.')
         if int(loja.organizacao_id) != payload.organizacao_id:
             raise HTTPException(409, 'Organização e estabelecimento divergentes.')
-        if str(getattr(loja, 'provedor_pagamento', 'ASAAS')).upper() != 'MERCADO_PAGO':
+        if str(getattr(loja, 'provedor_pagamento', 'MERCADO_PAGO')).upper() != 'MERCADO_PAGO':
             raise HTTPException(409, 'Este estabelecimento está configurado para receber pelo Asaas.')
         if payload.entrega and loja.permiteentrega != 'S':
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
