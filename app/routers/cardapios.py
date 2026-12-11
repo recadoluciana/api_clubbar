@@ -97,6 +97,8 @@ class CardapioAtualizarIn(BaseModel):
 class ProdutoOrganizacaoIn(BaseModel):
     nmproduto: str = Field(min_length=2, max_length=100)
     dsproduto: str | None = Field(default=None, max_length=255)
+    nmproduto_en: str | None = Field(default=None, max_length=200)
+    dsproduto_en: str | None = Field(default=None, max_length=500)
     vrprecopadrao: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
     sitproduto: Literal["ATIVO", "INATIVO"] = "ATIVO"
     skuproduto: str | None = Field(default=None, max_length=100)
@@ -126,6 +128,8 @@ class FotoProdutoIn(BaseModel):
 class DadosProdutoIn(BaseModel):
     nmproduto: str = Field(min_length=2, max_length=100)
     dsproduto: str | None = Field(default=None, max_length=255)
+    nmproduto_en: str | None = Field(default=None, max_length=200)
+    dsproduto_en: str | None = Field(default=None, max_length=500)
     vrprecopadrao: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
     sitproduto: Literal["ATIVO", "INATIVO"]
     cardapioloja_ids: list[int] = Field(default_factory=list)
@@ -753,6 +757,8 @@ def alterar_produto_organizacao(organizacao_id: int, produto_id: int, dados: Pro
         produto.nmproduto_en = None
         produto.dsproduto_en = None
     for campo, valor in dados.model_dump().items():
+        if campo in ('nmproduto_en', 'dsproduto_en') and campo not in dados.model_fields_set:
+            continue
         if campo == 'produto_venda' and valor is None:
             continue
         if campo == 'unidade_medida' and campo not in dados.model_fields_set:
@@ -861,6 +867,8 @@ def alterar_dados_produto(organizacao_id: int, produto_id: int, dados: DadosProd
         produto.nmproduto_en = None
         produto.dsproduto_en = None
     for campo, valor in dados.model_dump(exclude={"cardapioloja_ids"}).items():
+        if campo in ('nmproduto_en', 'dsproduto_en') and campo not in dados.model_fields_set:
+            continue
         if campo == "produto_venda" and valor is None:
             continue
         setattr(produto, campo, valor)
