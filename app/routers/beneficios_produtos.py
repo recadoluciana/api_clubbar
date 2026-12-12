@@ -14,7 +14,7 @@ from app.core.cliente_auth import exigir_cliente_autenticado
 from app.core.permissoes_loja import validar_mutacao_loja
 from app.core.security import get_usuario_logado, get_usuario_opcional
 from app.database import get_db
-from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.loja import Loja
 from app.models.produto import Produto
@@ -49,6 +49,7 @@ class CampanhaIn(BaseModel):
     produto_brinde_id: int | None = Field(default=None, ge=1)
     cardapio_id: int | None = Field(default=None, ge=1)
     nmcampanha: str = Field(min_length=2, max_length=120)
+    urlimagem: str | None = Field(default=None, max_length=255)
     dthrinicio: datetime
     dthrfim: datetime | None = None
     mostrar_fim_cardapio: bool = True
@@ -70,6 +71,7 @@ class CampanhaIn(BaseModel):
 
     @model_validator(mode="after")
     def periodo_valido(self):
+        _validar_imagem_campanha(self.urlimagem, self.loja_id)
         if self.consumo_dias is not None:
             if not self.consumo_dias or any(d < 1 or d > 7 for d in self.consumo_dias):
                 raise ValueError("Selecione ao menos um dia válido da semana.")
@@ -101,6 +103,38 @@ class CampanhaIn(BaseModel):
             self.qtitenspacote = None
             self.vrpacote = None
             self.percentual_desconto = None
+        return self
+
+
+def _validar_imagem_campanha(url: str | None, loja_id: int):
+    import re
+    if url and not re.fullmatch(rf'/uploads/campanhas/{loja_id}/[0-9a-f]{{32}}\.(jpg|png)', url):
+        raise ValueError('Imagem da campanha inválida para este estabelecimento.')
+
+
+class GrupoItemIn(BaseModel):
+    produto_id: int = Field(gt=0)
+    preco_promocional: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+
+
+class GrupoIn(BaseModel):
+    organizacao_id: int = Field(gt=0)
+    loja_id: int = Field(gt=0)
+    cardapio_id: int | None = Field(default=None, gt=0)
+    nome: str = Field(min_length=2, max_length=120)
+    urlimagem: str | None = Field(default=None, max_length=255)
+    inicio: datetime
+    fim: datetime | None = None
+    situacao: str = Field(default='ATIVA', pattern='^(ATIVA|INATIVA)$')
+    itens: list[GrupoItemIn] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode='after')
+    def validar(self):
+        _validar_imagem_campanha(self.urlimagem, self.loja_id)
+        if self.fim and self.fim <= self.inicio:
+            raise ValueError('O fim da campanha deve ser posterior ao início.')
+        if len({i.produto_id for i in self.itens}) != len(self.itens):
+            raise ValueError('Um produto não pode ser incluído duas vezes na campanha.')
         return self
 
 
@@ -208,6 +242,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "campanha_id": int(item.beneficioprodutocampanha_id),
         "organizacao_id": int(item.organizacao_id), "loja_id": int(item.loja_id),
         "produto_id": int(item.produto_id), "tipo": item.tipo, "nmcampanha": item.nmcampanha,
+        "urlimagem": item.urlimagem,
         "cardapio_id": int(item.cardapio_id) if item.cardapio_id is not None else None,
         "produto_brinde_id": int(item.produto_brinde_id) if item.produto_brinde_id is not None else None,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
@@ -467,6 +502,115 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
     return resultado
 
 
+def _grupo_saida(db: Session, grupo: BeneficioProdutoGrupo) -> dict:
+    itens = db.query(BeneficioProdutoGrupoItem, Produto).join(
+        Produto, Produto.produto_id == BeneficioProdutoGrupoItem.produto_id
+    ).filter(BeneficioProdutoGrupoItem.grupo_id == grupo.grupo_id,
+             BeneficioProdutoGrupoItem.ativo.is_(True)).all()
+    return {'grupo_id': grupo.grupo_id, 'organizacao_id': grupo.organizacao_id,
+            'loja_id': grupo.loja_id, 'cardapio_id': grupo.cardapio_id, 'nome': grupo.nome,
+            'urlimagem': grupo.urlimagem, 'inicio': grupo.inicio, 'fim': grupo.fim,
+            'situacao': grupo.situacao,
+            'itens': [{'grupoitem_id': i.grupoitem_id, 'produto_id': i.produto_id,
+                       'nmproduto': p.nmproduto,
+                       'preco_promocional': float(i.preco_promocional) if i.preco_promocional is not None else None}
+                      for i, p in itens if p.sitproduto == 'ATIVO']}
+
+
+def _validar_grupo(db: Session, dados: GrupoIn, usuario: dict, grupo_atual: int | None = None):
+    validar_mutacao_loja(usuario, dados.organizacao_id, dados.loja_id)
+    loja = db.query(Loja).filter_by(loja_id=dados.loja_id, organizacao_id=dados.organizacao_id).with_for_update().first()
+    if not loja:
+        raise HTTPException(404, 'Estabelecimento não encontrado.')
+    ids = {i.produto_id for i in dados.itens}
+    if db.query(Produto).filter(Produto.produto_id.in_(ids), Produto.organizacao_id == dados.organizacao_id,
+                                Produto.sitproduto == 'ATIVO').count() != len(ids):
+        raise HTTPException(422, 'Um ou mais produtos não pertencem à empresa ou estão inativos.')
+    if dados.cardapio_id is not None:
+        vinculo = db.query(Cardapio).join(CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id).filter(
+            Cardapio.cardapio_id == dados.cardapio_id, Cardapio.organizacao_id == dados.organizacao_id,
+            CardapioLoja.loja_id == dados.loja_id, CardapioLoja.sitassociacao == 'ATIVA').first()
+        if not vinculo:
+            raise HTTPException(404, 'Cardápio não associado a esta loja.')
+    if dados.situacao == 'ATIVA':
+        q = db.query(BeneficioProdutoGrupoItem.produto_id).join(BeneficioProdutoGrupo).filter(
+            BeneficioProdutoGrupo.loja_id == dados.loja_id, BeneficioProdutoGrupo.situacao == 'ATIVA',
+            BeneficioProdutoGrupoItem.ativo.is_(True), BeneficioProdutoGrupoItem.produto_id.in_(ids),
+            or_(BeneficioProdutoGrupo.fim.is_(None), BeneficioProdutoGrupo.fim >= dados.inicio))
+        if dados.fim:
+            q = q.filter(BeneficioProdutoGrupo.inicio <= dados.fim)
+        if dados.cardapio_id is not None:
+            q = q.filter(or_(BeneficioProdutoGrupo.cardapio_id.is_(None), BeneficioProdutoGrupo.cardapio_id == dados.cardapio_id))
+        if grupo_atual is not None:
+            q = q.filter(BeneficioProdutoGrupo.grupo_id != grupo_atual)
+        if q.first():
+            raise HTTPException(409, 'Um produto já participa de outra campanha de grupo nesse período.')
+
+
+@router.get('/grupos/lojas/{loja_id}')
+def listar_grupos(loja_id: int, organizacao_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    validar_mutacao_loja(usuario, organizacao_id, loja_id)
+    return [_grupo_saida(db, g) for g in db.query(BeneficioProdutoGrupo).filter_by(loja_id=loja_id, organizacao_id=organizacao_id).order_by(BeneficioProdutoGrupo.grupo_id.desc()).all()]
+
+
+@router.get('/grupos/lojas/{loja_id}/ativas')
+def grupos_ativos(loja_id: int, cardapio_id: int | None = None, db: Session = Depends(get_db)):
+    agora = _agora()
+    grupos = db.query(BeneficioProdutoGrupo).filter(BeneficioProdutoGrupo.loja_id == loja_id,
+        BeneficioProdutoGrupo.situacao == 'ATIVA', BeneficioProdutoGrupo.inicio <= agora,
+        or_(BeneficioProdutoGrupo.fim.is_(None), BeneficioProdutoGrupo.fim >= agora),
+        or_(BeneficioProdutoGrupo.cardapio_id.is_(None), BeneficioProdutoGrupo.cardapio_id == cardapio_id)).all()
+    return [_grupo_saida(db, g) for g in grupos]
+
+
+@router.post('/grupos', status_code=201)
+def criar_grupo(dados: GrupoIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    _validar_grupo(db, dados, usuario)
+    grupo = BeneficioProdutoGrupo(**dados.model_dump(exclude={'itens'}))
+    db.add(grupo); db.flush()
+    for item in dados.itens:
+        db.add(BeneficioProdutoGrupoItem(grupo_id=grupo.grupo_id, **item.model_dump()))
+    db.commit(); db.refresh(grupo)
+    return _grupo_saida(db, grupo)
+
+
+@router.put('/grupos/{grupo_id}')
+def editar_grupo(grupo_id: int, dados: GrupoIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    grupo = db.query(BeneficioProdutoGrupo).filter_by(grupo_id=grupo_id, organizacao_id=dados.organizacao_id, loja_id=dados.loja_id).with_for_update().first()
+    if not grupo:
+        raise HTTPException(404, 'Campanha não encontrada.')
+    _validar_grupo(db, dados, usuario, grupo_id)
+    for key, value in dados.model_dump(exclude={'itens'}).items(): setattr(grupo, key, value)
+    antigos = {i.produto_id: i for i in db.query(BeneficioProdutoGrupoItem).filter_by(grupo_id=grupo_id).all()}
+    selecionados = {i.produto_id for i in dados.itens}
+    for item in antigos.values(): item.ativo = item.produto_id in selecionados
+    for entrada in dados.itens:
+        item = antigos.get(entrada.produto_id)
+        if item is None:
+            item = BeneficioProdutoGrupoItem(grupo_id=grupo_id, produto_id=entrada.produto_id)
+            db.add(item)
+        item.ativo = True; item.preco_promocional = entrada.preco_promocional
+    db.commit(); db.refresh(grupo)
+    return _grupo_saida(db, grupo)
+
+
+@router.patch('/grupos/{grupo_id}/situacao')
+def situacao_grupo(grupo_id: int, dados: SituacaoCampanhaIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    grupo = db.query(BeneficioProdutoGrupo).filter_by(grupo_id=grupo_id).with_for_update().first()
+    if not grupo:
+        raise HTTPException(404, 'Campanha não encontrada.')
+    validar_mutacao_loja(usuario, grupo.organizacao_id, grupo.loja_id)
+    if dados.situacao == 'ATIVA' and grupo.situacao != 'ATIVA':
+        itens = db.query(BeneficioProdutoGrupoItem).filter_by(grupo_id=grupo_id, ativo=True).all()
+        entrada = GrupoIn(organizacao_id=grupo.organizacao_id, loja_id=grupo.loja_id, cardapio_id=grupo.cardapio_id,
+            nome=grupo.nome, urlimagem=grupo.urlimagem, inicio=grupo.inicio, fim=grupo.fim, situacao='ATIVA',
+            itens=[GrupoItemIn(produto_id=i.produto_id, preco_promocional=i.preco_promocional) for i in itens])
+        _validar_grupo(db, entrada, usuario, grupo_id)
+    grupo.situacao = dados.situacao
+    db.commit(); db.refresh(grupo)
+    return _grupo_saida(db, grupo)
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def criar_campanha(dados: CampanhaIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     _validar_escopo(db, dados, usuario)
@@ -507,6 +651,8 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         valores.pop("validade_ticket_dias", None)
     if "mostrar_fim_cardapio" not in dados.model_fields_set:
         valores.pop("mostrar_fim_cardapio", None)
+    if "urlimagem" not in dados.model_fields_set:
+        valores.pop("urlimagem", None)
     if "consumo_inicio" not in dados.model_fields_set and "consumo_fim" not in dados.model_fields_set:
         valores.pop("consumo_inicio", None)
         valores.pop("consumo_fim", None)

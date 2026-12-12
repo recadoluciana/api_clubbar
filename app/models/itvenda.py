@@ -27,6 +27,7 @@ class ItVenda(Base):
     )
 
     grupo_compre_ganhe = Column(String(36), nullable=True, index=True)
+    grupoitem_id = Column(BigInteger, ForeignKey('beneficioprodutogrupoitem.grupoitem_id'), nullable=True, index=True)
     qtitvenda = Column(Integer, nullable=False, server_default="1")
     vrunititvenda = Column(Numeric(10, 2), nullable=False)
 

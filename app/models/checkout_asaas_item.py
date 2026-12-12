@@ -24,6 +24,7 @@ class CheckoutAsaasItem(Base):
     )
     beneficioprodutoresgate_id = Column(BigInteger, ForeignKey("beneficioprodutoresgate.beneficioprodutoresgate_id"), nullable=True, index=True)
     produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
+    grupoitem_id = Column(BigInteger, ForeignKey('beneficioprodutogrupoitem.grupoitem_id'), nullable=True, index=True)
     lote_id = Column(BigInteger, ForeignKey("eventolotesetor.lote_id"), nullable=True)
     idtipoproduto = Column(String(1), nullable=False, server_default="P")
     nmproduto = Column(String(150), nullable=False)

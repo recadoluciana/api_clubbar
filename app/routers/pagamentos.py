@@ -45,6 +45,9 @@ from app.core.config import APP_ENV, ASAAS_API_KEY, ASAAS_CLUBBAR_WALLET_ID, MER
 
 from app.services.carrinho_service import get_carrinho
 from app.services.precos_cardapio import preco_item_loja
+from app.services.campanhas_grupo import preco_grupo
+
+
 from app.services.cliente_service import get_cliente
 from app.services.localidade_entrega_service import resolver_localidade_entrega
 from app.services.venda_service import criar_ou_obter_venda_idempotente, gerar_token_qr
@@ -103,6 +106,11 @@ from app.routers import mercado_pago_cartoes_teste
 from app.utils.datetime_utils import iso_utc
 
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
+
+
+def _exigir_revisao_precos_campanha(carrinho):
+    if any(x.get('origem') == 'campanha_grupo' for x in (carrinho or {}).get('precos_atualizados', [])):
+        raise HTTPException(409, 'O preço da campanha mudou ou terminou. Volte ao carrinho e revise os valores antes de pagar.')
 
 
 def _exigir_valor_positivo(valor: float) -> None:
@@ -379,6 +387,7 @@ async def resgatar_cortesia_cliente(
             payload.loja_id,
             payload.usuario_id,
         )
+        _exigir_revisao_precos_campanha(carrinho)
         if not carrinho or not carrinho.get('itens'):
             raise HTTPException(status_code=400, detail='Carrinho vazio')
 
@@ -515,6 +524,7 @@ def _recalcular_itens_carrinho(
     itens: list[Dict[str, Any]],
     loja_id: int,
     organizacao_id: int,
+    *, validar_grupo: bool = True,
 ) -> tuple[list[Dict[str, Any]], float]:
     itens_recalculados = []
     total_geral = 0.0
@@ -607,6 +617,10 @@ def _recalcular_itens_carrinho(
                 detail=f"O produto '{produto.nmproduto}' não pertence a esta organização.",
             )
         vrunitario = round(float(it.get("vrprecoprod") or 0), 2)
+        if validar_grupo and it.get('grupoitem_id'):
+            cardapioitem = db.query(CardapioItem).filter_by(cardapioitem_id=it.get('cardapioitem_id'), produto_id=produto_id_int, sititem='ATIVO').first()
+            if not cardapioitem or Decimal(str(vrunitario)) != preco_grupo(db, int(it['grupoitem_id']), cardapioitem, loja_id, organizacao_id):
+                raise HTTPException(409, 'O preço da promoção mudou. Atualize seu carrinho antes de pagar.')
         descontoativo = False
         subtotal   = round(vrunitario * qt_prod, 2)
 
@@ -621,6 +635,7 @@ def _recalcular_itens_carrinho(
                 "cardapioitem_id": it.get("cardapioitem_id"),
                 "beneficio_resgate_id": it.get("beneficio_resgate_id"),
                 "campanha_id": it.get("campanha_id"),
+                "grupoitem_id": it.get("grupoitem_id"),
                 "produto_brinde_id": it.get("produto_brinde_id"),
                 "qtitenspacote": it.get("qtitenspacote"),
                 "vrpacote": it.get("vrpacote"),
@@ -715,6 +730,7 @@ def _salvar_snapshot_checkout(
             produto_id=int(item['produto_id']),
             cardapioitem_id=item.get('cardapioitem_id'),
             beneficioprodutocampanha_id=item.get('campanha_id'),
+            grupoitem_id=item.get('grupoitem_id'),
             produto_brinde_id=item.get('produto_brinde_id'),
             beneficioprodutoresgate_id=item.get('beneficio_resgate_id'),
             lote_id=item.get('lote_id'),
@@ -853,6 +869,7 @@ async def pagar_mercado_pago_cliente(
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
 
         carrinho = get_carrinho(db, payload.cliente_id, payload.loja_id, None)
+        _exigir_revisao_precos_campanha(carrinho)
         if not carrinho or not carrinho.get('itens'):
             raise HTTPException(400, 'Carrinho vazio')
         cliente = db.query(Cliente).filter(
@@ -1193,6 +1210,7 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
         carrinho = get_carrinho(
             db, payload.cliente_id, payload.loja_id, payload.usuario_id
         )
+        _exigir_revisao_precos_campanha(carrinho)
         if not carrinho:
             raise HTTPException(status_code=404, detail='Carrinho nao encontrado')
         itens = carrinho.get('itens') or []
@@ -1356,6 +1374,7 @@ async def criar_pedido_entrega(
         raise HTTPException(status_code=400, detail='Este estabelecimento não aceita delivery.')
 
     carrinho = get_carrinho(db, payload.cliente_id, payload.loja_id, None)
+    _exigir_revisao_precos_campanha(carrinho)
     if not carrinho or not carrinho.get('itens'):
         raise HTTPException(status_code=400, detail='Carrinho vazio')
 
@@ -1500,6 +1519,7 @@ async def pagar_asaas(
             payload.loja_id,
             payload.usuario_id,
         )
+        _exigir_revisao_precos_campanha(carrinho)
 
         if not carrinho:
             raise HTTPException(status_code=404, detail="Carrinho nÃ£o encontrado")

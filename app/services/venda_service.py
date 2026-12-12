@@ -316,6 +316,7 @@ def adicionar_itens_produto_venda(
                     cardapioitem_id=item.get("cardapioitem_id"),
                     beneficioprodutoresgate_id=item.get("beneficio_resgate_id"),
                     beneficioprodutocampanha_id=campanha_id,
+                    grupoitem_id=item.get('grupoitem_id'),
                     qtitvenda=1,
                     vrunititvenda=item.get("vrunitario", 0),
                     dsobsitvenda=item.get("dsobsitcar"),

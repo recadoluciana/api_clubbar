@@ -30,10 +30,12 @@ from app.services.carrinho_service import (
     limpar_carrinhos_abertos_cliente,
     limpar_itens_indisponiveis,
     revalidar_precos_carrinho,
+    pagamento_pendente_com_grupo,
 )
 from app.services.cortesia_produto_service import validar_cortesia_disponivel
 from app.services.precos_cardapio import preco_item_loja
 from app.services.escopo_campanha import validar_cardapio_da_campanha
+from app.services.campanhas_grupo import preco_grupo
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
@@ -44,6 +46,8 @@ def _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id):
     db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().first()
     pendente = db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho_id, situacao="RESERVADA").with_for_update().first()
     if pendente:
+        raise HTTPException(409, "Há um pagamento pendente. Aguarde sua confirmação ou cancelamento para alterar o carrinho.")
+    if pagamento_pendente_com_grupo(db, carrinho_id):
         raise HTTPException(409, "Há um pagamento pendente. Aguarde sua confirmação ou cancelamento para alterar o carrinho.")
 
 
@@ -83,6 +87,8 @@ def adicionar_item(payload: AddItemIn, db: Session = Depends(get_db), usuario: d
 
 def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: BeneficioProdutoResgate | None = None,
                     preco_confirmado: Decimal | None = None):
+    if payload.grupoitem_id is not None and (payload.campanha_id is not None or payload.beneficio_resgate_id is not None):
+        raise HTTPException(422, 'Não é possível acumular campanhas.')
     if payload.idtipoproduto == "P" and not payload.produto_id:
         raise HTTPException(status_code=400, detail="produto_id obrigatório")
 
@@ -183,7 +189,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         campanha_id_final = None
         produto_brinde_id_final = None
         aplicacao_automatica = False
-        if (payload.beneficio_resgate_id is None and payload.campanha_id is None
+        if (payload.beneficio_resgate_id is None and payload.campanha_id is None and payload.grupoitem_id is None
                 and not payload.ignorar_beneficio_automatico):
             resultado = (db.query(BeneficioProdutoResgate)
                 .join(BeneficioProdutoCampanha, BeneficioProdutoCampanha.beneficioprodutocampanha_id == BeneficioProdutoResgate.campanha_id)
@@ -308,6 +314,9 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             campanha_id_final = int(
                 campanha_promocional.beneficioprodutocampanha_id
             )
+        if payload.grupoitem_id is not None:
+            vrunitario_final = preco_grupo(db, payload.grupoitem_id, item_cardapio, payload.loja_id, payload.organizacao_id)
+            preco_antes_promocao = Decimal(str(preco_loja))
         if vrunitario_final <= 0:
             if int(payload.qt) != 1:
                 raise HTTPException(
@@ -369,9 +378,10 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             beneficioprodutoresgate_id=(beneficio_resgate_id_final if not aplicacao_automatica or indice == 0 else None),
             beneficioprodutocampanha_id=campanha_id_final,
             produto_brinde_id=produto_brinde_id_final,
-            preco_normal=payload.preco_normal and campanha_id_final is None and beneficio_resgate_id_final is None,
+            grupoitem_id=payload.grupoitem_id,
+            preco_normal=(payload.preco_normal or payload.grupoitem_id is not None) and campanha_id_final is None and beneficio_resgate_id_final is None,
             vrunitario=(vrunitario_final if not aplicacao_automatica or indice == 0 else preco_antes_promocao),
-            vrpreco_original=(preco_base_roleta if beneficio_resgate_id_final and (not aplicacao_automatica or indice == 0) else preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao if campanha_id_final else None),
+            vrpreco_original=(preco_base_roleta if beneficio_resgate_id_final and (not aplicacao_automatica or indice == 0) else preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao if campanha_id_final or payload.grupoitem_id else None),
             qtitcarrinho=1,
             dsobsitcar=(payload.obs or "").strip() or None,
             lote_id=lote_id_final,
@@ -543,6 +553,7 @@ def obter_itens_carrinho(
             ItCarrinho.produto_id,
             ItCarrinho.cardapioitem_id,
             ItCarrinho.beneficioprodutocampanha_id,
+            ItCarrinho.grupoitem_id,
             ItCarrinho.produto_brinde_id,
             ItCarrinho.beneficioprodutoresgate_id,
             ItCarrinho.vrpreco_original,
@@ -615,6 +626,7 @@ def obter_itens_carrinho(
                 "produto_id": i.produto_id,
                 "cardapioitem_id": i.cardapioitem_id,
                 "campanha_id": campanha_id,
+                "grupoitem_id": i.grupoitem_id,
                 "produto_brinde_id": i.produto_brinde_id,
                 "nmproduto_brinde": brindes.get(int(i.produto_brinde_id)) if i.produto_brinde_id else None,
                 "beneficio_resgate_id": i.beneficioprodutoresgate_id,
@@ -659,6 +671,7 @@ def remover_uma_unidade(
     observacao: str = Query(""),
     cardapioitem_id: int | None = Query(None),
     campanha_id: int | None = Query(None),
+    grupoitem_id: int | None = Query(None),
     beneficio_resgate_id: int | None = Query(None),
     produto_brinde_id: int | None = Query(None),
     db: Session = Depends(get_db),
@@ -683,6 +696,7 @@ def remover_uma_unidade(
         else "AND beneficioprodutoresgate_id IS NULL"
     )
     filtro_brinde = "AND produto_brinde_id = :produto_brinde_id" if produto_brinde_id is not None else ""
+    filtro_grupo = 'AND grupoitem_id = :grupoitem_id' if grupoitem_id is not None else 'AND grupoitem_id IS NULL'
     res = db.execute(
         text(f"""
             DELETE FROM itcarrinho
@@ -693,6 +707,7 @@ def remover_uma_unidade(
               {filtro_campanha}
               {filtro_beneficio}
               {filtro_brinde}
+              {filtro_grupo}
             ORDER BY dtcriacao DESC, itcarrinho_id DESC
             LIMIT 1
         """),
@@ -702,6 +717,7 @@ def remover_uma_unidade(
             "observacao": observacao,
             "cardapioitem_id": cardapioitem_id,
             "campanha_id": campanha_id,
+            "grupoitem_id": grupoitem_id,
             "beneficio_resgate_id": beneficio_resgate_id,
             "produto_brinde_id": produto_brinde_id,
         },
@@ -750,6 +766,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 vrunitario,
                 lote_id,
                 beneficioprodutocampanha_id,
+                grupoitem_id,
                 produto_brinde_id,
                 vrpreco_original,
                 preco_normal,
@@ -763,6 +780,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 vrunitario,
                 lote_id,
                 beneficioprodutocampanha_id,
+                grupoitem_id,
                 produto_brinde_id,
                 vrpreco_original,
                 preco_normal,
