@@ -1327,6 +1327,19 @@ def atualizar_evento(
             deslocar_programacao_atracoes(programacoes, deslocamento_atracoes)
 
         if dtfimevento is not None:
+            from app.models.cardapio import Cardapio
+            if novo_fim is None and (
+                db.query(Cardapio.cardapio_id).filter(Cardapio.evento_id == evento.evento_id).first()
+                or db.query(ItVenda.itvenda_id).filter(ItVenda.evento_produto_id == evento.evento_id).first()
+            ):
+                raise HTTPException(422, 'Informe o término do evento: há cardápio ou fichas vinculados.')
+            if novo_fim is not None and novo_fim != evento.dtfimevento:
+                db.query(ItVenda).filter(
+                    ItVenda.evento_produto_id == evento.evento_id,
+                    ItVenda.tipoitem == 'PRODUTO', ItVenda.identregaitvenda == 'NAO',
+                    ItVenda.sititvenda == 'ATIVO',
+                    or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > datetime.now(ZoneInfo('America/Sao_Paulo')).replace(tzinfo=None)),
+                ).update({ItVenda.dtexpiraevento: novo_fim}, synchronize_session=False)
             evento.dtfimevento = novo_fim
 
         if nmlocalevento is not None:

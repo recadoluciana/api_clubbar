@@ -1293,6 +1293,8 @@ CREATE TABLE itvenda (
   idcontrolebar         ENUM('PENDENTE','EM_PRODUCAO','ENTREGUE') NOT NULL DEFAULT 'PENDENTE',
   nrmesa                VARCHAR(50) NULL,
   dtexpiraitvenda       DATE NULL,
+  dtexpiraevento        DATETIME NULL,
+  evento_produto_id     BIGINT NULL,
   userentregaitvenda    BIGINT NULL,
   nmuserentregaitvenda  VARCHAR(100) NULL,
   dsobsitvenda          VARCHAR(255) NULL,
@@ -1599,6 +1601,8 @@ CREATE TABLE evento (
 
 ALTER TABLE cardapio ADD UNIQUE KEY uk_cardapio_evento (evento_id),
   ADD CONSTRAINT fk_cardapio_evento FOREIGN KEY (evento_id) REFERENCES evento(evento_id) ON DELETE RESTRICT;
+ALTER TABLE itvenda ADD INDEX idx_itvenda_evento_produto (evento_produto_id),
+  ADD CONSTRAINT fk_itvenda_evento_produto FOREIGN KEY (evento_produto_id) REFERENCES evento(evento_id) ON DELETE RESTRICT;
 
 CREATE TABLE eventodescricao (
   evento_id                 BIGINT PRIMARY KEY,

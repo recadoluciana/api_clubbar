@@ -14,6 +14,7 @@ from app.models.pagvenda import PagVenda
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
 from app.utils.datetime_utils import FUSO_BRASIL
 from app.services.escopo_campanha import validar_cardapio_da_campanha
+from app.services.validade_evento_produto import evento_do_item
 
 import uuid
 
@@ -226,7 +227,10 @@ def adicionar_itens_produto_venda(
         campanha_condicao = campanha_premio if premio_id is not None else campanha
         if campanha_condicao:
             validar_cardapio_da_campanha(db, campanha_condicao, item.get('cardapioitem_id'))
+        evento_produto_id, fim_evento = evento_do_item(db, item.get('cardapioitem_id'))
         horario_consumo = {
+            "evento_produto_id": evento_produto_id,
+            "dtexpiraevento": fim_evento,
             "consumo_inicio": campanha_condicao.consumo_inicio if campanha_condicao else None,
             "consumo_fim": campanha_condicao.consumo_fim if campanha_condicao else None,
             "consumo_dias": campanha_condicao.consumo_dias if campanha_condicao else None,

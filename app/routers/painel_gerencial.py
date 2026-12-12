@@ -233,6 +233,7 @@ def _resumo_operacao_produtos(
             ItVenda.vrtaxaitvenda,
             ItVenda.identregaitvenda,
             ItVenda.dtexpiraitvenda,
+            ItVenda.dtexpiraevento,
         )
         .join(Venda, Venda.venda_id == ItVenda.venda_id)
         .filter(
@@ -262,7 +263,7 @@ def _resumo_operacao_produtos(
         )
         if linha.identregaitvenda == "SIM":
             entregues += quantidade
-        elif linha.dtexpiraitvenda is not None and linha.dtexpiraitvenda < hoje:
+        elif (linha.dtexpiraitvenda is not None and linha.dtexpiraitvenda < hoje) or (getattr(linha, 'dtexpiraevento', None) is not None and linha.dtexpiraevento <= _horario_brasilia_naive(agora)):
             expirados += quantidade
         else:
             pendentes += quantidade

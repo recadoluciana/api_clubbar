@@ -51,6 +51,8 @@ class ItVenda(Base):
     dtcriacao = Column(DateTime, nullable=False, server_default=func.current_timestamp())
 
     dtexpiraitvenda = Column(Date, nullable=True)
+    dtexpiraevento = Column(DateTime, nullable=True)
+    evento_produto_id = Column(BigInteger, ForeignKey("evento.evento_id", ondelete="RESTRICT"), nullable=True)
     consumo_inicio = Column(Time, nullable=True)
     consumo_fim = Column(Time, nullable=True)
     consumo_dias = Column(String(13), nullable=True)

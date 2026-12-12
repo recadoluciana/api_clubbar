@@ -35,6 +35,7 @@ from app.models.cliente import Cliente
 from app.services.titular_financeiro_service import sincronizar_integracao_asaas_da_loja
 from app.services.email_service import enviar_notificacao_cancelamento_parceria_suporte
 from app.utils.documento import validar_documento_acesso
+from app.utils.datetime_utils import FUSO_BRASIL
 
 router = APIRouter(prefix="/lojas", tags=["Lojas"])
 
@@ -66,6 +67,7 @@ def _pendencias_cancelamento(db: Session, loja_id: int) -> list[dict]:
             item.tipoitem == 'PRODUTO'
             and item.identregaitvenda != 'SIM'
             and (item.dtexpiraitvenda is None or item.dtexpiraitvenda >= hoje)
+            and (getattr(item, 'dtexpiraevento', None) is None or item.dtexpiraevento > datetime.now(FUSO_BRASIL).replace(tzinfo=None))
         )
         ingresso_pendente = (
             item.tipoitem == 'INGRESSO'

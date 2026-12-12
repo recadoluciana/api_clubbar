@@ -351,6 +351,7 @@ def _tem_cortesia_pendente(db: Session, *, cliente_id: int, produto_id: int, cam
             ItVenda.identregaitvenda == "NAO",
             ItVenda.vrunititvenda <= 0,
             (ItVenda.dtexpiraitvenda.is_(None) | (ItVenda.dtexpiraitvenda >= hoje)),
+            (ItVenda.dtexpiraevento.is_(None) | (ItVenda.dtexpiraevento > _agora())),
         )
     )
     if campanha_id is not None:
@@ -794,7 +795,9 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
     db.add(carrinho); db.flush()
     venda = Venda(loja_id=campanha.loja_id, organizacao_id=campanha.organizacao_id, cliente_id=dados.cliente_id, carrinho_id=carrinho.carrinho_id, tipovenda="PRODUTO", dsplataforma="OUTROS", sitvenda="PENDENTE", totalvenda=0)
     db.add(venda); db.flush()
-    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira, consumo_inicio=campanha.consumo_inicio, consumo_fim=campanha.consumo_fim, consumo_dias=campanha.consumo_dias))
+    from app.services.validade_evento_produto import evento_do_item
+    evento_produto_id, fim_evento = evento_do_item(db, dados.cardapioitem_id)
+    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, cardapioitem_id=dados.cardapioitem_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira, evento_produto_id=evento_produto_id, dtexpiraevento=fim_evento, consumo_inicio=campanha.consumo_inicio, consumo_fim=campanha.consumo_fim, consumo_dias=campanha.consumo_dias))
     # Cortesia não depende de gateway: é uma cobrança interna, já quitada e
     # de valor zero. Assim ela aparece corretamente na carteira e pode ser
     # cancelada sem consultar Asaas ou Mercado Pago.
