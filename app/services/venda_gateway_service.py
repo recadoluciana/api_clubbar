@@ -213,6 +213,7 @@ async def criar_venda_paga_por_carrinho_gateway(
         itens,
         carrinho_db.loja_id,
         carrinho_db.organizacao_id,
+        validar_grupo=False,
     )
     valor_pago = Decimal(str(pagamento.get('value') or 0)).quantize(
         Decimal('0.01')
@@ -512,6 +513,7 @@ async def criar_venda_paga_por_checkout_snapshot(
                 "cardapioitem_id": getattr(item, "cardapioitem_id", None),
                 "beneficio_resgate_id": getattr(item, "beneficioprodutoresgate_id", None),
                 "campanha_id": getattr(item, "beneficioprodutocampanha_id", None),
+                "grupoitem_id": getattr(item, "grupoitem_id", None),
                 "produto_brinde_id": getattr(item, "produto_brinde_id", None),
                 "beneficio_resgate_id": getattr(item, "beneficioprodutoresgate_id", None),
                 "qtitcarrinho": item.quantidade,

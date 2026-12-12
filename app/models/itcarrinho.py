@@ -22,6 +22,7 @@ class ItCarrinho(Base):
         index=True,
     )
     produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
+    grupoitem_id = Column(BigInteger, ForeignKey('beneficioprodutogrupoitem.grupoitem_id'), nullable=True, index=True)
     vrpreco_original = Column(Numeric(10, 2), nullable=True)
     preco_normal = Column(Boolean, nullable=False, server_default='0')
     vrunitario = Column(Numeric(10, 2), nullable=False)

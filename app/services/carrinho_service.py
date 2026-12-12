@@ -15,8 +15,11 @@ from app.models.cardapio import (
 )
 from app.models.beneficio_produto import BeneficioProdutoCampanha
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
+from app.models.checkout_asaas import CheckoutAsaas
+from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.services.taxa_service import calcular_taxa_ingresso_unitaria
 from app.services.precos_cardapio import preco_item_loja
+from app.services.campanhas_grupo import preco_grupo
 from decimal import Decimal
 from app.utils.datetime_utils import FUSO_BRASIL
 
@@ -34,9 +37,21 @@ def _preco_final(base, tipo, desconto, inicio, fim, agora):
     return valor.quantize(Decimal("0.01"))
 
 
+def pagamento_pendente_com_grupo(db: Session, carrinho_id: int) -> bool:
+    if not db.query(ItCarrinho.itcarrinho_id).filter(ItCarrinho.carrinho_id == carrinho_id, ItCarrinho.grupoitem_id.isnot(None)).first():
+        return False
+    for modelo, estados in ((CheckoutAsaas, ('CREATING', 'CREATING_PIX', 'PENDING', 'ACTIVE', 'APPROVED')),
+                            (CheckoutMercadoPago, ('CREATING', 'PENDING', 'IN_PROCESS', 'ACTIVE', 'APPROVED'))):
+        if db.query(modelo).filter(modelo.carrinho_id == carrinho_id, modelo.venda_id.is_(None), modelo.status.in_(estados)).first():
+            return True
+    return False
+
+
 def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
     """Atualiza snapshots vencidos sem retirar itens quando o cardápio muda."""
     if db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho.carrinho_id, situacao="RESERVADA").first():
+        return []
+    if pagamento_pendente_com_grupo(db, carrinho.carrinho_id):
         return []
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
     itens = db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho.carrinho_id).all()
@@ -123,6 +138,15 @@ def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
             item_atual.dtfimdesconto,
             agora,
         )
+        era_grupo = bool(getattr(item, 'grupoitem_id', None))
+        if era_grupo:
+            try:
+                novo = preco_grupo(db, item.grupoitem_id, item_atual, carrinho.loja_id, carrinho.organizacao_id)
+            except HTTPException:
+                # Oferta encerrada ou retirada: volta ao preço do cardápio e
+                # informa a mudança ao cliente antes de prosseguir ao pagamento.
+                item.grupoitem_id = None
+                item.vrpreco_original = None
         anterior = Decimal(str(item.vrunitario or 0)).quantize(Decimal("0.01"))
         item.vrunitario = novo
         if item_atual:
@@ -133,12 +157,14 @@ def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
                 "nmproduto": produto.nmproduto,
                 "preco_anterior": float(anterior),
                 "preco_atual": float(novo),
+                "origem": 'campanha_grupo' if era_grupo else 'cardapio',
             })
     if itens:
         db.flush()
     unicas = {}
     for alteracao in alteracoes:
-        unicas[alteracao["produto_id"]] = alteracao
+        chave = (alteracao['produto_id'], alteracao['origem'])
+        unicas[chave] = alteracao
     return list(unicas.values())
 
 
@@ -193,7 +219,7 @@ def get_carrinho(
     if not carrinho_selec:
         raise HTTPException(status_code=404, detail="Carrinho não encontrado (ABERTO)")
 
-    revalidar_precos_carrinho(db, carrinho_selec)
+    alteracoes_preco = revalidar_precos_carrinho(db, carrinho_selec)
     db.commit()
 
     # 2) busca itens do carrinho
@@ -280,11 +306,12 @@ def get_carrinho(
         cardapioitem_id = getattr(it, "cardapioitem_id", None)
         beneficio_resgate_id = getattr(it, "beneficioprodutoresgate_id", None)
         campanha_id = getattr(it, "beneficioprodutocampanha_id", None)
+        grupoitem_id = getattr(it, 'grupoitem_id', None)
         produto_brinde_id = getattr(it, "produto_brinde_id", None)
         campanha = campanhas.get(int(campanha_id)) if campanha_id else None
         chave = (
             int(it.produto_id), cardapioitem_id, observacao, vrprecoprod,
-            beneficio_resgate_id, campanha_id, produto_brinde_id,
+            beneficio_resgate_id, campanha_id, produto_brinde_id, grupoitem_id,
         )
         if chave not in itens_agrupados:
             itens_agrupados[chave] = {
@@ -293,6 +320,7 @@ def get_carrinho(
                 "cardapioitem_id": cardapioitem_id,
                 "beneficio_resgate_id": beneficio_resgate_id,
                 "campanha_id": campanha_id,
+                "grupoitem_id": grupoitem_id,
                 "produto_brinde_id": produto_brinde_id,
                 "qtitenspacote": int(campanha.qtitenspacote)
                 if campanha and campanha.qtitenspacote is not None else None,
@@ -326,5 +354,6 @@ def get_carrinho(
         "usuario_id": carrinho_selec.usuario_id,
         "qt_total": qt_total,
         "total": total,
+        "precos_atualizados": alteracoes_preco,
         "itens": itens_out,
     }

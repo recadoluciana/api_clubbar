@@ -15,6 +15,7 @@ class AddItemIn(BaseModel):
     ignorar_beneficio_automatico: bool = False
     preco_normal: bool = False
     campanha_id: Optional[int] = None
+    grupoitem_id: Optional[int] = Field(default=None, gt=0)
     lote_id: Optional[int] = None
 
     qt: int = Field(ge=1, le=999, default=1)

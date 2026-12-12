@@ -1,7 +1,31 @@
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Time, true
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Time, UniqueConstraint, true
 from sqlalchemy.sql import func
 
 from app.database import Base
+
+
+class BeneficioProdutoGrupo(Base):
+    __tablename__ = 'beneficioprodutogrupo'
+    grupo_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    organizacao_id = Column(BigInteger, ForeignKey('organizacao.organizacao_id'), nullable=False, index=True)
+    loja_id = Column(BigInteger, ForeignKey('loja.loja_id'), nullable=False, index=True)
+    cardapio_id = Column(BigInteger, ForeignKey('cardapio.cardapio_id'), nullable=True)
+    nome = Column(String(120), nullable=False)
+    urlimagem = Column(String(255), nullable=True)
+    inicio = Column(DateTime, nullable=False)
+    fim = Column(DateTime, nullable=True)
+    situacao = Column(String(20), nullable=False, default='ATIVA')
+    dtcriacao = Column(DateTime, nullable=False, server_default=func.current_timestamp())
+
+
+class BeneficioProdutoGrupoItem(Base):
+    __tablename__ = 'beneficioprodutogrupoitem'
+    grupoitem_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    grupo_id = Column(BigInteger, ForeignKey('beneficioprodutogrupo.grupo_id', ondelete='CASCADE'), nullable=False, index=True)
+    produto_id = Column(BigInteger, ForeignKey('produto.produto_id'), nullable=False, index=True)
+    preco_promocional = Column(Numeric(10, 2), nullable=True)
+    ativo = Column(Boolean, nullable=False, server_default=true())
+    __table_args__ = (UniqueConstraint('grupo_id', 'produto_id', name='uk_beneficio_grupo_produto'),)
 
 
 class BeneficioProdutoCampanha(Base):
@@ -13,6 +37,7 @@ class BeneficioProdutoCampanha(Base):
     loja_id = Column(BigInteger, ForeignKey("loja.loja_id"), nullable=False, index=True)
     produto_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=False, index=True)
     produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
+    urlimagem = Column(String(255), nullable=True)
     cardapio_id = Column(BigInteger, ForeignKey("cardapio.cardapio_id"), nullable=True, index=True)
     tipo = Column(String(20), nullable=False)  # CORTESIA | PERCENTUAL | PACOTE | ROLETA | COMPRE_GANHE
     nmcampanha = Column(String(120), nullable=False)
