@@ -21,6 +21,7 @@ class Cardapio(Base):
 
     cardapio_id = Column(BigInteger, primary_key=True, autoincrement=True)
     organizacao_id = Column(BigInteger, nullable=False, index=True)
+    evento_id = Column(BigInteger, ForeignKey("evento.evento_id", ondelete="RESTRICT"), nullable=True, unique=True)
     # O cardápio é um catálogo da empresa. A disponibilidade em cada loja é
     # registrada em CardapioLoja, para que um único catálogo possa ser
     # compartilhado sem copiar preços, promoções ou itens.

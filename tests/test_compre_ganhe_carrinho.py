@@ -1,7 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import BigInteger, create_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
@@ -15,9 +16,11 @@ from app.models.itvenda import ItVenda
 from app.models.produto import Produto
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.venda import Venda
+from app.models.evento import Evento
 from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
 from app.services.venda_service import adicionar_itens_produto_venda
+from app.utils.datetime_utils import FUSO_BRASIL
 
 @compiles(BigInteger, 'sqlite')
 def _bigint(_type, _compiler, **_kwargs):
@@ -27,7 +30,7 @@ def _bigint(_type, _compiler, **_kwargs):
 @pytest.mark.parametrize('preco_especifico', [None, 12])
 def test_carrinho_agrupa_promocao_e_venda_gera_fichas_pareadas(brinde, preco_especifico):
     engine = create_engine('sqlite://')
-    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
+    for modelo in (Evento, Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
                    Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
@@ -64,4 +67,29 @@ def test_carrinho_agrupa_promocao_e_venda_gera_fichas_pareadas(brinde, preco_esp
             par = [i for i in fichas if i.grupo_compre_ganhe == grupo]
             assert sorted(float(i.vrunititvenda) for i in par) == [0, preco_especifico or 10]
             assert sorted(i.produto_id for i in par) == sorted([3, brinde])
+    engine.dispose()
+
+
+def test_nao_adiciona_produto_de_evento_apos_termino():
+    engine = create_engine('sqlite://')
+    for modelo in (Evento, Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
+                   Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
+        modelo.__table__.create(engine)
+    with Session(engine, autoflush=False) as db:
+        agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
+        evento = Evento(evento_id=20, organizacao_id=1, loja_id=2, agendamensal_id=1, eventomodelo_id=1,
+            nmtituloevento='Evento', dtinicioevento=agora - timedelta(hours=1), dtfimevento=agora + timedelta(hours=1), statusevento='ATIVO')
+        db.add_all([evento, Produto(produto_id=3, organizacao_id=1, nmproduto='Bebida'),
+            Cardapio(cardapio_id=8, organizacao_id=1, nmcardapio='Evento', evento_id=20),
+            CardapioLoja(loja_id=2, cardapio_id=8),
+            CardapioVersao(cardapioversao_id=9, cardapio_id=8, nrversao=1, statusversao='PUBLICADA'),
+            CardapioItem(cardapioitem_id=10, cardapioversao_id=9, cardapioversaocategoria_id=7, produto_id=3, vrpreco=10)])
+        db.commit()
+        pedido = AddItemIn(cliente_id=5, organizacao_id=1, loja_id=2, produto_id=3, cardapioitem_id=10, qt=1, idtipoproduto='P')
+        _adicionar_item(pedido, db)
+        evento.dtfimevento = agora - timedelta(seconds=1)
+        db.commit()
+        with pytest.raises(HTTPException) as erro:
+            _adicionar_item(pedido, db)
+        assert erro.value.status_code == 409
     engine.dispose()

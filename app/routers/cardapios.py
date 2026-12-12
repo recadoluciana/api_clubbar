@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, model_validator
 from typing import Annotated, Literal
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.permissoes_loja import validar_gerenciamento_organizacao, validar_mutacao_loja
@@ -21,6 +22,7 @@ from app.models.cardapio import (
     CardapioVersao, CardapioVersaoCategoria, CardapioVersaoPrecoLoja,
 )
 from app.models.categoria import Categoria
+from app.models.evento import Evento
 from app.models.loja import Loja
 from app.models.produto import Produto
 from app.models.unidade_medida import UnidadeMedida
@@ -92,6 +94,10 @@ class CardapioIn(BaseModel):
 
 class CardapioAtualizarIn(BaseModel):
     nmcardapio: str = Field(min_length=2, max_length=120)
+
+
+class VinculoEventoIn(BaseModel):
+    evento_id: int | None = Field(default=None, gt=0)
 
 
 class ProdutoOrganizacaoIn(BaseModel):
@@ -357,6 +363,7 @@ def _versao_possui_alteracoes(
 
 
 def _saida_cardapio(db: Session, item: Cardapio, associacao: CardapioLoja | None = None) -> dict:
+    evento = db.get(Evento, item.evento_id) if item.evento_id else None
     versoes = db.query(CardapioVersao).filter(CardapioVersao.cardapio_id == item.cardapio_id).order_by(CardapioVersao.nrversao.desc()).all()
     programacoes = db.query(CardapioProgramacao).filter(
         (CardapioProgramacao.cardapioloja_id == associacao.cardapioloja_id)
@@ -365,6 +372,9 @@ def _saida_cardapio(db: Session, item: Cardapio, associacao: CardapioLoja | None
     ).order_by(CardapioProgramacao.dtinicio.asc(), CardapioProgramacao.hrinicio.asc()).all()
     saida = {
         "cardapio_id": item.cardapio_id, "organizacao_id": item.organizacao_id,
+        "evento_id": item.evento_id,
+        "evento_nome": evento.nmtituloevento if evento else None,
+        "evento_loja_id": evento.loja_id if evento else None,
         "loja_id": associacao.loja_id if associacao else None,
         "cardapioloja_id": associacao.cardapioloja_id if associacao else None,
         "nmcardapio": item.nmcardapio,
@@ -588,6 +598,13 @@ def listar_cardapios_empresa(organizacao_id: int, payload=Depends(get_usuario_lo
     return resultado
 
 
+@router.get("/organizacoes/{organizacao_id}/eventos-para-cardapio")
+def eventos_para_cardapio(organizacao_id: int, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
+    _validar_organizacao_do_produto(organizacao_id, payload)
+    eventos = db.query(Evento).filter(Evento.organizacao_id == organizacao_id, Evento.dtfimevento.isnot(None), Evento.dtfimevento > _agora_brasilia(), Evento.statusevento.in_(['ATIVO', 'RASCUNHO'])).order_by(Evento.dtinicioevento).all()
+    return [{"evento_id": e.evento_id, "loja_id": e.loja_id, "nome": e.nmtituloevento, "inicio": e.dtinicioevento, "fim": e.dtfimevento} for e in eventos]
+
+
 @router.post("/organizacoes/{organizacao_id}/cardapios", status_code=201)
 def criar_cardapio_empresa(organizacao_id: int, dados: CardapioIn, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
     _validar_organizacao_do_produto(organizacao_id, payload)
@@ -623,6 +640,35 @@ def atualizar_cardapio(cardapio_id: int, dados: CardapioAtualizarIn, payload=Dep
         raise HTTPException(409, "Já existe outro cardápio com esse nome na empresa.")
     cardapio.nmcardapio = nome
     db.commit()
+    db.refresh(cardapio)
+    return _saida_cardapio(db, cardapio)
+
+
+@router.put("/cardapios/{cardapio_id}/evento")
+def vincular_evento_cardapio(cardapio_id: int, dados: VinculoEventoIn, payload=Depends(get_usuario_logado), db: Session=Depends(get_db)):
+    cardapio = _cardapio(db, cardapio_id, payload)
+    if dados.evento_id is not None:
+        evento = db.query(Evento).filter(Evento.evento_id == dados.evento_id, Evento.organizacao_id == cardapio.organizacao_id).first()
+        if not evento:
+            raise HTTPException(404, "Evento não encontrado nesta organização.")
+        if evento.dtfimevento is None:
+            raise HTTPException(422, "Defina a data e o horário de término do evento antes de vinculá-lo.")
+        if db.query(CardapioLoja).filter(CardapioLoja.cardapio_id == cardapio_id, CardapioLoja.sitassociacao == 'ATIVA', CardapioLoja.loja_id != evento.loja_id).first():
+            raise HTTPException(409, "O cardápio está associado a outra loja. Mantenha somente a loja do evento.")
+        outro = db.query(Cardapio).filter(Cardapio.evento_id == evento.evento_id, Cardapio.cardapio_id != cardapio_id).first()
+        if outro:
+            raise HTTPException(409, "Este evento já possui um cardápio vinculado.")
+    elif cardapio.evento_id is not None and cardapio.tipocardapio == 'PRINCIPAL':
+        lojas = db.query(CardapioLoja.loja_id).filter(CardapioLoja.cardapio_id == cardapio_id, CardapioLoja.sitassociacao == 'ATIVA').all()
+        ids = [row[0] for row in lojas]
+        if ids and db.query(CardapioLoja).join(Cardapio, Cardapio.cardapio_id == CardapioLoja.cardapio_id).filter(CardapioLoja.loja_id.in_(ids), CardapioLoja.sitassociacao == 'ATIVA', Cardapio.tipocardapio == 'PRINCIPAL', Cardapio.evento_id.is_(None), Cardapio.cardapio_id != cardapio_id).first():
+            raise HTTPException(409, "A loja já possui um cardápio principal. Desassocie esta loja antes de remover o vínculo.")
+    cardapio.evento_id = dados.evento_id
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Não foi possível vincular o evento; ele já pode estar associado a outro cardápio.")
     db.refresh(cardapio)
     return _saida_cardapio(db, cardapio)
 
@@ -938,13 +984,18 @@ def associar(loja_id: int, dados: AssociarCardapioIn, payload=Depends(get_usuari
     ).first()
     if not cardapio:
         raise HTTPException(404, "Cardápio não encontrado na organização.")
-    if cardapio.tipocardapio == "PRINCIPAL":
+    if cardapio.evento_id is not None:
+        evento = db.get(Evento, cardapio.evento_id)
+        if not evento or evento.loja_id != loja_id:
+            raise HTTPException(409, "Associe o cardápio somente à loja do evento.")
+    if cardapio.tipocardapio == "PRINCIPAL" and cardapio.evento_id is None:
         principal = db.query(CardapioLoja, Cardapio).join(
             Cardapio, Cardapio.cardapio_id == CardapioLoja.cardapio_id,
         ).filter(
             CardapioLoja.loja_id == loja.loja_id,
             CardapioLoja.sitassociacao == "ATIVA",
             Cardapio.tipocardapio == "PRINCIPAL",
+            Cardapio.evento_id.is_(None),
             Cardapio.cardapio_id != cardapio.cardapio_id,
         ).first()
         if principal:
@@ -1230,7 +1281,7 @@ def publicar(versao_id: int, dados: PublicarIn, payload=Depends(get_usuario_loga
         raise HTTPException(409, "Faça uma alteração antes de publicar o cardápio.")
     if not db.query(CardapioItem).filter(CardapioItem.cardapioversao_id == versao_id, CardapioItem.sititem == "ATIVO").first():
         raise HTTPException(422, "Inclua pelo menos um produto antes de publicar.")
-    if cardapio.tipocardapio == "ESPECIAL":
+    if cardapio.tipocardapio == "ESPECIAL" and cardapio.evento_id is None:
         sem_programacao = [
             associacao for associacao in associacoes
             if not db.query(CardapioProgramacao).filter(
@@ -1314,22 +1365,27 @@ def _programacao_valida(item: CardapioProgramacao, agora: datetime) -> bool:
 
 
 @router.get("/lojas/{loja_id}/cardapio-publicado")
-def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False):
+def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False, evento_id: int | None = None):
     _loja(db, loja_id)
     agora = _agora_brasilia()
+    if evento_id is not None:
+        evento = db.query(Evento).filter(Evento.evento_id == evento_id, Evento.loja_id == loja_id, Evento.statusevento == 'ATIVO').first()
+        if not evento or evento.dtfimevento is None or agora >= evento.dtfimevento:
+            raise HTTPException(404, "O cardápio deste evento não está disponível.")
     cardapios = db.query(CardapioLoja, Cardapio).join(
         Cardapio, Cardapio.cardapio_id == CardapioLoja.cardapio_id,
     ).filter(
         CardapioLoja.loja_id == loja_id,
         CardapioLoja.sitassociacao == "ATIVA",
         Cardapio.sitcardapio == "ATIVO",
+        Cardapio.evento_id == evento_id if evento_id is not None else Cardapio.evento_id.is_(None),
     ).order_by(Cardapio.cardapio_id).all()
     candidatos = []
     for associacao, cardapio in cardapios:
         programacoes = db.query(CardapioProgramacao).filter(
             CardapioProgramacao.cardapioloja_id == associacao.cardapioloja_id,
         ).all()
-        if cardapio.tipocardapio != "PRINCIPAL" and not any(_programacao_valida(p, agora) for p in programacoes):
+        if evento_id is None and cardapio.tipocardapio != "PRINCIPAL" and not any(_programacao_valida(p, agora) for p in programacoes):
             continue
         versao = db.query(CardapioVersao).filter(CardapioVersao.cardapio_id == cardapio.cardapio_id, CardapioVersao.statusversao.in_(["PUBLICADA", "PROGRAMADA"]), func.coalesce(CardapioVersao.dtiniciovigencia, agora) <= agora).filter((CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora)).order_by(CardapioVersao.nrversao.desc()).first()
         if versao: candidatos.append((associacao, cardapio, versao))
@@ -1360,6 +1416,9 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
         )
         return {"disponivel": possui_produto}
     conteudo = _conteudo(db, selecionado[2], selecionado[1], loja_id=loja_id)
+    if evento_id is not None:
+        conteudo['evento_fim'] = evento.dtfimevento
+        conteudo['evento_segundos_restantes'] = max(0, (evento.dtfimevento - _agora_brasilia()).total_seconds())
     conteudo["vendas_habilitadas"] = bool(
         selecionado[0].vendas_habilitadas
     )

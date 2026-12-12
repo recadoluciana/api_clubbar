@@ -226,7 +226,9 @@ async def resgatar_cortesia_produto_direta(
         if not cliente:
             raise HTTPException(status_code=404, detail='Cliente não encontrado.')
         agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
-        itens_visiveis = _itens_cardapio_em_exibicao(db, payload.loja_id, agora)
+        cardapio_item = db.query(Cardapio.evento_id).join(CardapioVersao, CardapioVersao.cardapio_id == Cardapio.cardapio_id).join(CardapioItem, CardapioItem.cardapioversao_id == CardapioVersao.cardapioversao_id).filter(CardapioItem.cardapioitem_id == payload.cardapioitem_id).first()
+        evento_id = cardapio_item[0] if cardapio_item else None
+        itens_visiveis = _itens_cardapio_em_exibicao(db, payload.loja_id, agora, evento_id=evento_id)
         item_visivel = None
         for candidato in itens_visiveis.values():
             if int(candidato.cardapioitem_id) == payload.cardapioitem_id:
