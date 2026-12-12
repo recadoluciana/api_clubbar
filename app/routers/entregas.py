@@ -58,17 +58,31 @@ def _validar_horario_consumo(item, agora=None):
     """Valida a condição registrada na ficha, inclusive períodos que cruzam a meia-noite."""
     inicio = getattr(item, "consumo_inicio", None)
     fim = getattr(item, "consumo_fim", None)
-    if inicio is None and fim is None:
-        return
-    if inicio is None or fim is None or inicio == fim:
+    dias = getattr(item, "consumo_dias", None)
+    if (inicio is None) != (fim is None) or (inicio is not None and inicio == fim):
         raise HTTPException(409, "Horário de consumo da ficha inválido. Procure o suporte.")
-    hora = (agora or _agora_brasil()).time()
-    permitido = inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim
-    if not permitido:
+    instante = agora or _agora_brasil()
+    hora = instante.time()
+    if inicio is not None and not (inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim):
         raise HTTPException(
             409,
             f"Este produto pode ser utilizado somente entre {inicio:%H:%M} e {fim:%H:%M} (horário de Brasília).",
         )
+    if dias:
+        try:
+            permitidos = {int(d) for d in dias.split(',')}
+            if not permitidos or not permitidos <= set(range(1, 8)):
+                raise ValueError()
+        except (ValueError, AttributeError):
+            raise HTTPException(409, "Dias de consumo da ficha inválidos. Procure o suporte.")
+        dia = instante.date()
+        if inicio is not None and inicio > fim and hora < fim:
+            dia -= timedelta(days=1)
+        if dia.isoweekday() not in permitidos:
+            nomes = ['segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira',
+                     'sexta-feira', 'sábado', 'domingo']
+            texto = ', '.join(nomes[d - 1] for d in sorted(permitidos))
+            raise HTTPException(409, f"Este produto pode ser utilizado somente nos seguintes dias: {texto}.")
 
 
 def _conta_original_mercado_pago(db: Session, venda: Venda, pagamento: PagVenda, payment_id: str) -> int:
@@ -710,6 +724,7 @@ def listar_itens_nao_entregues(
             ItVenda.dtexpiraitvenda,
             ItVenda.consumo_inicio,
             ItVenda.consumo_fim,
+            ItVenda.consumo_dias,
             ItVenda.nmparticipante,
             ItVenda.cpfparticipante,
             ItVenda.tipobeneficio,
@@ -835,6 +850,7 @@ def listar_itens_nao_entregues(
             "dtexpiraitvenda_fmt": row.dtexpiraitvenda.strftime("%d/%m/%Y") if row.dtexpiraitvenda else None,
             "consumo_inicio": row.consumo_inicio.isoformat(timespec="minutes") if row.consumo_inicio else None,
             "consumo_fim": row.consumo_fim.isoformat(timespec="minutes") if row.consumo_fim else None,
+            "consumo_dias": [int(d) for d in row.consumo_dias.split(',')] if row.consumo_dias else None,
             "dtcriacao": iso_utc(row.dtcriacao),
             "dtcriacao_fmt": formatar_data_br(row.dtcriacao) if row.dtcriacao else None,
             "evento_id": row.evento_id,

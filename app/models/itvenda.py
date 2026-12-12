@@ -53,6 +53,7 @@ class ItVenda(Base):
     dtexpiraitvenda = Column(Date, nullable=True)
     consumo_inicio = Column(Time, nullable=True)
     consumo_fim = Column(Time, nullable=True)
+    consumo_dias = Column(String(13), nullable=True)
     
     nmparticipante = Column(String(150), nullable=True)
     cpfparticipante = Column(String(11), nullable=True)

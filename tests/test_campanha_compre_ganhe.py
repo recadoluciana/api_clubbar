@@ -123,6 +123,18 @@ def test_criar_listar_editar_e_exibir_oferta(db, brinde_id):
         atualizada = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=2)), {}, db)
         assert atualizada['produto_brinde_id'] == 2
 
+
+def test_dias_persistem_na_campanha_e_na_oferta(db):
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=1, consumo_dias=[4])), {}, db)
+        campanha_id = criada['campanha_id']
+        assert criada['consumo_dias'] == [4]
+        assert router.ofertas_ativas(1, None, None, db)[0]['consumo_dias'] == [4]
+        antiga = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=1)), {}, db)
+        assert antiga['consumo_dias'] == [4]
+        alterada = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=1, consumo_dias=None)), {}, db)
+        assert alterada['consumo_dias'] is None
+
 @pytest.mark.parametrize('brinde_id', [3, 4, 999])
 def test_brinde_de_outra_organizacao_inativo_ou_inexistente(db, brinde_id):
     with patch.object(router, 'validar_mutacao_loja'):

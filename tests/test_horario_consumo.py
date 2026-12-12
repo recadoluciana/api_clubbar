@@ -55,3 +55,33 @@ def test_controle_bar_nao_baixa_ficha_fora_do_horario():
     assert erro.value.status_code == 409
     assert item.identregaitvenda == 'NAO'
     db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize('dia,hora,inicio,fim,permitido', [
+    (10, time(17), time(17), time(20), True),  # quinta-feira
+    (10, time(20), time(17), time(20), False),
+    (11, time(17), time(17), time(20), False),
+    (10, time(12), None, None, True),
+    (11, time(12), None, None, False),
+    (10, time(23), time(22), time(2), True),
+    (11, time(1, 59), time(22), time(2), True),
+    (11, time(2), time(22), time(2), False),
+    (11, time(23), time(22), time(2), False),
+])
+def test_dia_e_horario_incluindo_madrugada(dia, hora, inicio, fim, permitido):
+    item = SimpleNamespace(consumo_inicio=inicio, consumo_fim=fim, consumo_dias='4')
+    instante = datetime.combine(datetime(2026, 12, dia), hora)
+    if permitido:
+        _validar_horario_consumo(item, instante)
+    else:
+        with pytest.raises(HTTPException):
+            _validar_horario_consumo(item, instante)
+
+
+def test_valida_dias_da_campanha():
+    dados = dict(organizacao_id=1, loja_id=1, produto_id=1, tipo='CORTESIA',
+                 nmcampanha='Teste', dthrinicio=datetime(2026, 1, 1))
+    assert CampanhaIn(**dados, consumo_dias=[4, 1, 4]).consumo_dias == [1, 4]
+    for dias in ([], [0], [8]):
+        with pytest.raises(ValidationError):
+            CampanhaIn(**dados, consumo_dias=dias)

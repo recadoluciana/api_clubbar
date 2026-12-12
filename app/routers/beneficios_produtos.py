@@ -51,6 +51,7 @@ class CampanhaIn(BaseModel):
     validade_ticket_dias: int | None = Field(default=None, ge=1, le=36500)
     consumo_inicio: time | None = None
     consumo_fim: time | None = None
+    consumo_dias: list[int] | None = None
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
     qtitenspacote: int | None = Field(default=None, ge=2, le=99)
@@ -64,6 +65,10 @@ class CampanhaIn(BaseModel):
 
     @model_validator(mode="after")
     def periodo_valido(self):
+        if self.consumo_dias is not None:
+            if not self.consumo_dias or any(d < 1 or d > 7 for d in self.consumo_dias):
+                raise ValueError("Selecione ao menos um dia válido da semana.")
+            self.consumo_dias = sorted(set(self.consumo_dias))
         if (self.consumo_inicio is None) != (self.consumo_fim is None):
             raise ValueError("Informe os dois horários de consumo.")
         if any(h is not None and (h.tzinfo is not None or h.second or h.microsecond) for h in (self.consumo_inicio, self.consumo_fim)):
@@ -198,6 +203,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "validade_ticket_dias": item.validade_ticket_dias,
         "consumo_inicio": item.consumo_inicio.isoformat(timespec="minutes") if item.consumo_inicio else None,
         "consumo_fim": item.consumo_fim.isoformat(timespec="minutes") if item.consumo_fim else None,
+        "consumo_dias": [int(d) for d in item.consumo_dias.split(',')] if item.consumo_dias else None,
         "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
         "status_periodo": _status_periodo(item),
@@ -435,7 +441,9 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
 def criar_campanha(dados: CampanhaIn, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     _validar_escopo(db, dados, usuario)
     _validar_nao_sobrepoe_campanha(db, dados)
-    item = BeneficioProdutoCampanha(**dados.model_dump())
+    valores = dados.model_dump()
+    valores['consumo_dias'] = ','.join(map(str, dados.consumo_dias)) if dados.consumo_dias is not None else None
+    item = BeneficioProdutoCampanha(**valores)
     db.add(item); db.commit(); db.refresh(item)
     return _campanha_out(item, resgates=0)
 
@@ -453,6 +461,10 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         campanha_id_atual=campanha_id,
     )
     valores = dados.model_dump()
+    if 'consumo_dias' in dados.model_fields_set:
+        valores['consumo_dias'] = ','.join(map(str, dados.consumo_dias)) if dados.consumo_dias is not None else None
+    else:
+        valores.pop('consumo_dias', None)
     if "validade_ticket_dias" not in dados.model_fields_set:
         valores.pop("validade_ticket_dias", None)
     if "mostrar_fim_cardapio" not in dados.model_fields_set:
@@ -744,7 +756,7 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
     db.add(carrinho); db.flush()
     venda = Venda(loja_id=campanha.loja_id, organizacao_id=campanha.organizacao_id, cliente_id=dados.cliente_id, carrinho_id=carrinho.carrinho_id, tipovenda="PRODUTO", dsplataforma="OUTROS", sitvenda="PENDENTE", totalvenda=0)
     db.add(venda); db.flush()
-    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira, consumo_inicio=campanha.consumo_inicio, consumo_fim=campanha.consumo_fim))
+    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira, consumo_inicio=campanha.consumo_inicio, consumo_fim=campanha.consumo_fim, consumo_dias=campanha.consumo_dias))
     # Cortesia não depende de gateway: é uma cobrança interna, já quitada e
     # de valor zero. Assim ela aparece corretamente na carteira e pode ser
     # cancelada sem consultar Asaas ou Mercado Pago.

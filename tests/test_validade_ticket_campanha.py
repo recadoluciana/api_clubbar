@@ -82,6 +82,7 @@ def test_ficha_guarda_horario_da_promocao_no_momento_da_compra(db):
     promocao.percentual_desconto = 10
     promocao.consumo_inicio = time(17)
     promocao.consumo_fim = time(20)
+    promocao.consumo_dias = '4'
     db.add(promocao)
     db.add(Venda(venda_id=7, organizacao_id=1, loja_id=1, cliente_id=2,
                  tipovenda='PRODUTO', sitvenda='PENDENTE'))
@@ -92,9 +93,11 @@ def test_ficha_guarda_horario_da_promocao_no_momento_da_compra(db):
     db.commit()
     ficha = db.query(ItVenda).one()
     promocao.consumo_inicio = time(18)
+    promocao.consumo_dias = '5'
     db.commit()
     assert ficha.consumo_inicio == time(17)
     assert ficha.consumo_fim == time(20)
+    assert ficha.consumo_dias == '4'
 
 
 def test_cortesia_guarda_horario_da_campanha(db):
@@ -102,9 +105,11 @@ def test_cortesia_guarda_horario_da_campanha(db):
     promocao = campanha()
     promocao.consumo_inicio = time(17)
     promocao.consumo_fim = time(20)
+    promocao.consumo_dias = '4'
     db.add(promocao)
     db.commit()
     with patch.object(router, 'exigir_cliente_autenticado'), patch.object(router, 'enviar_confirmacao_produtos_sem_bloquear'):
         resultado = router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
     ficha = db.query(ItVenda).filter_by(venda_id=resultado['venda_id']).one()
     assert (ficha.consumo_inicio, ficha.consumo_fim) == (time(17), time(20))
+    assert ficha.consumo_dias == '4'
