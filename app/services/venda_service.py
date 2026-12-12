@@ -111,7 +111,7 @@ def validar_limite_promocao_percentual(
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
     if (
         not campanha
-        or campanha.tipo != "PERCENTUAL"
+        or campanha.tipo not in ("PERCENTUAL", "VALOR")
         or campanha.situacao != "ATIVA"
         or campanha.dthrinicio > agora
         or (
@@ -300,7 +300,7 @@ def adicionar_itens_produto_venda(
                     )
             continue
 
-        if campanha and campanha.tipo == "PERCENTUAL":
+        if campanha and campanha.tipo in ("PERCENTUAL", "VALOR"):
             validar_limite_promocao_percentual(
                 db,
                 campanha=campanha,

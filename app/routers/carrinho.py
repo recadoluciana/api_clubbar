@@ -259,7 +259,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 .filter(
                     BeneficioProdutoCampanha.beneficioprodutocampanha_id
                     == payload.campanha_id,
-                    BeneficioProdutoCampanha.tipo.in_(("PACOTE", "PERCENTUAL", "COMPRE_GANHE")),
+                    BeneficioProdutoCampanha.tipo.in_(("PACOTE", "PERCENTUAL", "VALOR", "COMPRE_GANHE")),
                     BeneficioProdutoCampanha.produto_id == produto_id_final,
                     BeneficioProdutoCampanha.loja_id == payload.loja_id,
                     BeneficioProdutoCampanha.organizacao_id
@@ -304,6 +304,13 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 if not brinde or vrunitario_final <= 0:
                     raise HTTPException(409, "Esta promoção não está mais disponível.")
                 produto_brinde_id_final = int(brinde.produto_id)
+            elif campanha_promocional.tipo == "VALOR":
+                desconto = Decimal(str(campanha_promocional.valor_desconto or 0))
+                base = Decimal(str(preco_loja))
+                if desconto <= 0 or desconto >= base:
+                    raise HTTPException(409, "O valor desta promoção é inválido para este produto.")
+                preco_antes_promocao = base
+                vrunitario_final = (base - desconto).quantize(Decimal('0.01'))
             else:
                 percentual = float(campanha_promocional.percentual_desconto or 0)
                 if percentual <= 0 or percentual >= 100:
