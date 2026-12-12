@@ -1,0 +1,57 @@
+from datetime import datetime, time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from app.routers.beneficios_produtos import CampanhaIn
+from app.routers.entregas import _validar_horario_consumo, atualizar_controle_bar, AtualizarControleBarIn
+
+
+@pytest.mark.parametrize('inicio,fim,hora,permitido', [
+    (time(17), time(20), time(16, 59), False),
+    (time(17), time(20), time(17), True),
+    (time(17), time(20), time(19, 59), True),
+    (time(17), time(20), time(20), False),
+    (time(22), time(2), time(23), True),
+    (time(22), time(2), time(1, 59), True),
+    (time(22), time(2), time(2), False),
+    (None, None, time(12), True),
+])
+def test_horario_consumo(inicio, fim, hora, permitido):
+    item = SimpleNamespace(consumo_inicio=inicio, consumo_fim=fim)
+    agora = datetime.combine(datetime(2026, 12, 11), hora)
+    if permitido:
+        _validar_horario_consumo(item, agora)
+    else:
+        with pytest.raises(HTTPException) as erro:
+            _validar_horario_consumo(item, agora)
+        assert erro.value.status_code == 409
+
+
+def test_campanha_exige_intervalo_completo_e_diferente():
+    dados = dict(organizacao_id=1, loja_id=1, produto_id=1, tipo='CORTESIA',
+                 nmcampanha='Teste', dthrinicio=datetime(2026, 1, 1))
+    assert CampanhaIn(**dados, consumo_inicio='22:00', consumo_fim='02:00').consumo_inicio == time(22)
+    with pytest.raises(ValidationError):
+        CampanhaIn(**dados, consumo_inicio='17:00')
+    with pytest.raises(ValidationError):
+        CampanhaIn(**dados, consumo_inicio='17:00', consumo_fim='17:00')
+
+
+def test_controle_bar_nao_baixa_ficha_fora_do_horario():
+    db = MagicMock()
+    item = SimpleNamespace(idcontrolebar='PENDENTE', consumo_inicio=time(17),
+                           consumo_fim=time(20), identregaitvenda='NAO')
+    db.query.return_value.join.return_value.outerjoin.return_value.join.return_value.filter.return_value.first.return_value = (
+        item, None, SimpleNamespace(loja_id=1), None,
+    )
+    with patch('app.routers.entregas._usuario_barman_waiter', return_value=SimpleNamespace(loja_id=1)), \
+         patch('app.routers.entregas._agora_brasil', return_value=datetime(2026, 12, 11, 16, 59)):
+        with pytest.raises(HTTPException) as erro:
+            atualizar_controle_bar(1, AtualizarControleBarIn(situacao='ENTREGUE'), 1, {}, db)
+    assert erro.value.status_code == 409
+    assert item.identregaitvenda == 'NAO'
+    db.commit.assert_not_called()

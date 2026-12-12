@@ -1,6 +1,6 @@
 # app/models/itvenda.py
 from sqlalchemy import (
-    BigInteger, Column, DateTime, Enum, ForeignKey, Integer, Numeric, String,Date
+    BigInteger, Column, DateTime, Enum, ForeignKey, Integer, Numeric, String, Date, Time
 )
 from sqlalchemy.sql import func
 
@@ -51,6 +51,8 @@ class ItVenda(Base):
     dtcriacao = Column(DateTime, nullable=False, server_default=func.current_timestamp())
 
     dtexpiraitvenda = Column(Date, nullable=True)
+    consumo_inicio = Column(Time, nullable=True)
+    consumo_fim = Column(Time, nullable=True)
     
     nmparticipante = Column(String(150), nullable=True)
     cpfparticipante = Column(String(11), nullable=True)

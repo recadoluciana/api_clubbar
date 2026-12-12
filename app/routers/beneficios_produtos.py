@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -49,6 +49,8 @@ class CampanhaIn(BaseModel):
     dthrfim: datetime | None = None
     mostrar_fim_cardapio: bool = True
     validade_ticket_dias: int | None = Field(default=None, ge=1, le=36500)
+    consumo_inicio: time | None = None
+    consumo_fim: time | None = None
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
     qtitenspacote: int | None = Field(default=None, ge=2, le=99)
@@ -62,6 +64,12 @@ class CampanhaIn(BaseModel):
 
     @model_validator(mode="after")
     def periodo_valido(self):
+        if (self.consumo_inicio is None) != (self.consumo_fim is None):
+            raise ValueError("Informe os dois horários de consumo.")
+        if any(h is not None and (h.tzinfo is not None or h.second or h.microsecond) for h in (self.consumo_inicio, self.consumo_fim)):
+            raise ValueError("Informe os horários em horas e minutos no horário de Brasília.")
+        if self.consumo_inicio is not None and self.consumo_inicio == self.consumo_fim:
+            raise ValueError("Os horários de consumo devem ser diferentes.")
         if self.dthrfim is not None and self.dthrfim <= self.dthrinicio:
             raise ValueError("O fim da campanha deve ser posterior ao início.")
         if self.tipo == "COMPRE_GANHE" and self.produto_brinde_id is None:
@@ -188,6 +196,8 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "produto_brinde_id": int(item.produto_brinde_id) if item.produto_brinde_id is not None else None,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
         "validade_ticket_dias": item.validade_ticket_dias,
+        "consumo_inicio": item.consumo_inicio.isoformat(timespec="minutes") if item.consumo_inicio else None,
+        "consumo_fim": item.consumo_fim.isoformat(timespec="minutes") if item.consumo_fim else None,
         "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
         "status_periodo": _status_periodo(item),
@@ -447,6 +457,9 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         valores.pop("validade_ticket_dias", None)
     if "mostrar_fim_cardapio" not in dados.model_fields_set:
         valores.pop("mostrar_fim_cardapio", None)
+    if "consumo_inicio" not in dados.model_fields_set and "consumo_fim" not in dados.model_fields_set:
+        valores.pop("consumo_inicio", None)
+        valores.pop("consumo_fim", None)
     for chave, valor in valores.items(): setattr(item, chave, valor)
     db.commit(); db.refresh(item)
     return _campanha_out(item)
@@ -731,7 +744,7 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
     db.add(carrinho); db.flush()
     venda = Venda(loja_id=campanha.loja_id, organizacao_id=campanha.organizacao_id, cliente_id=dados.cliente_id, carrinho_id=carrinho.carrinho_id, tipovenda="PRODUTO", dsplataforma="OUTROS", sitvenda="PENDENTE", totalvenda=0)
     db.add(venda); db.flush()
-    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira))
+    db.add(ItVenda(venda_id=venda.venda_id, tipoitem="PRODUTO", produto_id=campanha.produto_id, beneficioprodutoresgate_id=resgate.beneficioprodutoresgate_id, qtitvenda=1, vrunititvenda=0, identregaitvenda="NAO", qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=data_expira, consumo_inicio=campanha.consumo_inicio, consumo_fim=campanha.consumo_fim))
     # Cortesia não depende de gateway: é uma cobrança interna, já quitada e
     # de valor zero. Assim ela aparece corretamente na carteira e pode ser
     # cancelada sem consultar Asaas ou Mercado Pago.
