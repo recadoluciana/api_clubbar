@@ -61,6 +61,9 @@ CATEGORIAS = [
 ]
 
 
+TRADUCOES = {'Águas': 'Water', 'Refrigerantes': 'Soft drinks', 'Sucos': 'Juices', 'Energéticos': 'Energy drinks', 'Isotônicos': 'Sports drinks', 'Água de coco': 'Coconut water', 'Bebidas sem álcool': 'Non-alcoholic drinks', 'Cervejas': 'Beers', 'Cervejas artesanais': 'Craft beers', 'Chopes': 'Draft beers', 'Drinks': 'Drinks', 'Coquetéis sem álcool': 'Non-alcoholic cocktails', 'Caipirinhas': 'Caipirinhas', 'Doses': 'Shots', 'Destilados': 'Spirits', 'Cachaças': 'Cachaças', 'Whiskies': 'Whiskies', 'Vodcas': 'Vodkas', 'Gins': 'Gins', 'Tequilas': 'Tequilas', 'Licores': 'Liqueurs', 'Vinhos': 'Wines', 'Espumantes': 'Sparkling wines', 'Combos de bebidas': 'Drink combos', 'Baldes de cerveja': 'Beer buckets', 'Garrafas': 'Bottles', 'Cafés': 'Coffee', 'Chás': 'Tea', 'Caldos': 'Broths', 'Sopas': 'Soups', 'Porções': 'Sharing plates', 'Petiscos': 'Snacks', 'Entradas': 'Starters', 'Tábuas e frios': 'Cold cuts and cheese boards', 'Frituras': 'Fried food', 'Espetinhos': 'Skewers', 'Churrasco': 'Barbecue', 'Lanches': 'Sandwiches and snacks', 'Hambúrgueres': 'Burgers', 'Hot dogs': 'Hot dogs', 'Sanduíches': 'Sandwiches', 'Pizzas': 'Pizzas', 'Massas': 'Pasta', 'Saladas': 'Salads', 'Refeições': 'Meals', 'Pratos executivos': 'Set meals', 'Pratos individuais': 'Individual dishes', 'Pratos para compartilhar': 'Sharing dishes', 'Pratos infantis': 'Kids meals', 'Comida brasileira': 'Brazilian food', 'Comida mineira': 'Minas Gerais cuisine', 'Comida japonesa': 'Japanese food', 'Comida mexicana': 'Mexican food', 'Comida italiana': 'Italian food', 'Frutos do mar': 'Seafood', 'Vegetarianos': 'Vegetarian', 'Veganos': 'Vegan', 'Sobremesas': 'Desserts', 'Doces': 'Sweets', 'Sorvetes': 'Ice cream', 'Açaí': 'Açaí', 'Combos': 'Combos', 'Promoções': 'Promotions', 'Happy hour': 'Happy hour', 'Camarotes': 'VIP areas', 'Mesas e reservas': 'Tables and reservations', 'Pacotes para eventos': 'Event packages', 'Kits para festas': 'Party kits', 'Produtos do evento': 'Event products', 'Merchandising': 'Merchandise', 'Souvenires': 'Souvenirs', 'Outros': 'Other'}
+
+
 def main() -> None:
     db = SessionLocal()
     try:
@@ -69,15 +72,16 @@ def main() -> None:
                 text(
                     """
                     INSERT INTO categoriapadrao
-                        (nmcategoria, dsicone, sitcategoria, idordcategoria)
-                    VALUES (:nome, :icone, 'ATIVA', :ordem)
+                        (nmcategoria, nmcategoria_en, dsicone, sitcategoria, idordcategoria)
+                    VALUES (:nome, :nome_en, :icone, 'ATIVA', :ordem)
                     ON DUPLICATE KEY UPDATE
+                        nmcategoria_en = COALESCE(nmcategoria_en, VALUES(nmcategoria_en)),
                         dsicone = VALUES(dsicone),
                         sitcategoria = 'ATIVA',
                         idordcategoria = VALUES(idordcategoria)
                     """
                 ),
-                {"nome": nome, "icone": icone, "ordem": ordem},
+                {"nome": nome, "nome_en": TRADUCOES[nome], "icone": icone, "ordem": ordem},
             )
         db.commit()
         print(f"Categorias padrão carregadas: {len(CATEGORIAS)}")

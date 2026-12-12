@@ -19,6 +19,7 @@ class SelecaoCategoriasIn(BaseModel):
 
 class CategoriaPersonalizadaIn(BaseModel):
     nmcategoria: str = Field(min_length=2, max_length=120)
+    nmcategoria_en: str | None = Field(default=None, max_length=120)
     dsicone: str | None = Field(default="more_horiz", max_length=50)
 
 
@@ -28,6 +29,7 @@ class CategoriaPadraoSituacaoIn(BaseModel):
 
 class CategoriaPadraoCreateIn(BaseModel):
     nmcategoria: str = Field(min_length=2, max_length=120)
+    nmcategoria_en: str | None = Field(default=None, max_length=120)
     dsicone: str = Field(default="more_horiz", min_length=2, max_length=50)
 
 
@@ -35,6 +37,7 @@ def _saida_padrao(item: CategoriaPadrao) -> dict:
     return {
         "categoriapadrao_id": item.categoriapadrao_id,
         "nmcategoria": item.nmcategoria,
+        "nmcategoria_en": item.nmcategoria_en,
         "dsicone": item.dsicone,
         "sitcategoria": item.sitcategoria,
         "idordcategoria": item.idordcategoria,
@@ -62,6 +65,7 @@ def admin_criar_categoria_padrao(
     ).first()
     item = CategoriaPadrao(
         nmcategoria=dados.nmcategoria.strip(),
+        nmcategoria_en=(dados.nmcategoria_en or '').strip() or None,
         dsicone=dados.dsicone.strip(),
         sitcategoria="ATIVA",
         idordcategoria=(int(maior_ordem[0]) + 1 if maior_ordem else 1),
@@ -110,6 +114,7 @@ def _saida(item: Categoria) -> dict:
         "organizacao_id": item.organizacao_id,
         "categoriapadrao_id": item.categoriapadrao_id,
         "nmcategoria": item.nmcategoria,
+        "nmcategoria_en": item.nmcategoria_en,
         "dsicone": item.dsicone,
         "sitcategoria": item.sitcategoria,
         "idordcategoria": item.idordcategoria,
@@ -125,6 +130,7 @@ def listar_padrao(db: Session = Depends(get_db)):
         {
             "categoriapadrao_id": item.categoriapadrao_id,
             "nmcategoria": item.nmcategoria,
+            "nmcategoria_en": item.nmcategoria_en,
             "dsicone": item.dsicone,
             "idordcategoria": item.idordcategoria,
         }
@@ -166,6 +172,7 @@ def selecionar_padrao(organizacao_id: int, dados: SelecaoCategoriasIn, payload=D
                 organizacao_id=organizacao_id,
                 categoriapadrao_id=padrao.categoriapadrao_id,
                 nmcategoria=padrao.nmcategoria,
+                nmcategoria_en=padrao.nmcategoria_en,
                 dsicone=padrao.dsicone,
                 sitcategoria="ATIVA",
                 idordcategoria=padrao.idordcategoria,
@@ -187,6 +194,7 @@ def criar_personalizada(organizacao_id: int, dados: CategoriaPersonalizadaIn, pa
     item = Categoria(
         organizacao_id=organizacao_id,
         nmcategoria=nome,
+        nmcategoria_en=(dados.nmcategoria_en or '').strip() or None,
         dsicone=dados.dsicone or "more_horiz",
         sitcategoria="ATIVA",
         idordcategoria=proxima_ordem,
@@ -228,6 +236,8 @@ def editar_personalizada(
         raise HTTPException(409, "Já existe uma categoria com este nome na organização.")
 
     item.nmcategoria = nome
+    if 'nmcategoria_en' in dados.model_fields_set:
+        item.nmcategoria_en = (dados.nmcategoria_en or '').strip() or None
     item.dsicone = (dados.dsicone or "more_horiz").strip()
     db.commit()
     db.refresh(item)

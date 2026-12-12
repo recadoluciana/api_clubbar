@@ -940,6 +940,7 @@ CREATE TABLE usuariosenha (
 CREATE TABLE categoriapadrao (
   categoriapadrao_id BIGINT AUTO_INCREMENT PRIMARY KEY,
   nmcategoria VARCHAR(120) NOT NULL,
+  nmcategoria_en VARCHAR(120) NULL,
   dsicone VARCHAR(50) NULL,
   sitcategoria VARCHAR(10) NOT NULL DEFAULT 'ATIVA',
   idordcategoria BIGINT NOT NULL DEFAULT 1,
@@ -954,6 +955,7 @@ CREATE TABLE categoriaorg (
   organizacao_id   BIGINT NOT NULL,
   categoriapadrao_id BIGINT NULL,
   nmcategoria      VARCHAR(120) NOT NULL,
+  nmcategoria_en   VARCHAR(120) NULL,
   dsicone          VARCHAR(50) NULL,
   sitcategoria     ENUM('ATIVA','INATIVA') NOT NULL DEFAULT 'ATIVA',
   idordcategoria   BIGINT NOT NULL DEFAULT 1,

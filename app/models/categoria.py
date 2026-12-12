@@ -10,6 +10,7 @@ class Categoria(Base):
     categoriapadrao_id = Column(BigInteger, ForeignKey("categoriapadrao.categoriapadrao_id"), nullable=True)
 
     nmcategoria = Column(String(120), nullable=False)
+    nmcategoria_en = Column(String(120), nullable=True)
     dsicone = Column(String(50), nullable=True)
     sitcategoria = Column(Enum("ATIVA", "INATIVA"), nullable=False, server_default="ATIVA")
 
