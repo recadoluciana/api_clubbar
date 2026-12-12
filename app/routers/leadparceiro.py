@@ -1090,6 +1090,7 @@ async def converter_lead_em_parceiro(
                         organizacao_id=nova_organizacao.organizacao_id,
                         categoriapadrao_id=(padrao.categoriapadrao_id if padrao else None),
                         nmcategoria=nome_categoria,
+                        nmcategoria_en=(padrao.nmcategoria_en if padrao else None),
                         dsicone=(padrao.dsicone if padrao else "more_horiz"),
                         sitcategoria="ATIVA",
                         idordcategoria=(padrao.idordcategoria if padrao else ordem),

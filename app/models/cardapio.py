@@ -8,6 +8,7 @@ class CategoriaPadrao(Base):
 
     categoriapadrao_id = Column(BigInteger, primary_key=True, autoincrement=True)
     nmcategoria = Column(String(120), nullable=False, unique=True)
+    nmcategoria_en = Column(String(120), nullable=True)
     dsicone = Column(String(50), nullable=True)
     sitcategoria = Column(String(10), nullable=False, server_default="ATIVA")
     idordcategoria = Column(BigInteger, nullable=False, server_default="1")

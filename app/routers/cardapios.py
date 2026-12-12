@@ -481,6 +481,7 @@ def _conteudo(
             "cardapioversaocategoria_id": vinculo.cardapioversaocategoria_id,
             "categoria_id": categoria.categoria_id,
             "nmcategoria": categoria.nmcategoria,
+            "nmcategoria_en": categoria.nmcategoria_en,
             "dsicone": categoria.dsicone,
             "idordcategoria": vinculo.idordcategoria,
             "itens": produtos,
