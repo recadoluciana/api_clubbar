@@ -63,11 +63,8 @@ def _validar_horario_consumo(item, agora=None):
         raise HTTPException(409, "Horário de consumo da ficha inválido. Procure o suporte.")
     instante = agora or _agora_brasil()
     hora = instante.time()
-    if inicio is not None and not (inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim):
-        raise HTTPException(
-            409,
-            f"Este produto pode ser utilizado somente entre {inicio:%H:%M} e {fim:%H:%M} (horário de Brasília).",
-        )
+    horario_valido = inicio is None or (inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim)
+    permitidos = None
     if dias:
         try:
             permitidos = {int(d) for d in dias.split(',')}
@@ -78,11 +75,22 @@ def _validar_horario_consumo(item, agora=None):
         dia = instante.date()
         if inicio is not None and inicio > fim and hora < fim:
             dia -= timedelta(days=1)
-        if dia.isoweekday() not in permitidos:
-            nomes = ['segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira',
-                     'sexta-feira', 'sábado', 'domingo']
-            texto = ', '.join(nomes[d - 1] for d in sorted(permitidos))
-            raise HTTPException(409, f"Este produto pode ser utilizado somente nos seguintes dias: {texto}.")
+        dia_valido = dia.isoweekday() in permitidos
+    else:
+        dia_valido = True
+
+    if not horario_valido or not dia_valido:
+        nomes = ['às segundas-feiras', 'às terças-feiras', 'às quartas-feiras',
+                 'às quintas-feiras', 'às sextas-feiras', 'aos sábados', 'aos domingos']
+        texto_dias = ', '.join(nomes[d - 1] for d in sorted(permitidos)) if permitidos and len(permitidos) < 7 else 'todos os dias'
+        texto_horario = ''
+        if inicio is not None:
+            dia_seguinte = ' do dia seguinte' if inicio > fim else ''
+            texto_horario = f', das {inicio:%H:%M} às {fim:%H:%M}{dia_seguinte}'
+        raise HTTPException(
+            409,
+            f'Este produto pode ser retirado ou consumido somente {texto_dias}{texto_horario} (horário de Brasília).',
+        )
 
 
 def _conta_original_mercado_pago(db: Session, venda: Venda, pagamento: PagVenda, payment_id: str) -> int:
