@@ -117,7 +117,7 @@ def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
             continue
         novo = _preco_final(
             preco_item_loja(db, item_atual, carrinho.loja_id),
-            item_atual.tipodesconto,
+            'NENHUM' if getattr(item, 'preco_normal', False) else item_atual.tipodesconto,
             item_atual.vrdesconto,
             item_atual.dtinidesconto,
             item_atual.dtfimdesconto,

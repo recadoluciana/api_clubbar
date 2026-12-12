@@ -1,4 +1,4 @@
-from sqlalchemy import Column, BigInteger, Integer, String, DateTime, ForeignKey, Numeric
+from sqlalchemy import Column, BigInteger, Integer, String, DateTime, ForeignKey, Numeric, Boolean
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -23,6 +23,7 @@ class ItCarrinho(Base):
     )
     produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
     vrpreco_original = Column(Numeric(10, 2), nullable=True)
+    preco_normal = Column(Boolean, nullable=False, server_default='0')
     vrunitario = Column(Numeric(10, 2), nullable=False)
     qtitcarrinho = Column(Integer, nullable=False, default=1)
     dsobsitcar = Column(String(255), nullable=True)

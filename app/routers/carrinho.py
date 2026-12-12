@@ -173,7 +173,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         preco_loja = preco_item_loja(db, item_cardapio, payload.loja_id)
         vrunitario_final, _ = calcular_preco_final(
             preco_loja,
-            tipodesconto=item_cardapio.tipodesconto,
+            tipodesconto='NENHUM' if payload.preco_normal and payload.campanha_id is None and payload.beneficio_resgate_id is None else item_cardapio.tipodesconto,
             vrdesconto=item_cardapio.vrdesconto,
             dtinidesconto=item_cardapio.dtinidesconto,
             dtfimdesconto=item_cardapio.dtfimdesconto,
@@ -369,6 +369,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             beneficioprodutoresgate_id=(beneficio_resgate_id_final if not aplicacao_automatica or indice == 0 else None),
             beneficioprodutocampanha_id=campanha_id_final,
             produto_brinde_id=produto_brinde_id_final,
+            preco_normal=payload.preco_normal and campanha_id_final is None and beneficio_resgate_id_final is None,
             vrunitario=(vrunitario_final if not aplicacao_automatica or indice == 0 else preco_antes_promocao),
             vrpreco_original=(preco_base_roleta if beneficio_resgate_id_final and (not aplicacao_automatica or indice == 0) else preco_antes_promocao * int(campanha_promocional.qtitenspacote or 1) if campanha_id_final and campanha_promocional.tipo == "PACOTE" else preco_antes_promocao if campanha_id_final else None),
             qtitcarrinho=1,
@@ -751,6 +752,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 beneficioprodutocampanha_id,
                 produto_brinde_id,
                 vrpreco_original,
+                preco_normal,
                 qtitcarrinho,
                 dsobsitcar
             )
@@ -763,6 +765,7 @@ def adicionar_um_item_carrinho(itcarrinho_id: int, db: Session = Depends(get_db)
                 beneficioprodutocampanha_id,
                 produto_brinde_id,
                 vrpreco_original,
+                preco_normal,
                 1,
                 dsobsitcar
             FROM itcarrinho
