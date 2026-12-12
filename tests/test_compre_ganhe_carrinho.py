@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 import main
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoPrecoLoja
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPrecoLoja, CardapioVersao, CardapioVersaoPrecoLoja, CardapioVersaoCategoria
 from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
 from app.models.itvenda import ItVenda
@@ -20,6 +20,7 @@ from app.models.evento import Evento
 from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
 from app.services.venda_service import adicionar_itens_produto_venda
+from app.services.carrinho_service import revalidar_precos_carrinho
 from app.utils.datetime_utils import FUSO_BRASIL
 
 @compiles(BigInteger, 'sqlite')
@@ -92,4 +93,38 @@ def test_nao_adiciona_produto_de_evento_apos_termino():
         with pytest.raises(HTTPException) as erro:
             _adicionar_item(pedido, db)
         assert erro.value.status_code == 409
+    engine.dispose()
+
+
+def test_preco_normal_e_promocional_permanecem_distintos_ao_revalidar():
+    engine = create_engine('sqlite://')
+    for modelo in (Evento, Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioVersaoCategoria,
+                   CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja, Carrinho, ItCarrinho,
+                   Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
+        modelo.__table__.create(engine)
+    with Session(engine, autoflush=False) as db:
+        db.add_all([
+            Produto(produto_id=3, organizacao_id=1, nmproduto='Xeque Mate'),
+            Cardapio(cardapio_id=8, organizacao_id=1, nmcardapio='Bar'),
+            CardapioLoja(cardapioloja_id=11, loja_id=2, cardapio_id=8),
+            CardapioVersao(cardapioversao_id=9, cardapio_id=8, nrversao=1, statusversao='PUBLICADA'),
+            CardapioVersaoCategoria(cardapioversaocategoria_id=7, cardapioversao_id=9, categoria_id=1),
+            CardapioItem(cardapioitem_id=10, cardapioversao_id=9, cardapioversaocategoria_id=7,
+                         produto_id=3, vrpreco=25, tipodesconto='VALOR', vrdesconto=5),
+            BeneficioProdutoCampanha(beneficioprodutocampanha_id=1, organizacao_id=1, loja_id=2,
+                produto_id=3, nmcampanha='Balde', tipo='PACOTE', qtitenspacote=5, vrpacote=99.50,
+                dthrinicio=datetime(2020, 1, 1)),
+        ])
+        db.commit()
+        base = dict(cliente_id=5, organizacao_id=1, loja_id=2, produto_id=3,
+                    cardapioitem_id=10, qt=1, idtipoproduto='P')
+        normal = _adicionar_item(AddItemIn(**base, preco_normal=True, ignorar_beneficio_automatico=True), db)
+        _adicionar_item(AddItemIn(**base), db)
+        _adicionar_item(AddItemIn(**base, campanha_id=1), db)
+        carrinho = db.query(Carrinho).filter_by(carrinho_id=normal.carrinho_id).one()
+        revalidar_precos_carrinho(db, carrinho)
+        linhas = db.query(ItCarrinho).filter_by(carrinho_id=normal.carrinho_id).order_by(ItCarrinho.itcarrinho_id).all()
+        assert [float(i.vrunitario) for i in linhas] == [25, 20, 99.50]
+        assert [bool(i.preco_normal) for i in linhas] == [True, False, False]
+        assert [i.beneficioprodutocampanha_id for i in linhas] == [None, None, 1]
     engine.dispose()
