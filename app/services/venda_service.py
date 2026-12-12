@@ -226,6 +226,7 @@ def adicionar_itens_produto_venda(
         horario_consumo = {
             "consumo_inicio": campanha_condicao.consumo_inicio if campanha_condicao else None,
             "consumo_fim": campanha_condicao.consumo_fim if campanha_condicao else None,
+            "consumo_dias": campanha_condicao.consumo_dias if campanha_condicao else None,
         }
 
         produto_brinde_id = item.get("produto_brinde_id")

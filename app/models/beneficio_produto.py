@@ -22,6 +22,7 @@ class BeneficioProdutoCampanha(Base):
     validade_ticket_dias = Column(Integer, nullable=True)
     consumo_inicio = Column(Time, nullable=True)
     consumo_fim = Column(Time, nullable=True)
+    consumo_dias = Column(String(13), nullable=True)  # ISO: 1=segunda ... 7=domingo
     qtlimite = Column(Integer, nullable=True)
     limite_cliente_dia = Column(Integer, nullable=False, default=1)
     # Usado somente em campanhas do tipo PACOTE. Ex.: 3 cervejas por R$ 40.
