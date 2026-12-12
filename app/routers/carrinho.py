@@ -176,7 +176,8 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
         campanha_id_final = None
         produto_brinde_id_final = None
         aplicacao_automatica = False
-        if payload.beneficio_resgate_id is None and payload.campanha_id is None:
+        if (payload.beneficio_resgate_id is None and payload.campanha_id is None
+                and not payload.ignorar_beneficio_automatico):
             resultado = (db.query(BeneficioProdutoResgate)
                 .join(BeneficioProdutoCampanha, BeneficioProdutoCampanha.beneficioprodutocampanha_id == BeneficioProdutoResgate.campanha_id)
                 .filter(BeneficioProdutoResgate.cliente_id == payload.cliente_id,

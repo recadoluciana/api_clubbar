@@ -145,6 +145,18 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
         assert router.sortear_produto(1, dados, cliente, db)["resgate_id"] == resgate
         venda_pendente.sitvenda = "CANCELADA"
         db.commit()
+        # A compra normal deve preservar o prêmio e não herdar suas condições.
+        normal = AddItemIn(cliente_id=4, organizacao_id=1, loja_id=2, idtipoproduto="P",
+                           produto_id=3, cardapioitem_id=10, qt=1,
+                           ignorar_beneficio_automatico=True)
+        adicionar_item(normal, db, cliente)
+        item_normal = db.query(ItCarrinho).one()
+        assert float(item_normal.vrunitario) == 7
+        assert item_normal.beneficioprodutoresgate_id is None
+        assert item_normal.beneficioprodutocampanha_id is None
+        assert db.get(BeneficioProdutoResgate, resgate).situacao == "DISPONIVEL"
+        db.delete(item_normal)
+        db.commit()
         inclusao = AddItemIn(cliente_id=4, organizacao_id=1, loja_id=2, idtipoproduto="P",
                              produto_id=3, cardapioitem_id=10, qt=3)
         adicionar_item(inclusao, db, cliente)

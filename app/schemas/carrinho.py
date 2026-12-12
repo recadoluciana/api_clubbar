@@ -12,6 +12,7 @@ class AddItemIn(BaseModel):
     produto_id: Optional[int] = None
     cardapioitem_id: Optional[int] = None
     beneficio_resgate_id: Optional[int] = None
+    ignorar_beneficio_automatico: bool = False
     campanha_id: Optional[int] = None
     lote_id: Optional[int] = None
 
