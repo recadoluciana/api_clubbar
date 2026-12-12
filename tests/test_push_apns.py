@@ -82,8 +82,10 @@ def test_email_mostra_banner_antes_da_mensagem(monkeypatch):
     from app.services.envio_promocoes_service import enviar_email_promocional
     envio = Mock()
     monkeypatch.setattr('app.services.envio_promocoes_service._enviar_email_smtp', envio)
-    enviar_email_promocional(destinatario='a@teste.com', titulo='Título', mensagem='Mensagem de teste', url_banner='/uploads/campanhas/1/a.jpg')
+    enviar_email_promocional(destinatario='a@teste.com', titulo='Título', mensagem='Olá, venha comemorar!', nome_loja='Pérola Restaurante', url_banner='/uploads/campanhas/1/a.jpg')
     html = envio.call_args.args[2]
-    assert html.index('Título') < html.index('Banner da campanha') < html.index('Mensagem de teste')
+    assert html.index('Título') < html.index('Banner da campanha') < html.index('Olá, venha comemorar!')
+    assert 'Estabelecimento:' not in html
+    assert 'Pérola Restaurante' not in html
     assert '/static/logo_coruja_clubbar.png' in html
     assert 'alt="Clubbar"' in html

@@ -74,7 +74,7 @@ def enviar_email_promocional(*, destinatario: str, titulo: str, mensagem: str, e
             titulo,
             template_email_clubbar(
                 titulo=escape(titulo),
-                conteudo_html=imagem + (f"<p><strong>Estabelecimento: {escape(nome_loja)}</strong></p>" if nome_loja else '') + f"<p>{mensagem}</p>",
+                conteudo_html=imagem + f"<p>{mensagem}</p>",
                 logo_personalizada=f"{url_api_publica()}/static/logo_coruja_clubbar.png",
             ),
         )
