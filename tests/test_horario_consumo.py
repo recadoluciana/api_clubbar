@@ -85,3 +85,33 @@ def test_valida_dias_da_campanha():
     for dias in ([], [0], [8]):
         with pytest.raises(ValidationError):
             CampanhaIn(**dados, consumo_dias=dias)
+
+
+@pytest.mark.parametrize('instante', [
+    datetime(2026, 12, 10, 16, 59),
+    datetime(2026, 12, 10, 20, 0),
+    datetime(2026, 12, 11, 18, 0),
+    datetime(2026, 12, 11, 22, 0),
+])
+def test_bloqueio_informa_dia_e_horario_sempre(instante):
+    item = SimpleNamespace(consumo_inicio=time(17), consumo_fim=time(20), consumo_dias='4')
+    with pytest.raises(HTTPException) as erro:
+        _validar_horario_consumo(item, instante)
+    assert erro.value.detail == (
+        'Este produto pode ser retirado ou consumido somente às quintas-feiras, '
+        'das 17:00 às 20:00 (horário de Brasília).'
+    )
+
+
+def test_mensagem_indica_fim_no_dia_seguinte():
+    item = SimpleNamespace(consumo_inicio=time(22), consumo_fim=time(2), consumo_dias='4')
+    with pytest.raises(HTTPException) as erro:
+        _validar_horario_consumo(item, datetime(2026, 12, 11, 22, 0))
+    assert 'às quintas-feiras, das 22:00 às 02:00 do dia seguinte' in erro.value.detail
+
+
+def test_mensagem_sem_restricao_de_horario():
+    item = SimpleNamespace(consumo_inicio=None, consumo_fim=None, consumo_dias='6')
+    with pytest.raises(HTTPException) as erro:
+        _validar_horario_consumo(item, datetime(2026, 12, 11, 18, 0))
+    assert 'somente aos sábados' in erro.value.detail
