@@ -54,6 +54,23 @@ router = APIRouter(prefix="/entregas", tags=["entregas"])
 _FUSO_BRASIL = ZoneInfo("America/Sao_Paulo")
 
 
+def _validar_horario_consumo(item, agora=None):
+    """Valida a condição registrada na ficha, inclusive períodos que cruzam a meia-noite."""
+    inicio = getattr(item, "consumo_inicio", None)
+    fim = getattr(item, "consumo_fim", None)
+    if inicio is None and fim is None:
+        return
+    if inicio is None or fim is None or inicio == fim:
+        raise HTTPException(409, "Horário de consumo da ficha inválido. Procure o suporte.")
+    hora = (agora or _agora_brasil()).time()
+    permitido = inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim
+    if not permitido:
+        raise HTTPException(
+            409,
+            f"Este produto pode ser utilizado somente entre {inicio:%H:%M} e {fim:%H:%M} (horário de Brasília).",
+        )
+
+
 def _conta_original_mercado_pago(db: Session, venda: Venda, pagamento: PagVenda, payment_id: str) -> int:
     if pagamento.lojamercadopago_id:
         return pagamento.lojamercadopago_id
@@ -691,6 +708,8 @@ def listar_itens_nao_entregues(
             ItVenda.vrtaxaitvenda,
             ItVenda.dsobsitvenda,
             ItVenda.dtexpiraitvenda,
+            ItVenda.consumo_inicio,
+            ItVenda.consumo_fim,
             ItVenda.nmparticipante,
             ItVenda.cpfparticipante,
             ItVenda.tipobeneficio,
@@ -814,6 +833,8 @@ def listar_itens_nao_entregues(
             "dsobsitvenda": row.dsobsitvenda,
             "dtexpiraitvenda": row.dtexpiraitvenda,
             "dtexpiraitvenda_fmt": row.dtexpiraitvenda.strftime("%d/%m/%Y") if row.dtexpiraitvenda else None,
+            "consumo_inicio": row.consumo_inicio.isoformat(timespec="minutes") if row.consumo_inicio else None,
+            "consumo_fim": row.consumo_fim.isoformat(timespec="minutes") if row.consumo_fim else None,
             "dtcriacao": iso_utc(row.dtcriacao),
             "dtcriacao_fmt": formatar_data_br(row.dtcriacao) if row.dtcriacao else None,
             "evento_id": row.evento_id,
@@ -1536,6 +1557,11 @@ def entregar_produto(
             detail="Usuário não encontrado.",
         )
 
+    item = db.query(ItVenda).filter(ItVenda.itvenda_id == itvenda_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item não encontrado.")
+    _validar_horario_consumo(item)
+
     quantidade_atualizada = (
         db.query(ItVenda)
         .filter(ItVenda.itvenda_id == itvenda_id)
@@ -2199,6 +2225,8 @@ def atualizar_controle_bar(
     if (item.idcontrolebar or "PENDENTE").upper() == "ENTREGUE":
         raise HTTPException(status_code=409, detail="Este produto já foi entregue pelo bar.")
 
+    _validar_horario_consumo(item)
+
     item.idcontrolebar = situacao
     # A leitura do QR valida o produto e o retira da carteira. A baixa legada
     # continua disponível para seus demais usos, mas é atualizada neste fluxo.
@@ -2506,6 +2534,12 @@ def entregar_produto_por_token(
         )
 
         agora = _agora_brasil()
+        itens_pedido = db.query(ItVenda).filter(
+            ItVenda.venda_id == venda_pedido.venda_id,
+            ItVenda.sititvenda == 'ATIVO',
+        ).all()
+        for item_pedido in itens_pedido:
+            _validar_horario_consumo(item_pedido, agora)
         pedido.situacaopedido = 'ENTREGUE'
         pedido.dtrecebimento = agora
         pedido.usuariorecebimento_id = usuario.usuario_id
@@ -2607,6 +2641,7 @@ def entregar_produto_por_token(
     )
     _validar_data_do_ingresso(db, evento, item)
     _validar_horario_entrada_cortesia(db, evento, item)
+    _validar_horario_consumo(item)
     if evento_id is not None and (evento is None or evento.evento_id != evento_id):
         raise HTTPException(
             status_code=409,

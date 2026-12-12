@@ -222,6 +222,12 @@ def adicionar_itens_produto_venda(
             if em_outra_venda:
                 raise HTTPException(409, "Este desconto já está vinculado a outra compra.")
 
+        campanha_condicao = campanha_premio if premio_id is not None else campanha
+        horario_consumo = {
+            "consumo_inicio": campanha_condicao.consumo_inicio if campanha_condicao else None,
+            "consumo_fim": campanha_condicao.consumo_fim if campanha_condicao else None,
+        }
+
         produto_brinde_id = item.get("produto_brinde_id")
         if produto_brinde_id is not None:
             if not campanha_id or int(produto_brinde_id) <= 0 or Decimal(str(item.get("vrunitario") or 0)) <= 0:
@@ -239,6 +245,7 @@ def adicionar_itens_produto_venda(
                         dsobsitvenda=item.get("dsobsitcar"), identregaitvenda="NAO",
                         qrtokenitvenda=gerar_token_qr(), dtexpiraitvenda=None,
                         pctaxaitvenda=item.get("pctaxaitvenda"), vrtaxaitvenda=taxa,
+                        **horario_consumo,
                     ))
             continue
 
@@ -280,6 +287,7 @@ def adicionar_itens_produto_venda(
                             lote_id=None,
                             pctaxaitvenda=item.get("pctaxaitvenda"),
                             vrtaxaitvenda=taxas[indice],
+                            **horario_consumo,
                         )
                     )
             continue
@@ -311,6 +319,7 @@ def adicionar_itens_produto_venda(
                     lote_id=None,
                     pctaxaitvenda=item.get("pctaxaitvenda"),
                     vrtaxaitvenda=item.get("vrtaxaitvenda"),
+                    **horario_consumo,
                 )
             )
 

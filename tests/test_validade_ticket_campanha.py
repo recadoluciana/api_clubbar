@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +16,7 @@ from app.models.itvenda import ItVenda
 from app.models.pagvenda import PagVenda
 from app.routers import beneficios_produtos as router
 from app.services.pagamento_status_service import set_venda_como_paga
+from app.services.venda_service import adicionar_itens_produto_venda
 from app.utils.datetime_utils import FUSO_BRASIL
 
 @compiles(BigInteger, 'sqlite')
@@ -74,3 +75,36 @@ def test_validacao_dias():
     assert router.CampanhaIn(**dados).validade_ticket_dias is None
     with pytest.raises(ValidationError):
         router.CampanhaIn(**dados, validade_ticket_dias=0)
+
+
+def test_ficha_guarda_horario_da_promocao_no_momento_da_compra(db):
+    promocao = campanha('PERCENTUAL')
+    promocao.percentual_desconto = 10
+    promocao.consumo_inicio = time(17)
+    promocao.consumo_fim = time(20)
+    db.add(promocao)
+    db.add(Venda(venda_id=7, organizacao_id=1, loja_id=1, cliente_id=2,
+                 tipovenda='PRODUTO', sitvenda='PENDENTE'))
+    db.commit()
+    adicionar_itens_produto_venda(db, venda_id=7, itens=[{
+        'produto_id': 3, 'campanha_id': 1, 'qt': 1, 'vrunitario': 19.90,
+    }])
+    db.commit()
+    ficha = db.query(ItVenda).one()
+    promocao.consumo_inicio = time(18)
+    db.commit()
+    assert ficha.consumo_inicio == time(17)
+    assert ficha.consumo_fim == time(20)
+
+
+def test_cortesia_guarda_horario_da_campanha(db):
+    db.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181'))
+    promocao = campanha()
+    promocao.consumo_inicio = time(17)
+    promocao.consumo_fim = time(20)
+    db.add(promocao)
+    db.commit()
+    with patch.object(router, 'exigir_cliente_autenticado'), patch.object(router, 'enviar_confirmacao_produtos_sem_bloquear'):
+        resultado = router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
+    ficha = db.query(ItVenda).filter_by(venda_id=resultado['venda_id']).one()
+    assert (ficha.consumo_inicio, ficha.consumo_fim) == (time(17), time(20))

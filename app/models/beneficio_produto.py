@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, true
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, Time, true
 from sqlalchemy.sql import func
 
 from app.database import Base
@@ -20,6 +20,8 @@ class BeneficioProdutoCampanha(Base):
     dthrfim = Column(DateTime, nullable=True)
     mostrar_fim_cardapio = Column(Boolean, nullable=False, server_default=true())
     validade_ticket_dias = Column(Integer, nullable=True)
+    consumo_inicio = Column(Time, nullable=True)
+    consumo_fim = Column(Time, nullable=True)
     qtlimite = Column(Integer, nullable=True)
     limite_cliente_dia = Column(Integer, nullable=False, default=1)
     # Usado somente em campanhas do tipo PACOTE. Ex.: 3 cervejas por R$ 40.
