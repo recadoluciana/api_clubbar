@@ -24,6 +24,7 @@ class BeneficioProdutoCampanha(Base):
     consumo_inicio = Column(Time, nullable=True)
     consumo_fim = Column(Time, nullable=True)
     consumo_dias = Column(String(13), nullable=True)  # ISO: 1=segunda ... 7=domingo
+    exibir_apenas_dias_consumo = Column(Boolean, nullable=False, server_default='0')
     qtlimite = Column(Integer, nullable=True)
     limite_cliente_dia = Column(Integer, nullable=False, default=1)
     # Usado somente em campanhas do tipo PACOTE. Ex.: 3 cervejas por R$ 40.

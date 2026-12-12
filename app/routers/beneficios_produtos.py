@@ -30,6 +30,7 @@ from app.services.venda_service import gerar_token_qr
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.services.notificacao_produtos_service import enviar_confirmacao_produtos_sem_bloquear
 from app.services.escopo_campanha import validar_cardapio_da_campanha as _validar_cardapio_da_campanha
+from app.services.escopo_campanha import campanha_disponivel_hoje
 from app.utils.datetime_utils import FUSO_BRASIL
 
 router = APIRouter(prefix="/beneficios-produtos", tags=["Benefícios de produtos"])
@@ -55,6 +56,7 @@ class CampanhaIn(BaseModel):
     consumo_inicio: time | None = None
     consumo_fim: time | None = None
     consumo_dias: list[int] | None = None
+    exibir_apenas_dias_consumo: bool = False
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
     qtitenspacote: int | None = Field(default=None, ge=2, le=99)
@@ -72,6 +74,8 @@ class CampanhaIn(BaseModel):
             if not self.consumo_dias or any(d < 1 or d > 7 for d in self.consumo_dias):
                 raise ValueError("Selecione ao menos um dia válido da semana.")
             self.consumo_dias = sorted(set(self.consumo_dias))
+        if self.exibir_apenas_dias_consumo and not self.consumo_dias:
+            raise ValueError('Selecione os dias de consumo para limitar a exibição.')
         if (self.consumo_inicio is None) != (self.consumo_fim is None):
             raise ValueError("Informe os dois horários de consumo.")
         if any(h is not None and (h.tzinfo is not None or h.second or h.microsecond) for h in (self.consumo_inicio, self.consumo_fim)):
@@ -211,6 +215,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "consumo_inicio": item.consumo_inicio.isoformat(timespec="minutes") if item.consumo_inicio else None,
         "consumo_fim": item.consumo_fim.isoformat(timespec="minutes") if item.consumo_fim else None,
         "consumo_dias": [int(d) for d in item.consumo_dias.split(',')] if item.consumo_dias else None,
+        "exibir_apenas_dias_consumo": bool(getattr(item, 'exibir_apenas_dias_consumo', False)),
         "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
         "status_periodo": _status_periodo(item),
@@ -494,6 +499,10 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         valores['consumo_dias'] = ','.join(map(str, dados.consumo_dias)) if dados.consumo_dias is not None else None
     else:
         valores.pop('consumo_dias', None)
+    if 'exibir_apenas_dias_consumo' not in dados.model_fields_set:
+        valores.pop('exibir_apenas_dias_consumo', None)
+    if valores.get('exibir_apenas_dias_consumo', item.exibir_apenas_dias_consumo) and not valores.get('consumo_dias', item.consumo_dias):
+        raise HTTPException(422, 'Selecione os dias de consumo para limitar a exibição.')
     if "validade_ticket_dias" not in dados.model_fields_set:
         valores.pop("validade_ticket_dias", None)
     if "mostrar_fim_cardapio" not in dados.model_fields_set:
@@ -571,6 +580,8 @@ def ofertas_ativas(
     ).all()
     retorno = []
     for item in itens:
+        if not campanha_disponivel_hoje(item, agora):
+            continue
         brinde = None
         if item.tipo == "COMPRE_GANHE":
             brinde = db.query(Produto).filter(
