@@ -1,4 +1,5 @@
 from decimal import Decimal
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -11,8 +12,12 @@ from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioPr
 from app.models.categoria import Categoria
 from app.models.loja import Loja
 from app.models.produto import Produto
-from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, _conteudo, _versao_possui_alteracoes, alterar_dados_produto, cardapio_publicado, listar_cardapios_do_produto, salvar_conteudo, nova_versao
+from app.models.evento import Evento
+from app.models.beneficio_produto import BeneficioProdutoCampanha
+from app.routers import beneficios_produtos
+from app.routers.cardapios import ConteudoVersaoIn, DadosProdutoIn, VinculoEventoIn, _conteudo, _versao_possui_alteracoes, alterar_dados_produto, cardapio_publicado, listar_cardapios_do_produto, salvar_conteudo, nova_versao, vincular_evento_cardapio
 from app.services.precos_cardapio import preco_item_loja
+from app.routers.produtos import _itens_cardapio_em_exibicao
 
 
 @compiles(BigInteger, 'sqlite')
@@ -23,7 +28,7 @@ def _bigint(_type, _compiler, **_kwargs):
 @pytest.fixture
 def cenario():
     engine = create_engine('sqlite://')
-    for modelo in (Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, CardapioProgramacao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja):
+    for modelo in (Evento, Produto, Loja, Cardapio, CardapioLoja, CardapioVersao, CardapioProgramacao, Categoria, CardapioVersaoCategoria, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
         db.add_all([
@@ -45,6 +50,52 @@ def cenario():
 
 def _dados(ids):
     return DadosProdutoIn(nmproduto='Água', vrprecopadrao=7, sitproduto='ATIVO', cardapioloja_ids=ids)
+
+
+def test_cardapio_evento_separado_e_indisponivel_ao_terminar(cenario, monkeypatch):
+    agora = datetime(2026, 12, 13, 13)
+    monkeypatch.setattr('app.routers.cardapios._agora_brasilia', lambda: agora)
+    evento = Evento(evento_id=9, organizacao_id=1, loja_id=1, agendamensal_id=1,
+        eventomodelo_id=1, nmtituloevento='Niver', dtinicioevento=agora + timedelta(hours=1),
+        dtfimevento=agora + timedelta(hours=4), statusevento='ATIVO')
+    cenario.add_all([evento, Cardapio(cardapio_id=50, organizacao_id=1, evento_id=9, nmcardapio='Evento', tipocardapio='ESPECIAL'),
+        CardapioLoja(cardapioloja_id=51, cardapio_id=50, loja_id=1),
+        CardapioVersao(cardapioversao_id=52, cardapio_id=50, nrversao=1, statusversao='PUBLICADA'),
+        CardapioVersaoCategoria(cardapioversaocategoria_id=53, cardapioversao_id=52, categoria_id=1),
+        CardapioItem(cardapioitem_id=54, cardapioversao_id=52, cardapioversaocategoria_id=53, produto_id=3, vrpreco=5)])
+    cenario.commit()
+    assert cardapio_publicado(1, cenario)['cardapio_id'] == 10
+    assert cardapio_publicado(1, cenario, evento_id=9)['cardapio_id'] == 50
+    assert _itens_cardapio_em_exibicao(cenario, 1, agora)[3].cardapioitem_id == 30
+    assert _itens_cardapio_em_exibicao(cenario, 1, agora, evento_id=9)[3].cardapioitem_id == 54
+    assert not _itens_cardapio_em_exibicao(cenario, 1, agora + timedelta(hours=4), evento_id=9)
+    BeneficioProdutoCampanha.__table__.create(cenario.get_bind())
+    cenario.add(BeneficioProdutoCampanha(beneficioprodutocampanha_id=99, organizacao_id=1,
+        loja_id=1, produto_id=3, tipo='CORTESIA', nmcampanha='Cortesia',
+        dthrinicio=agora - timedelta(days=1), situacao='ATIVA'))
+    cenario.commit()
+    monkeypatch.setattr(beneficios_produtos, '_agora', lambda: agora + timedelta(hours=4))
+    monkeypatch.setattr(beneficios_produtos, 'exigir_cliente_autenticado', lambda *args: None)
+    with pytest.raises(HTTPException) as resgate:
+        beneficios_produtos.resgatar_cortesia(99, beneficios_produtos.GiroIn(cliente_id=2, cardapioitem_id=54), {}, cenario)
+    assert resgate.value.status_code == 409
+    monkeypatch.setattr('app.routers.cardapios._agora_brasilia', lambda: agora + timedelta(hours=4))
+    with pytest.raises(HTTPException) as erro:
+        cardapio_publicado(1, cenario, evento_id=9)
+    assert erro.value.status_code == 404
+    assert cardapio_publicado(1, cenario)['cardapio_id'] == 10
+
+
+def test_vinculo_de_evento_respeita_loja_e_termino(cenario):
+    agora = datetime(2026, 12, 12, 12)
+    cenario.add(Evento(evento_id=9, organizacao_id=1, loja_id=1, agendamensal_id=1,
+        eventomodelo_id=1, nmtituloevento='Niver', dtinicioevento=agora, dtfimevento=agora + timedelta(hours=1), statusevento='ATIVO'))
+    cenario.commit()
+    usuario = {'role': 'usuario', 'dscargo': 'SUPERADMIN', 'organizacao_id': 1}
+    with pytest.raises(HTTPException) as erro:
+        vincular_evento_cardapio(10, VinculoEventoIn(evento_id=9), usuario, cenario)
+    assert erro.value.status_code == 409
+    assert cenario.get(Cardapio, 10).evento_id is None
 
 
 def test_disponibilidade_consulta_apenas_itens_ativos(cenario, monkeypatch):

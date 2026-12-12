@@ -149,20 +149,26 @@ def _programacao_vigente(programacao: CardapioProgramacao, agora: datetime) -> b
     return programacao_vigente(programacao, agora)
 
 
-def _itens_cardapio_em_exibicao(db: Session, loja_id: int, agora: datetime) -> dict[int, CardapioItem]:
+def _itens_cardapio_em_exibicao(db: Session, loja_id: int, agora: datetime, evento_id: int | None = None) -> dict[int, CardapioItem]:
+    if evento_id is not None:
+        from app.models.evento import Evento
+        evento = db.query(Evento).filter(Evento.evento_id == evento_id, Evento.loja_id == loja_id, Evento.statusevento == 'ATIVO', Evento.dtfimevento > agora).first()
+        if not evento:
+            return {}
     cardapios = db.query(CardapioLoja, Cardapio).join(
         Cardapio, Cardapio.cardapio_id == CardapioLoja.cardapio_id,
     ).filter(
         CardapioLoja.loja_id == loja_id,
         CardapioLoja.sitassociacao == "ATIVA",
         Cardapio.sitcardapio == "ATIVO",
+        Cardapio.evento_id == evento_id if evento_id is not None else Cardapio.evento_id.is_(None),
     ).order_by(Cardapio.cardapio_id).all()
     candidatos: list[tuple[CardapioLoja, Cardapio, CardapioVersao]] = []
     for associacao, cardapio in cardapios:
         programacoes = db.query(CardapioProgramacao).filter(
             CardapioProgramacao.cardapioloja_id == associacao.cardapioloja_id,
         ).all()
-        if cardapio.tipocardapio != "PRINCIPAL" and not any(
+        if evento_id is None and cardapio.tipocardapio != "PRINCIPAL" and not any(
             _programacao_vigente(programacao, agora)
             for programacao in programacoes
         ):

@@ -17,6 +17,7 @@ from app.models.eventolote import EventoLote
 from app.models.eventolotepreco import EventoLotePreco
 from app.models.evento import Evento
 from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
+from app.models.evento import Evento
 from app.models.beneficio_produto import BeneficioProdutoResgate, BeneficioProdutoCampanha
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
@@ -122,6 +123,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             db.query(CardapioItem)
             .join(CardapioVersao, CardapioVersao.cardapioversao_id == CardapioItem.cardapioversao_id)
             .join(Cardapio, Cardapio.cardapio_id == CardapioVersao.cardapio_id)
+            .outerjoin(Evento, Evento.evento_id == Cardapio.evento_id)
             .join(CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id)
             .filter(
                 CardapioItem.produto_id == produto_id_final,
@@ -130,6 +132,11 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 CardapioLoja.sitassociacao == "ATIVA",
                 CardapioLoja.vendas_habilitadas.is_(True),
                 Cardapio.sitcardapio == "ATIVO",
+                (Cardapio.evento_id.is_(None)) | (
+                    (Evento.loja_id == payload.loja_id) &
+                    (Evento.statusevento == 'ATIVO') &
+                    (Evento.dtfimevento > agora)
+                ),
                 CardapioVersao.statusversao.in_(["PUBLICADA", "PROGRAMADA"]),
                 (CardapioVersao.dtiniciovigencia.is_(None))
                 | (CardapioVersao.dtiniciovigencia <= agora),

@@ -82,6 +82,7 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
     from app.models.reserva_compre_ganhe import ReservaCompreGanhe
     import main  # Registra os relacionamentos.
     from app.models.produto import Produto
+    from app.models.evento import Evento
     from app.routers.carrinho import adicionar_item
     from app.schemas.carrinho import AddItemIn
 
@@ -90,7 +91,7 @@ def test_giro_persiste_ate_pagamento_e_pode_ser_recolocado_no_carrinho(monkeypat
         return "INTEGER"
 
     engine = create_engine("sqlite://")
-    for modelo in (Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
+    for modelo in (Evento, Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, CardapioPrecoLoja, CardapioVersaoPrecoLoja,
                    Carrinho, ItCarrinho, Venda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         modelo.__table__.create(engine)
     with Session(engine, autoflush=False) as db:

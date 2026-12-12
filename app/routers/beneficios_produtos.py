@@ -762,6 +762,12 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
     ):
         raise HTTPException(409, "Esta cortesia não está disponível agora.")
     _validar_cardapio_da_campanha(db, campanha, dados.cardapioitem_id)
+    if dados.cardapioitem_id is not None:
+        from app.routers.produtos import _itens_cardapio_em_exibicao
+        cardapio_item = db.query(Cardapio.evento_id).join(CardapioVersao, CardapioVersao.cardapio_id == Cardapio.cardapio_id).join(CardapioItem, CardapioItem.cardapioversao_id == CardapioVersao.cardapioversao_id).filter(CardapioItem.cardapioitem_id == dados.cardapioitem_id).first()
+        evento_id = cardapio_item[0] if cardapio_item else None
+        if evento_id is not None and not any(int(item.cardapioitem_id) == dados.cardapioitem_id for item in _itens_cardapio_em_exibicao(db, campanha.loja_id, agora, evento_id=evento_id).values()):
+            raise HTTPException(409, 'O cardápio deste evento não está disponível.')
     if _cortesia_ja_resgatada(db, cliente_id=dados.cliente_id, campanha_id=campanha_id, bloquear=True):
         raise HTTPException(409, "Você já resgatou sua cortesia nesta promoção.")
     total = _total_resgates_validos(db, campanha_id)

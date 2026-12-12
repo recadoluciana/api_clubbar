@@ -1019,6 +1019,7 @@ CREATE INDEX idx_produto_org_sit_nome
 
 CREATE TABLE cardapio (
   cardapio_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  evento_id BIGINT NULL,
   organizacao_id BIGINT NOT NULL,
   nmcardapio VARCHAR(120) NOT NULL,
   tipocardapio ENUM('PRINCIPAL','ESPECIAL') NOT NULL DEFAULT 'PRINCIPAL',
@@ -1595,6 +1596,9 @@ CREATE TABLE evento (
   CHECK (qtcapacidadeevento IS NULL OR qtcapacidadeevento > 0),
   CHECK (qtreservainterna >= 0)
 ) ENGINE=InnoDB DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+ALTER TABLE cardapio ADD UNIQUE KEY uk_cardapio_evento (evento_id),
+  ADD CONSTRAINT fk_cardapio_evento FOREIGN KEY (evento_id) REFERENCES evento(evento_id) ON DELETE RESTRICT;
 
 CREATE TABLE eventodescricao (
   evento_id                 BIGINT PRIMARY KEY,
