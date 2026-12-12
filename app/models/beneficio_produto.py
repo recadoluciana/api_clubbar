@@ -13,6 +13,7 @@ class BeneficioProdutoCampanha(Base):
     loja_id = Column(BigInteger, ForeignKey("loja.loja_id"), nullable=False, index=True)
     produto_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=False, index=True)
     produto_brinde_id = Column(BigInteger, ForeignKey("produto.produto_id"), nullable=True)
+    cardapio_id = Column(BigInteger, ForeignKey("cardapio.cardapio_id"), nullable=True, index=True)
     tipo = Column(String(20), nullable=False)  # CORTESIA | PERCENTUAL | PACOTE | ROLETA | COMPRE_GANHE
     nmcampanha = Column(String(120), nullable=False)
     dthrinicio = Column(DateTime, nullable=False)

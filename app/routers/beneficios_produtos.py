@@ -22,12 +22,14 @@ from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
+from app.models.cardapio import Cardapio, CardapioLoja, CardapioItem, CardapioVersao
 from app.models.pagvenda import PagVenda
 from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
 from app.services.venda_service import gerar_token_qr
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.services.notificacao_produtos_service import enviar_confirmacao_produtos_sem_bloquear
+from app.services.escopo_campanha import validar_cardapio_da_campanha as _validar_cardapio_da_campanha
 from app.utils.datetime_utils import FUSO_BRASIL
 
 router = APIRouter(prefix="/beneficios-produtos", tags=["Benefícios de produtos"])
@@ -44,6 +46,7 @@ class CampanhaIn(BaseModel):
     produto_id: int
     tipo: str = Field(pattern="^(CORTESIA|PERCENTUAL|PACOTE|ROLETA|COMPRE_GANHE)$")
     produto_brinde_id: int | None = Field(default=None, ge=1)
+    cardapio_id: int | None = Field(default=None, ge=1)
     nmcampanha: str = Field(min_length=2, max_length=120)
     dthrinicio: datetime
     dthrfim: datetime | None = None
@@ -100,6 +103,7 @@ class CampanhaIn(BaseModel):
 class GiroIn(BaseModel):
     cliente_id: int
     carrinho_id: int | None = None
+    cardapioitem_id: int | None = None
 
 
 class SituacaoCampanhaIn(BaseModel):
@@ -165,6 +169,8 @@ def _validar_nao_sobrepoe_campanha(
             BeneficioProdutoCampanha.dthrfim >= dados.dthrinicio,
         ),
     ]
+    if dados.cardapio_id is not None:
+        filtros.append(or_(BeneficioProdutoCampanha.cardapio_id.is_(None), BeneficioProdutoCampanha.cardapio_id == dados.cardapio_id))
     if dados.dthrfim is not None:
         filtros.append(BeneficioProdutoCampanha.dthrinicio <= dados.dthrfim)
     if campanha_id_atual is not None:
@@ -198,6 +204,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "campanha_id": int(item.beneficioprodutocampanha_id),
         "organizacao_id": int(item.organizacao_id), "loja_id": int(item.loja_id),
         "produto_id": int(item.produto_id), "tipo": item.tipo, "nmcampanha": item.nmcampanha,
+        "cardapio_id": int(item.cardapio_id) if item.cardapio_id is not None else None,
         "produto_brinde_id": int(item.produto_brinde_id) if item.produto_brinde_id is not None else None,
         "dthrinicio": item.dthrinicio, "dthrfim": item.dthrfim, "qtlimite": item.qtlimite,
         "validade_ticket_dias": item.validade_ticket_dias,
@@ -389,6 +396,23 @@ def _validar_escopo(db: Session, dados: CampanhaIn, usuario: dict) -> None:
     if not loja or not produto:
         raise HTTPException(404, "Loja ou produto não encontrado.")
     validar_mutacao_loja(usuario, dados.organizacao_id, dados.loja_id)
+    if dados.cardapio_id is not None:
+        vinculo = db.query(Cardapio).join(CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id).filter(
+            Cardapio.cardapio_id == dados.cardapio_id,
+            Cardapio.organizacao_id == dados.organizacao_id,
+            CardapioLoja.loja_id == dados.loja_id,
+            CardapioLoja.sitassociacao == 'ATIVA',
+        ).first()
+        if not vinculo:
+            raise HTTPException(404, "Cardápio não associado a esta loja.")
+        produto_no_cardapio = db.query(CardapioItem.cardapioitem_id).join(
+            CardapioVersao, CardapioVersao.cardapioversao_id == CardapioItem.cardapioversao_id,
+        ).filter(CardapioVersao.cardapio_id == dados.cardapio_id,
+                 CardapioVersao.statusversao.in_(['RASCUNHO', 'PUBLICADA', 'PROGRAMADA']),
+                 CardapioItem.produto_id == dados.produto_id,
+                 CardapioItem.sititem == 'ATIVO').first()
+        if not produto_no_cardapio:
+            raise HTTPException(409, "O produto não está neste cardápio.")
     if dados.tipo == "COMPRE_GANHE":
         brinde = db.query(Produto).filter(
             Produto.produto_id == dados.produto_brinde_id,
@@ -442,6 +466,8 @@ def criar_campanha(dados: CampanhaIn, usuario: dict = Depends(get_usuario_logado
     _validar_escopo(db, dados, usuario)
     _validar_nao_sobrepoe_campanha(db, dados)
     valores = dados.model_dump()
+    if 'cardapio_id' not in dados.model_fields_set:
+        valores.pop('cardapio_id', None)
     valores['consumo_dias'] = ','.join(map(str, dados.consumo_dias)) if dados.consumo_dias is not None else None
     item = BeneficioProdutoCampanha(**valores)
     db.add(item); db.commit(); db.refresh(item)
@@ -454,6 +480,8 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
     if not item: raise HTTPException(404, "Campanha não encontrada.")
     if item.organizacao_id != dados.organizacao_id or item.loja_id != dados.loja_id:
         raise HTTPException(404, "Campanha não encontrada.")
+    if 'cardapio_id' not in dados.model_fields_set:
+        dados = dados.model_copy(update={'cardapio_id': item.cardapio_id})
     _validar_escopo(db, dados, usuario)
     _validar_nao_sobrepoe_campanha(
         db,
@@ -488,7 +516,7 @@ def alterar_situacao_campanha(campanha_id: int, dados: SituacaoCampanhaIn, usuar
     if dados.situacao == "ATIVA" and item.situacao != "ATIVA":
         ativacao = SimpleNamespace(**{chave: getattr(item, chave) for chave in (
             'organizacao_id', 'loja_id', 'produto_id', 'produto_brinde_id',
-            'tipo', 'dthrinicio', 'dthrfim'
+            'tipo', 'dthrinicio', 'dthrfim', 'cardapio_id'
         )}, situacao="ATIVA")
         _validar_escopo(db, ativacao, usuario)
         _validar_nao_sobrepoe_campanha(db, ativacao, campanha_id_atual=campanha_id)
@@ -520,6 +548,7 @@ def ofertas_ativas(
     cliente_id: int | None = None,
     usuario: dict | None = Depends(get_usuario_opcional),
     db: Session = Depends(get_db),
+    cardapio_id: int | None = None,
 ):
     # As ofertas são públicas para que visitantes também as conheçam. A sessão
     # só é necessária para indicar se o próprio cliente já possui a cortesia.
@@ -531,6 +560,7 @@ def ofertas_ativas(
     itens = db.query(BeneficioProdutoCampanha).filter(
         BeneficioProdutoCampanha.loja_id == loja_id,
         BeneficioProdutoCampanha.situacao == "ATIVA",
+        or_(BeneficioProdutoCampanha.cardapio_id.is_(None), BeneficioProdutoCampanha.cardapio_id == cardapio_id) if cardapio_id is not None else BeneficioProdutoCampanha.cardapio_id.is_(None),
         BeneficioProdutoCampanha.tipo.in_(("CORTESIA", "PERCENTUAL", "PACOTE", "ROLETA", "COMPRE_GANHE")),
         BeneficioProdutoCampanha.dthrinicio <= agora,
         or_(
@@ -625,6 +655,7 @@ def _campanha_do_giro(db: Session, campanha_id: int, dados: GiroProdutoIn):
     ).with_for_update().first()
     if not campanha:
         raise HTTPException(409, "Esta roleta não está disponível.")
+    _validar_cardapio_da_campanha(db, campanha, dados.cardapioitem_id)
     return campanha
 
 
@@ -730,6 +761,7 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
         or not _periodo_ativo(campanha, agora)
     ):
         raise HTTPException(409, "Esta cortesia não está disponível agora.")
+    _validar_cardapio_da_campanha(db, campanha, dados.cardapioitem_id)
     if _cortesia_ja_resgatada(db, cliente_id=dados.cliente_id, campanha_id=campanha_id, bloquear=True):
         raise HTTPException(409, "Você já resgatou sua cortesia nesta promoção.")
     total = _total_resgates_validos(db, campanha_id)
