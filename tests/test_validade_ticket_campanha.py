@@ -37,6 +37,19 @@ def campanha(tipo='CORTESIA', dias=7):
         loja_id=1, produto_id=3, tipo=tipo, nmcampanha='Teste',
         dthrinicio=datetime(2025,1,1), situacao='ATIVA', validade_ticket_dias=dias)
 
+
+def test_pagamento_preserva_limite_de_evento_ao_definir_validade_da_loja(db, monkeypatch):
+    fim = datetime(2026, 12, 13, 23)
+    db.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='1', idvalidadeprod='S', nrdiavalidade=90))
+    db.add(Venda(venda_id=7, organizacao_id=1, loja_id=1, cliente_id=2, tipovenda='PRODUTO', sitvenda='PENDENTE'))
+    db.add(ItVenda(venda_id=7, tipoitem='PRODUTO', produto_id=3, vrunititvenda=10, qrtokenitvenda='evento', evento_produto_id=1, dtexpiraevento=fim))
+    db.add(PagVenda(venda_id=7, dsmetodopag='PIX', vrpagvenda=10, sitpagvenda='PENDENTE'))
+    db.commit()
+    monkeypatch.setattr('app.services.pagamento_status_service.validar_cortesias_da_venda', lambda *args: None)
+    set_venda_como_paga(db, venda_id=7, gateway='MERCADO_PAGO', finalizar_carrinho=False)
+    db.flush()
+    assert db.query(ItVenda).filter_by(venda_id=7).one().dtexpiraevento == fim
+
 @pytest.mark.parametrize('dias,controle,esperado', [(7,'S',7),(7,'N',7),(None,'S',90),(None,'N',None)])
 def test_validade_cortesia(db, dias, controle, esperado):
     db.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181', idvalidadeprod=controle, nrdiavalidade=90))

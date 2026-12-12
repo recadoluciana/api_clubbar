@@ -76,8 +76,8 @@ def test_filtros_separam_expirados_pendentes_e_retirados():
     hoje = date(2026, 12, 7)
     engine = create_engine('sqlite://')
     with engine.begin() as conn:
-        conn.execute(text('CREATE TABLE itvenda (itvenda_id INTEGER, identregaitvenda TEXT, dtexpiraitvenda DATE)'))
-        conn.execute(text("INSERT INTO itvenda VALUES (1, 'NAO', NULL), (2, 'NAO', '2026-12-07'), (3, 'NAO', '2026-12-06'), (4, 'SIM', '2026-12-06')"))
+        conn.execute(text('CREATE TABLE itvenda (itvenda_id INTEGER, identregaitvenda TEXT, dtexpiraitvenda DATE, dtexpiraevento DATETIME)'))
+        conn.execute(text("INSERT INTO itvenda VALUES (1, 'NAO', NULL, NULL), (2, 'NAO', '2026-12-07', NULL), (3, 'NAO', '2026-12-06', NULL), (4, 'SIM', '2026-12-06', NULL)"))
         def ids(situacao):
             return set(conn.execute(select(ItVenda.__table__.c.itvenda_id).where(_filtro_situacao_produto(situacao, hoje))).scalars())
         assert ids('PENDENTES') == {1, 2}

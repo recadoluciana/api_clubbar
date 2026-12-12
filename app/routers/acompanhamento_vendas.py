@@ -192,14 +192,15 @@ def _resumo_financeiro_ingressos(db, evento_id):
 
 
 def _filtro_situacao_produto(situacao: str, hoje: date):
+    agora = datetime.now(_FUSO_BRASIL).replace(tzinfo=None)
     if situacao == "PENDENTES":
         return (ItVenda.identregaitvenda != "SIM") & or_(
             ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= hoje,
-        )
+        ) & or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > agora)
     if situacao == "RETIRADOS":
         return ItVenda.identregaitvenda == "SIM"
     if situacao == "EXPIRADOS":
-        return (ItVenda.identregaitvenda != "SIM") & (ItVenda.dtexpiraitvenda < hoje)
+        return (ItVenda.identregaitvenda != "SIM") & or_(ItVenda.dtexpiraitvenda < hoje, ItVenda.dtexpiraevento <= agora)
     return None
 
 
@@ -249,6 +250,7 @@ def listar_compras_produtos(
             pagamentos_por_venda.c.provedor_pagamento,
             ItVenda.identregaitvenda,
             ItVenda.dtexpiraitvenda,
+            ItVenda.dtexpiraevento,
             ItVenda.dtentregaitvenda,
             ItVenda.nmuserentregaitvenda,
             Venda.venda_id,
@@ -299,6 +301,8 @@ def listar_compras_produtos(
     for row in rows:
         retirado = (row.identregaitvenda or "NAO").upper() == "SIM"
         validade = row.dtexpiraitvenda
+        validade_evento = getattr(row, 'dtexpiraevento', None)
+        agora = datetime.now(_FUSO_BRASIL).replace(tzinfo=None)
         quantidade = int(row.qtitvenda or 0)
         preco_unitario = _dinheiro(row.vrunititvenda)
         bruto = Decimal(str(row.vrunititvenda or 0)) * quantidade
@@ -329,8 +333,8 @@ def listar_compras_produtos(
                 "liquido_estimado": float(liquido) if liquido is not None else None,
                 "dtcompra": iso_utc(row.dtcompra),
                 "retirado": retirado,
-                "expirado": not retirado and validade is not None and validade < hoje,
-                "data_validade": validade.isoformat() if validade else None,
+                "expirado": not retirado and ((validade is not None and validade < hoje) or (validade_evento is not None and validade_evento <= agora)),
+                "data_validade": (validade_evento.isoformat() if validade_evento and (validade is None or validade >= validade_evento.date()) else validade.isoformat() if validade else None),
                 "dtretirada": iso_utc(row.dtentregaitvenda),
                 "responsavel_retirada": row.nmuserentregaitvenda or "",
                 "cortesia": Decimal(str(row.vrunititvenda or 0)) <= 0,

@@ -48,6 +48,7 @@ from app.services.precos_cardapio import preco_item_loja
 from app.services.cliente_service import get_cliente
 from app.services.localidade_entrega_service import resolver_localidade_entrega
 from app.services.venda_service import criar_ou_obter_venda_idempotente, gerar_token_qr
+from app.services.validade_evento_produto import evento_do_item, validar_itens_evento_para_compra
 from app.services.pagamento_status_service import set_venda_como_paga
 from app.services.notificacao_produtos_service import enviar_produtos_confirmados_da_venda
 from app.services.notificacao_ingressos_service import enviar_ingressos_confirmados_da_venda
@@ -306,11 +307,14 @@ async def resgatar_cortesia_produto_direta(
         db.add(venda)
         db.flush()
 
+        evento_produto_id, fim_evento = evento_do_item(db, item.cardapioitem_id)
         item_venda = ItVenda(
             venda_id=venda.venda_id,
             tipoitem='PRODUTO',
             produto_id=produto.produto_id,
             cardapioitem_id=item.cardapioitem_id,
+            evento_produto_id=evento_produto_id,
+            dtexpiraevento=fim_evento,
             qtitvenda=1,
             vrunititvenda=0,
             identregaitvenda='NAO',
@@ -390,6 +394,7 @@ async def resgatar_cortesia_cliente(
         )
         if not itens_recalculados:
             raise HTTPException(status_code=400, detail='Carrinho vazio')
+        validar_itens_evento_para_compra(db, itens_recalculados)
         if Decimal(str(total_recalculado)) > 0:
             raise HTTPException(
                 status_code=422,
@@ -861,6 +866,7 @@ async def pagar_mercado_pago_cliente(
         itens, _ = _recalcular_itens_carrinho(
             db, carrinho['itens'], payload.loja_id, payload.organizacao_id
         )
+        validar_itens_evento_para_compra(db, itens)
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)
         _exigir_valor_positivo(valor_total)
 
@@ -1204,6 +1210,7 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
         agora = datetime.now()
         await _cancelar_tentativas_anteriores(db, carrinho_id)
         itens_recalculados, _ = _recalcular_itens_carrinho(db, itens, payload.loja_id, payload.organizacao_id)
+        validar_itens_evento_para_compra(db, itens_recalculados)
         _, valor_total, valor_taxa = _montar_itens_asaas(itens_recalculados)
         valor_taxa = round(sum(float(item.get("vrtaxaitvenda") or 0) * int(item.get("qtitcarrinho") or 1) for item in itens_recalculados), 2)
         valor_cashback, debitos_cashback = reservar_uso(db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id, loja_id=payload.loja_id, total_produtos=valor_total, valor_solicitado=payload.valor_cashback) if payload.usar_cashback else (Decimal("0"), [])
@@ -1384,6 +1391,7 @@ async def criar_pedido_entrega(
         )
         if not itens_recalculados:
             raise HTTPException(status_code=400, detail='Carrinho vazio')
+        validar_itens_evento_para_compra(db, itens_recalculados)
         if any(item.get('produto_brinde_id') for item in itens_recalculados):
             raise HTTPException(409, 'A promoção Compre e ganhe está disponível para pagamento online. Escolha PIX ou cartão.')
 
@@ -1514,6 +1522,7 @@ async def pagar_asaas(
             payload.loja_id,
             payload.organizacao_id,
         )
+        validar_itens_evento_para_compra(db, itens_recalculados)
 
         carrinho_id = int(carrinho.get("carrinho_id") or 0)
 

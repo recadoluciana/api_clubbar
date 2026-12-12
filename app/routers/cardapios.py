@@ -1390,6 +1390,23 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
         versao = db.query(CardapioVersao).filter(CardapioVersao.cardapio_id == cardapio.cardapio_id, CardapioVersao.statusversao.in_(["PUBLICADA", "PROGRAMADA"]), func.coalesce(CardapioVersao.dtiniciovigencia, agora) <= agora).filter((CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora)).order_by(CardapioVersao.nrversao.desc()).first()
         if versao: candidatos.append((associacao, cardapio, versao))
     if not candidatos:
+        # QR Codes antigos apontam apenas para a loja. Se não houver cardápio
+        # normal e existir um único cardápio de evento vigente, preserve o acesso.
+        if evento_id is None:
+            eventos_vigentes = db.query(Cardapio.evento_id).join(
+                CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id,
+            ).join(Evento, Evento.evento_id == Cardapio.evento_id).join(
+                CardapioVersao, CardapioVersao.cardapio_id == Cardapio.cardapio_id,
+            ).filter(
+                CardapioLoja.loja_id == loja_id, CardapioLoja.sitassociacao == 'ATIVA',
+                Cardapio.sitcardapio == 'ATIVO', Evento.loja_id == loja_id,
+                Evento.statusevento == 'ATIVO', Evento.dtfimevento > agora,
+                CardapioVersao.statusversao.in_(['PUBLICADA', 'PROGRAMADA']),
+                func.coalesce(CardapioVersao.dtiniciovigencia, agora) <= agora,
+                (CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora),
+            ).distinct().all()
+            if len(eventos_vigentes) == 1:
+                return cardapio_publicado(loja_id, db, somente_disponibilidade, eventos_vigentes[0][0])
         raise HTTPException(404, "Nenhum cardápio publicado para esta loja no momento.")
     # Um especial vigente substitui o único cardápio principal da loja.
     # A validação de períodos impede mais de um especial vigente por vez.

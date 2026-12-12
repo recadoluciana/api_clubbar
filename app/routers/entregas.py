@@ -62,6 +62,9 @@ def _validar_horario_consumo(item, agora=None):
     if (inicio is None) != (fim is None) or (inicio is not None and inicio == fim):
         raise HTTPException(409, "Horário de consumo da ficha inválido. Procure o suporte.")
     instante = agora or _agora_brasil()
+    limite_evento = getattr(item, 'dtexpiraevento', None)
+    if limite_evento is not None and instante >= limite_evento:
+        raise HTTPException(409, 'Esta ficha expirou com o encerramento do evento.')
     hora = instante.time()
     horario_valido = inicio is None or (inicio <= hora < fim if inicio < fim else hora >= inicio or hora < fim)
     permitidos = None
@@ -165,6 +168,7 @@ def _produto_pendente_e_valido() -> list:
             ItVenda.dtexpiraitvenda.is_(None),
             ItVenda.dtexpiraitvenda >= _hoje_brasil(),
         ),
+        or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > _agora_brasil()),
     ]
 
 
@@ -730,6 +734,7 @@ def listar_itens_nao_entregues(
             ItVenda.vrtaxaitvenda,
             ItVenda.dsobsitvenda,
             ItVenda.dtexpiraitvenda,
+            ItVenda.dtexpiraevento,
             ItVenda.consumo_inicio,
             ItVenda.consumo_fim,
             ItVenda.consumo_dias,
@@ -789,6 +794,7 @@ def listar_itens_nao_entregues(
                         ItVenda.dtexpiraitvenda.is_(None),
                         ItVenda.dtexpiraitvenda >= hoje,
                     )
+                    & or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > agora)
                 ),
                 (
                     (ItVenda.tipoitem == "INGRESSO")
@@ -855,7 +861,13 @@ def listar_itens_nao_entregues(
             "vrtaxaitvenda": float(row.vrtaxaitvenda) if row.vrtaxaitvenda is not None else None,
             "dsobsitvenda": row.dsobsitvenda,
             "dtexpiraitvenda": row.dtexpiraitvenda,
-            "dtexpiraitvenda_fmt": row.dtexpiraitvenda.strftime("%d/%m/%Y") if row.dtexpiraitvenda else None,
+            "dtexpiraevento": row.dtexpiraevento,
+            "dtexpiraevento_restante_segundos": max(0, (row.dtexpiraevento - _agora_brasil()).total_seconds()) if row.dtexpiraevento else None,
+            "dtexpiraitvenda_fmt": (
+                row.dtexpiraevento.strftime("%d/%m/%Y às %H:%M")
+                if row.dtexpiraevento and (not row.dtexpiraitvenda or row.dtexpiraitvenda >= row.dtexpiraevento.date())
+                else row.dtexpiraitvenda.strftime("%d/%m/%Y") if row.dtexpiraitvenda else None
+            ),
             "consumo_inicio": row.consumo_inicio.isoformat(timespec="minutes") if row.consumo_inicio else None,
             "consumo_fim": row.consumo_fim.isoformat(timespec="minutes") if row.consumo_fim else None,
             "consumo_dias": [int(d) for d in row.consumo_dias.split(',')] if row.consumo_dias else None,
@@ -1763,6 +1775,7 @@ def get_qt_itens_naoentregues(
                             ItVenda.dtexpiraitvenda.is_(None),
                             ItVenda.dtexpiraitvenda >= _hoje_brasil(),
                         )
+                        & or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > _agora_brasil())
                     ),
                     (
                         (ItVenda.tipoitem == "INGRESSO")
@@ -1832,6 +1845,7 @@ def listar_lojas_com_retirada_pendente(
                         ItVenda.dtexpiraitvenda.is_(None),
                         ItVenda.dtexpiraitvenda >= _hoje_brasil(),
                     )
+                    & or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > _agora_brasil())
                 ),
                 (
                     (ItVenda.tipoitem == "INGRESSO")

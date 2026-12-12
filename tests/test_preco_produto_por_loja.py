@@ -66,6 +66,14 @@ def test_cardapio_evento_separado_e_indisponivel_ao_terminar(cenario, monkeypatc
     cenario.commit()
     assert cardapio_publicado(1, cenario)['cardapio_id'] == 10
     assert cardapio_publicado(1, cenario, evento_id=9)['cardapio_id'] == 50
+    normal = cenario.query(CardapioLoja).filter_by(cardapioloja_id=11).one()
+    normal.sitassociacao = 'INATIVA'
+    cenario.flush()
+    legado = cardapio_publicado(1, cenario)
+    assert legado['cardapio_id'] == 50
+    assert legado['evento_fim'] == agora + timedelta(hours=4)
+    normal.sitassociacao = 'ATIVA'
+    cenario.flush()
     assert _itens_cardapio_em_exibicao(cenario, 1, agora)[3].cardapioitem_id == 30
     assert _itens_cardapio_em_exibicao(cenario, 1, agora, evento_id=9)[3].cardapioitem_id == 54
     assert not _itens_cardapio_em_exibicao(cenario, 1, agora + timedelta(hours=4), evento_id=9)

@@ -78,7 +78,8 @@ def _fichas(db, loja_id, cliente_id, hoje):
                 Venda.sitvenda == 'PAGA', ItVenda.tipoitem == 'PRODUTO',
                 ItVenda.sititvenda == 'ATIVO', ItVenda.identregaitvenda == 'NAO',
                 ~db.query(PedidoEntrega.pedidoentrega_id).filter(PedidoEntrega.venda_id == Venda.venda_id).exists(),
-                or_(ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= hoje))
+                or_(ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= hoje),
+                or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > agora_brasil()))
         .group_by(Produto.nmproduto, ItVenda.dtexpiraitvenda)
         .order_by(ItVenda.dtexpiraitvenda, Produto.nmproduto)
         .all())
@@ -155,7 +156,8 @@ def processar(db, agora=None):
                     ItVenda.tipoitem == 'PRODUTO', ItVenda.sititvenda == 'ATIVO',
                     ItVenda.identregaitvenda == 'NAO',
                     ~db.query(PedidoEntrega.pedidoentrega_id).filter(PedidoEntrega.venda_id == Venda.venda_id).exists(),
-                    or_(ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= agora.date()))
+                    or_(ItVenda.dtexpiraitvenda.is_(None), ItVenda.dtexpiraitvenda >= agora.date()),
+                    or_(ItVenda.dtexpiraevento.is_(None), ItVenda.dtexpiraevento > agora))
             .distinct().all())
         for (cliente_id,) in clientes:
             for canal in ('email', 'push'):
