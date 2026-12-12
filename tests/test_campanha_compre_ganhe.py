@@ -15,6 +15,8 @@ from app.models.produto import Produto
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
+from app.models.cardapio import Cardapio, CardapioLoja, CardapioVersao, CardapioItem
+from app.services.escopo_campanha import validar_cardapio_da_campanha
 from app.routers import beneficios_produtos as router
 
 @compiles(BigInteger, 'sqlite')
@@ -24,7 +26,7 @@ def _sqlite_bigint(_type, _compiler, **_kwargs):
 @pytest.fixture
 def db():
     engine = create_engine('sqlite://')
-    for model in (Loja, Produto, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
+    for model in (Loja, Produto, Cardapio, CardapioLoja, CardapioVersao, CardapioItem, BeneficioProdutoCampanha, BeneficioProdutoResgate, ReservaCompreGanhe):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181'))
@@ -134,6 +136,30 @@ def test_dias_persistem_na_campanha_e_na_oferta(db):
         assert antiga['consumo_dias'] == [4]
         alterada = router.editar_campanha(campanha_id, router.CampanhaIn(**dados(produto_brinde_id=1, consumo_dias=None)), {}, db)
         assert alterada['consumo_dias'] is None
+
+
+def test_campanha_limitada_a_um_cardapio_e_validada_no_carrinho(db):
+    for menu in (10, 11):
+        db.add(Cardapio(cardapio_id=menu, organizacao_id=1, nmcardapio=f'Menu {menu}'))
+        db.add(CardapioLoja(cardapioloja_id=menu, cardapio_id=menu, loja_id=1, sitassociacao='ATIVA'))
+        db.add(CardapioVersao(cardapioversao_id=menu, cardapio_id=menu, nrversao=1, statusversao='PUBLICADA'))
+        db.add(CardapioItem(cardapioitem_id=menu, cardapioversao_id=menu,
+                            cardapioversaocategoria_id=menu, produto_id=1, vrpreco=28, sititem='ATIVO'))
+    db.commit()
+    with patch.object(router, 'validar_mutacao_loja'):
+        criada = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=1, cardapio_id=10)), {}, db)
+        assert criada['cardapio_id'] == 10
+        assert len(router.ofertas_ativas(1, None, None, db, 10)) == 1
+        assert router.ofertas_ativas(1, None, None, db, 11) == []
+        assert router.ofertas_ativas(1, None, None, db) == []
+        campanha = db.get(BeneficioProdutoCampanha, criada['campanha_id'])
+        validar_cardapio_da_campanha(db, campanha, 10)
+        with pytest.raises(HTTPException):
+            validar_cardapio_da_campanha(db, campanha, 11)
+        com_outro = router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=1, cardapio_id=11)), {}, db)
+        assert com_outro['cardapio_id'] == 11
+        with pytest.raises(HTTPException):
+            router.criar_campanha(router.CampanhaIn(**dados(produto_brinde_id=1)), {}, db)
 
 @pytest.mark.parametrize('brinde_id', [3, 4, 999])
 def test_brinde_de_outra_organizacao_inativo_ou_inexistente(db, brinde_id):

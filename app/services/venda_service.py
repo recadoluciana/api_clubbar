@@ -13,6 +13,7 @@ from app.models.itvenda import ItVenda
 from app.models.pagvenda import PagVenda
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
 from app.utils.datetime_utils import FUSO_BRASIL
+from app.services.escopo_campanha import validar_cardapio_da_campanha
 
 import uuid
 
@@ -223,6 +224,8 @@ def adicionar_itens_produto_venda(
                 raise HTTPException(409, "Este desconto já está vinculado a outra compra.")
 
         campanha_condicao = campanha_premio if premio_id is not None else campanha
+        if campanha_condicao:
+            validar_cardapio_da_campanha(db, campanha_condicao, item.get('cardapioitem_id'))
         horario_consumo = {
             "consumo_inicio": campanha_condicao.consumo_inicio if campanha_condicao else None,
             "consumo_fim": campanha_condicao.consumo_fim if campanha_condicao else None,

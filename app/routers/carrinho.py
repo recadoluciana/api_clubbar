@@ -32,6 +32,7 @@ from app.services.carrinho_service import (
 )
 from app.services.cortesia_produto_service import validar_cortesia_disponivel
 from app.services.precos_cardapio import preco_item_loja
+from app.services.escopo_campanha import validar_cardapio_da_campanha
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
@@ -185,6 +186,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                         BeneficioProdutoCampanha.organizacao_id == payload.organizacao_id,
                         BeneficioProdutoCampanha.tipo == "ROLETA",
                         BeneficioProdutoCampanha.situacao == "ATIVA",
+                        or_(BeneficioProdutoCampanha.cardapio_id.is_(None), BeneficioProdutoCampanha.cardapio_id == db.query(CardapioVersao.cardapio_id).filter(CardapioVersao.cardapioversao_id == item_cardapio.cardapioversao_id).scalar_subquery()),
                         BeneficioProdutoCampanha.dthrinicio <= agora,
                         or_(BeneficioProdutoCampanha.dthrfim.is_(None), BeneficioProdutoCampanha.dthrfim >= agora))
                 .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc())
@@ -220,6 +222,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
                 BeneficioProdutoCampanha.beneficioprodutocampanha_id == resgate.campanha_id).first() if resgate else None
             if not resgate or not campanha or campanha.loja_id != payload.loja_id or campanha.organizacao_id != payload.organizacao_id or (campanha.tipo != "ROLETA" and resgate.dtexpiracao and resgate.dtexpiracao < agora):
                 raise HTTPException(409, "O benefício não está mais disponível.")
+            validar_cardapio_da_campanha(db, campanha, cardapioitem_id_final)
             if resgate.carrinho_id is not None:
                 raise HTTPException(409, "Este giro já foi aplicado.")
             existente = db.query(ItCarrinho.itcarrinho_id).join(Carrinho, Carrinho.carrinho_id == ItCarrinho.carrinho_id).filter(
@@ -259,6 +262,7 @@ def _adicionar_item(payload: AddItemIn, db: Session, *, premio_do_giro: Benefici
             )
             if not campanha_promocional:
                 raise HTTPException(409, "Esta promoção não está mais disponível.")
+            validar_cardapio_da_campanha(db, campanha_promocional, cardapioitem_id_final)
             if payload.beneficio_resgate_id is not None:
                 raise HTTPException(422, "Não combine promoções com um benefício resgatado.")
             if campanha_promocional.tipo == "PACOTE":
