@@ -86,6 +86,23 @@ def test_preco_de_grupo_no_carrinho_pagamento_e_expiracao():
             BeneficioProdutoGrupoItem(grupoitem_id=7, grupo_id=5, produto_id=4)])
         db.commit()
         base = dict(cliente_id=5, organizacao_id=1, loja_id=2, idtipoproduto='P')
+        campanha_valor = BeneficioProdutoCampanha(beneficioprodutocampanha_id=12,
+            organizacao_id=1, loja_id=2, produto_id=3, cardapio_id=8, tipo='VALOR',
+            nmcampanha='Cinco reais de desconto', valor_desconto=5,
+            dthrinicio=agora-timedelta(hours=1), situacao='ATIVA')
+        db.add(campanha_valor)
+        item_original = db.get(CardapioItem, 10)
+        item_original.tipodesconto = 'VALOR'
+        item_original.vrdesconto = 3
+        db.flush()
+        _adicionar_item(AddItemIn(**base, produto_id=3, cardapioitem_id=10, campanha_id=12), db)
+        promocao = db.query(ItCarrinho).filter_by(beneficioprodutocampanha_id=12).one()
+        assert promocao.vrunitario == Decimal('28.00')
+        assert promocao.vrpreco_original == Decimal('33.00')
+        db.delete(promocao)
+        item_original.tipodesconto = 'NENHUM'
+        item_original.vrdesconto = 0
+        db.flush()
         resp = _adicionar_item(AddItemIn(**base, produto_id=3, cardapioitem_id=10, grupoitem_id=6), db)
         _adicionar_item(AddItemIn(**base, produto_id=4, cardapioitem_id=11, grupoitem_id=7), db)
         normal = _adicionar_item(AddItemIn(**base, produto_id=3, cardapioitem_id=10, preco_normal=True), db)

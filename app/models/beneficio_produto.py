@@ -57,6 +57,7 @@ class BeneficioProdutoCampanha(Base):
     vrpacote = Column(Numeric(10, 2), nullable=True)
     # Usado somente em campanhas do tipo PERCENTUAL. Ex.: 20 significa 20% OFF.
     percentual_desconto = Column(Numeric(5, 2), nullable=True)
+    valor_desconto = Column(Numeric(10, 2), nullable=True)
     situacao = Column(String(20), nullable=False, default="ATIVA")
     dtcriacao = Column(DateTime, nullable=False, server_default=func.current_timestamp())
     dtultatu = Column(DateTime, nullable=True, onupdate=func.current_timestamp())

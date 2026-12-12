@@ -45,7 +45,7 @@ class CampanhaIn(BaseModel):
     organizacao_id: int
     loja_id: int
     produto_id: int
-    tipo: str = Field(pattern="^(CORTESIA|PERCENTUAL|PACOTE|ROLETA|COMPRE_GANHE)$")
+    tipo: str = Field(pattern="^(CORTESIA|PERCENTUAL|VALOR|PACOTE|ROLETA|COMPRE_GANHE)$")
     produto_brinde_id: int | None = Field(default=None, ge=1)
     cardapio_id: int | None = Field(default=None, ge=1)
     nmcampanha: str = Field(min_length=2, max_length=120)
@@ -67,6 +67,7 @@ class CampanhaIn(BaseModel):
     percentual_desconto: Decimal | None = Field(
         default=None, gt=0, lt=100, max_digits=5, decimal_places=2,
     )
+    valor_desconto: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
     situacao: str = Field(default="ATIVA", pattern="^(ATIVA|INATIVA)$")
 
     @model_validator(mode="after")
@@ -99,10 +100,18 @@ class CampanhaIn(BaseModel):
                 raise ValueError("Informe o percentual de desconto da promoção.")
             self.qtitenspacote = None
             self.vrpacote = None
+        elif self.tipo == "VALOR":
+            if self.valor_desconto is None:
+                raise ValueError("Informe o valor do desconto da promoção.")
+            self.qtitenspacote = None
+            self.vrpacote = None
+            self.percentual_desconto = None
         else:
             self.qtitenspacote = None
             self.vrpacote = None
             self.percentual_desconto = None
+        if self.tipo != "VALOR":
+            self.valor_desconto = None
         return self
 
 
@@ -200,7 +209,8 @@ def _validar_nao_sobrepoe_campanha(
         BeneficioProdutoCampanha.organizacao_id == dados.organizacao_id,
         BeneficioProdutoCampanha.loja_id == dados.loja_id,
         BeneficioProdutoCampanha.produto_id == dados.produto_id,
-        BeneficioProdutoCampanha.tipo == dados.tipo,
+        (BeneficioProdutoCampanha.tipo.in_(("PERCENTUAL", "VALOR"))
+         if dados.tipo in ("PERCENTUAL", "VALOR") else BeneficioProdutoCampanha.tipo == dados.tipo),
         BeneficioProdutoCampanha.situacao == "ATIVA",
         or_(
             BeneficioProdutoCampanha.dthrfim.is_(None),
@@ -224,6 +234,7 @@ def _validar_nao_sobrepoe_campanha(
     tipos = {
         "CORTESIA": "cortesia",
         "PERCENTUAL": "promoção percentual",
+        "VALOR": "promoção por valor",
         "PACOTE": "promoção por quantidade",
         "ROLETA": "roleta",
         "COMPRE_GANHE": "compre e ganhe",
@@ -261,6 +272,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
             if item.percentual_desconto is not None
             else None
         ),
+        "valor_desconto": float(item.valor_desconto) if item.valor_desconto is not None else None,
     }
     if resgates is not None:
         dados["resgates"] = resgates
@@ -353,7 +365,7 @@ def _total_utilizacoes_confirmadas(db: Session, campanha: BeneficioProdutoCampan
             BeneficioProdutoResgate.campanha_id == campanha_id,
             BeneficioProdutoResgate.situacao.in_(situacoes),
         ).scalar() or 0)
-    if campanha.tipo in ("PACOTE", "PERCENTUAL"):
+    if campanha.tipo in ("PACOTE", "PERCENTUAL", "VALOR"):
         unidades = int(db.query(func.count(ItVenda.itvenda_id)).join(
             Venda, Venda.venda_id == ItVenda.venda_id,
         ).filter(
@@ -485,7 +497,7 @@ def listar_campanhas(loja_id: int, organizacao_id: int, usuario: dict = Depends(
                 else _total_pacotes_vendidos(db, i)
                 if i.tipo == "PACOTE"
                 else _total_unidades_promocionais(db, i)
-                if i.tipo == "PERCENTUAL"
+                if i.tipo in ("PERCENTUAL", "VALOR")
                 else _total_roletas_utilizadas(db, int(i.beneficioprodutocampanha_id))
                 if i.tipo == "ROLETA"
                 else _total_resgates_validos(db, int(i.beneficioprodutocampanha_id))
@@ -717,7 +729,7 @@ def ofertas_ativas(
         BeneficioProdutoCampanha.loja_id == loja_id,
         BeneficioProdutoCampanha.situacao == "ATIVA",
         or_(BeneficioProdutoCampanha.cardapio_id.is_(None), BeneficioProdutoCampanha.cardapio_id == cardapio_id) if cardapio_id is not None else BeneficioProdutoCampanha.cardapio_id.is_(None),
-        BeneficioProdutoCampanha.tipo.in_(("CORTESIA", "PERCENTUAL", "PACOTE", "ROLETA", "COMPRE_GANHE")),
+        BeneficioProdutoCampanha.tipo.in_(("CORTESIA", "PERCENTUAL", "VALOR", "PACOTE", "ROLETA", "COMPRE_GANHE")),
         BeneficioProdutoCampanha.dthrinicio <= agora,
         or_(
             BeneficioProdutoCampanha.dthrfim.is_(None),
@@ -743,7 +755,7 @@ def ofertas_ativas(
             else _total_pacotes_vendidos(db, item)
             if item.tipo == "PACOTE"
             else _total_unidades_promocionais(db, item)
-            if item.tipo == "PERCENTUAL"
+            if item.tipo in ("PERCENTUAL", "VALOR")
             else _total_roletas_utilizadas(db, int(item.beneficioprodutocampanha_id))
             if item.tipo == "ROLETA"
             else _total_resgates_validos(db, int(item.beneficioprodutocampanha_id))
