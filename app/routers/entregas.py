@@ -590,7 +590,7 @@ def _fim_efetivo_evento(db: Session, evento: Evento | None) -> datetime | None:
 
 
 def _validar_data_do_ingresso(db: Session, evento: Evento | None, item: ItVenda) -> None:
-    """Permite a entrada de três horas antes até o término efetivo do evento."""
+    """Impede a validação depois do término efetivo do evento."""
     if (item.tipoitem or "").upper() != "INGRESSO" or not evento:
         return
     if not evento.dtinicioevento:
@@ -603,20 +603,6 @@ def _validar_data_do_ingresso(db: Session, evento: Evento | None, item: ItVenda)
             status_code=409,
             detail="Este ingresso pertence a um evento já encerrado e não pode mais ser utilizado.",
         )
-
-    abertura = evento.dtinicioevento - timedelta(hours=3)
-    if agora >= abertura:
-        return
-
-    data_formatada = evento.dtinicioevento.strftime("%d/%m/%Y às %H:%M")
-    abertura_formatada = abertura.strftime("%d/%m/%Y às %H:%M")
-    raise HTTPException(
-        status_code=409,
-        detail=(
-            "Este ingresso é válido para o evento em "
-            f"{data_formatada}. A validação estará disponível a partir de {abertura_formatada}."
-        ),
-    )
 
 def _limite_entrada_cortesia(evento: Evento | None, preco: EventoLotePreco | None) -> datetime | None:
     if (
