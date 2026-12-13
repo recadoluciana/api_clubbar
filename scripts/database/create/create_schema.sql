@@ -2376,6 +2376,7 @@ CREATE TABLE beneficioprodutocampanha (
   dthrfim datetime DEFAULT NULL,
   qtlimite int DEFAULT NULL,
   limite_cliente_dia int NOT NULL DEFAULT '1',
+  permitir_novo_apos_retirada tinyint(1) NOT NULL DEFAULT '0',
   qtitenspacote int DEFAULT NULL,
   vrpacote decimal(10,2) DEFAULT NULL,
   percentual_desconto decimal(5,2) DEFAULT NULL,

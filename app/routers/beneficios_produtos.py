@@ -60,6 +60,7 @@ class CampanhaIn(BaseModel):
     exibir_apenas_dias_consumo: bool = False
     qtlimite: int | None = Field(default=None, ge=1)
     limite_cliente_dia: int = Field(default=1, ge=1, le=10)
+    permitir_novo_apos_retirada: bool = False
     qtitenspacote: int | None = Field(default=None, ge=2, le=99)
     vrpacote: Decimal | None = Field(
         default=None, gt=0, max_digits=10, decimal_places=2,
@@ -264,6 +265,7 @@ def _campanha_out(item: BeneficioProdutoCampanha, *, resgates: int | None = None
         "exibir_apenas_dias_consumo": bool(getattr(item, 'exibir_apenas_dias_consumo', False)),
         "mostrar_fim_cardapio": bool(item.mostrar_fim_cardapio),
         "limite_cliente_dia": int(item.limite_cliente_dia or 1), "situacao": item.situacao,
+        "permitir_novo_apos_retirada": bool(item.permitir_novo_apos_retirada),
         "status_periodo": _status_periodo(item),
         "qtitenspacote": int(item.qtitenspacote) if item.qtitenspacote else None,
         "vrpacote": float(item.vrpacote) if item.vrpacote is not None else None,
@@ -386,6 +388,23 @@ def _cortesia_ja_resgatada(db: Session, *, cliente_id: int, campanha_id: int, bl
     if bloquear:
         consulta = consulta.with_for_update()
     return consulta.first() is not None
+
+
+def _cortesia_bloqueada(db: Session, *, cliente_id: int, campanha, bloquear: bool = False) -> bool:
+    campanha_id = int(campanha.beneficioprodutocampanha_id)
+    if not getattr(campanha, 'permitir_novo_apos_retirada', False):
+        return _cortesia_ja_resgatada(db, cliente_id=cliente_id, campanha_id=campanha_id, bloquear=bloquear)
+    # Uma ficha expirada ou cancelada não equivale a uma retirada confirmada.
+    consulta = (db.query(BeneficioProdutoResgate.beneficioprodutoresgate_id, ItVenda.identregaitvenda)
+        .outerjoin(ItVenda, ItVenda.beneficioprodutoresgate_id == BeneficioProdutoResgate.beneficioprodutoresgate_id)
+        .filter(BeneficioProdutoResgate.cliente_id == cliente_id,
+                BeneficioProdutoResgate.campanha_id == campanha_id,
+                BeneficioProdutoResgate.venda_id.isnot(None))
+        .order_by(BeneficioProdutoResgate.beneficioprodutoresgate_id.desc()))
+    if bloquear:
+        consulta = consulta.with_for_update()
+    ultimo = consulta.first()
+    return ultimo is not None and (ultimo.identregaitvenda or '').upper() != 'SIM'
 
 
 def _tem_cortesia_pendente(db: Session, *, cliente_id: int, produto_id: int, campanha_id: int | None = None) -> bool:
@@ -657,6 +676,8 @@ def editar_campanha(campanha_id: int, dados: CampanhaIn, usuario: dict = Depends
         valores.pop('consumo_dias', None)
     if 'exibir_apenas_dias_consumo' not in dados.model_fields_set:
         valores.pop('exibir_apenas_dias_consumo', None)
+    if 'permitir_novo_apos_retirada' not in dados.model_fields_set:
+        valores.pop('permitir_novo_apos_retirada', None)
     if valores.get('exibir_apenas_dias_consumo', item.exibir_apenas_dias_consumo) and not valores.get('consumo_dias', item.consumo_dias):
         raise HTTPException(422, 'Selecione os dias de consumo para limitar a exibição.')
     if "validade_ticket_dias" not in dados.model_fields_set:
@@ -762,7 +783,7 @@ def ofertas_ativas(
         )
         ja_resgatada = (
             item.tipo == "CORTESIA" and cliente_id is not None
-            and _cortesia_ja_resgatada(db, cliente_id=cliente_id, campanha_id=int(item.beneficioprodutocampanha_id))
+            and _cortesia_bloqueada(db, cliente_id=cliente_id, campanha=item)
         )
         cortesia_pendente = (
             item.tipo == "CORTESIA" and cliente_id is not None
@@ -938,7 +959,7 @@ def resgatar_cortesia(campanha_id: int, dados: GiroIn, usuario: dict = Depends(g
         evento_id = cardapio_item[0] if cardapio_item else None
         if evento_id is not None and not any(int(item.cardapioitem_id) == dados.cardapioitem_id for item in _itens_cardapio_em_exibicao(db, campanha.loja_id, agora, evento_id=evento_id).values()):
             raise HTTPException(409, 'O cardápio deste evento não está disponível.')
-    if _cortesia_ja_resgatada(db, cliente_id=dados.cliente_id, campanha_id=campanha_id, bloquear=True):
+    if _cortesia_bloqueada(db, cliente_id=dados.cliente_id, campanha=campanha, bloquear=True):
         raise HTTPException(409, "Você já resgatou sua cortesia nesta promoção.")
     total = _total_resgates_validos(db, campanha_id)
     if campanha.qtlimite is not None and total >= campanha.qtlimite: raise HTTPException(409, "As cortesias desta campanha terminaram.")

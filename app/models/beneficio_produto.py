@@ -52,6 +52,7 @@ class BeneficioProdutoCampanha(Base):
     exibir_apenas_dias_consumo = Column(Boolean, nullable=False, server_default='0')
     qtlimite = Column(Integer, nullable=True)
     limite_cliente_dia = Column(Integer, nullable=False, default=1)
+    permitir_novo_apos_retirada = Column(Boolean, nullable=False, server_default='0')
     # Usado somente em campanhas do tipo PACOTE. Ex.: 3 cervejas por R$ 40.
     qtitenspacote = Column(Integer, nullable=True)
     vrpacote = Column(Numeric(10, 2), nullable=True)
