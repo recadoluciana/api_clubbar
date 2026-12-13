@@ -39,7 +39,7 @@ def test_historico_limita_cliente_e_campanha_e_ignora_sorteio_sem_venda():
 
 def test_segundo_resgate_da_mesma_campanha_e_bloqueado_antes_de_criar_venda():
     db = MagicMock()
-    campanha = SimpleNamespace(tipo='CORTESIA', situacao='ATIVA', dthrinicio=datetime.now()-timedelta(days=1), dthrfim=None)
+    campanha = SimpleNamespace(beneficioprodutocampanha_id=1, tipo='CORTESIA', situacao='ATIVA', dthrinicio=datetime.now()-timedelta(days=1), dthrfim=None)
     db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = campanha
     with patch.object(router, 'exigir_cliente_autenticado'), patch.object(router, '_cortesia_ja_resgatada', return_value=True):
         with pytest.raises(HTTPException) as erro:
@@ -70,4 +70,31 @@ def test_resgate_uma_vez_mesmo_apos_retirada_e_permite_outra_campanha():
         assert [chamada.args[1] for chamada in enviar.call_args_list] == [primeiro['venda_id'], outro['venda_id'], terceiro['venda_id']]
         assert len({primeiro['venda_id'], outro['venda_id'], terceiro['venda_id']}) == 3
         assert db.query(ItVenda).count() == 3
+    engine.dispose()
+
+
+def test_resgate_repetido_somente_depois_da_retirada_quando_habilitado():
+    engine = create_engine('sqlite://')
+    for model in (Loja, BeneficioProdutoCampanha, BeneficioProdutoResgate, Carrinho, Venda, ItVenda, PagVenda):
+        model.__table__.create(engine)
+    with Session(engine) as db:
+        db.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='11222333000181'))
+        db.add(BeneficioProdutoCampanha(beneficioprodutocampanha_id=1, organizacao_id=1, loja_id=1, produto_id=3, tipo='CORTESIA', nmcampanha='Cortesia', dthrinicio=datetime(2025, 1, 1), situacao='ATIVA', permitir_novo_apos_retirada=True))
+        db.commit()
+        with patch.object(router, 'exigir_cliente_autenticado'), patch.object(router, 'enviar_confirmacao_produtos_sem_bloquear'):
+            primeiro = router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
+            item = db.query(ItVenda).filter_by(venda_id=primeiro['venda_id']).one()
+            with pytest.raises(HTTPException) as erro:
+                router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
+            assert erro.value.status_code == 409
+            item.dtexpiraitvenda = datetime(2020, 1, 1).date()
+            db.commit()
+            with pytest.raises(HTTPException):
+                router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
+            item.identregaitvenda = 'SIM'
+            db.commit()
+            segundo = router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
+            assert segundo['venda_id'] != primeiro['venda_id']
+            with pytest.raises(HTTPException):
+                router.resgatar_cortesia(1, router.GiroIn(cliente_id=2), {}, db)
     engine.dispose()
