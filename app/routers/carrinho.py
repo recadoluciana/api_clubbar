@@ -26,6 +26,7 @@ from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 
 from app.schemas.carrinho import AddItemIn, AddItemOut, CarrinhoItemAgrupadoOut,LojaCarrinhoOut,AlterarParticipanteIn
+from app.schemas.revisao_precos import RevisarPrecosIn
 from app.services.carrinho_service import (
     limpar_carrinhos_abertos_cliente,
     limpar_itens_indisponiveis,
@@ -40,6 +41,27 @@ from app.utils.datetime_utils import FUSO_BRASIL
 
 
 router = APIRouter(prefix="/carrinho", tags=["Carrinho"])
+
+
+@router.post('/{carrinho_id}/revisar-precos')
+def revisar_precos(carrinho_id: int, payload: RevisarPrecosIn,
+                   db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, payload.cliente_id)
+    carrinho = (db.query(Carrinho).filter_by(carrinho_id=carrinho_id,
+        cliente_id=payload.cliente_id, sitcarrinho='ABERTO').with_for_update().first())
+    if not carrinho:
+        raise HTTPException(404, 'Carrinho não encontrado.')
+    pendentes = revalidar_precos_carrinho(db, carrinho)
+    enviados = {int(x.itcarrinho_id): Decimal(str(x.preco_atual)).quantize(Decimal('0.01')) for x in payload.itens}
+    atuais = {x['itcarrinho_id']: Decimal(str(x['preco_atual'])).quantize(Decimal('0.01')) for x in pendentes}
+    if len(enviados) != len(payload.itens) or not atuais or enviados != atuais:
+        db.commit()
+        raise HTTPException(409, 'Os valores mudaram novamente. Revise o carrinho atualizado.')
+    for item in db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho_id,
+            ItCarrinho.itcarrinho_id.in_(atuais)).with_for_update().all():
+        item.vrpreco_antes_revisao = None
+    db.commit()
+    return {'revisado': True}
 
 
 def _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id):
@@ -540,7 +562,7 @@ def obter_itens_carrinho(
             Carrinho.loja_id == loja_id,
             Carrinho.sitcarrinho == "ABERTO",
         )
-        .first()
+        .with_for_update().first()
     )
 
     if not carrinho:

@@ -109,8 +109,8 @@ router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
 
 
 def _exigir_revisao_precos_campanha(carrinho):
-    if any(x.get('origem') == 'campanha_grupo' for x in (carrinho or {}).get('precos_atualizados', [])):
-        raise HTTPException(409, 'O preço da campanha mudou ou terminou. Volte ao carrinho e revise os valores antes de pagar.')
+    if (carrinho or {}).get('precos_atualizados'):
+        raise HTTPException(409, 'O preço de um produto mudou. Volte ao carrinho e revise os valores antes de pagar.')
 
 
 def _exigir_valor_positivo(valor: float) -> None:

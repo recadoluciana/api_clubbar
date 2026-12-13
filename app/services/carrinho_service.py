@@ -47,15 +47,30 @@ def pagamento_pendente_com_grupo(db: Session, carrinho_id: int) -> bool:
     return False
 
 
+def precos_pendentes_revisao(db: Session, carrinho_id: int) -> list[dict]:
+    itens = (db.query(ItCarrinho, Produto.nmproduto)
+             .join(Produto, Produto.produto_id == ItCarrinho.produto_id)
+             .filter(ItCarrinho.carrinho_id == carrinho_id,
+                     ItCarrinho.vrpreco_antes_revisao.isnot(None)).all())
+    return [{
+        'itcarrinho_id': int(item.itcarrinho_id),
+        'produto_id': int(item.produto_id),
+        'nmproduto': nome,
+        'preco_anterior': float(item.vrpreco_antes_revisao),
+        'preco_atual': float(item.vrunitario),
+        'origem': 'campanha_grupo' if item.grupoitem_id else 'cardapio',
+    } for item, nome in itens]
+
+
 def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
     """Atualiza snapshots vencidos sem retirar itens quando o cardápio muda."""
     if db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho.carrinho_id, situacao="RESERVADA").first():
-        return []
+        return precos_pendentes_revisao(db, carrinho.carrinho_id)
     if pagamento_pendente_com_grupo(db, carrinho.carrinho_id):
-        return []
+        return precos_pendentes_revisao(db, carrinho.carrinho_id)
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
     itens = db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho.carrinho_id).all()
-    alteracoes = []
+    alteracoes_caixa = []
     for item in itens:
         # O prêmio já foi sorteado e permanece no carrinho. Não o
         # substituímos por regras posteriores do cardápio durante a compra.
@@ -148,24 +163,18 @@ def revalidar_precos_carrinho(db: Session, carrinho: Carrinho) -> list[dict]:
                 item.grupoitem_id = None
                 item.vrpreco_original = None
         anterior = Decimal(str(item.vrunitario or 0)).quantize(Decimal("0.01"))
+        if anterior != novo and carrinho.usuario_id is None and item.vrpreco_antes_revisao is None:
+            item.vrpreco_antes_revisao = anterior
+        if anterior != novo and carrinho.usuario_id is not None and era_grupo:
+            alteracoes_caixa.append({'produto_id': int(item.produto_id), 'nmproduto': produto.nmproduto,
+                'preco_anterior': float(anterior), 'preco_atual': float(novo), 'origem': 'campanha_grupo'})
         item.vrunitario = novo
         if item_atual:
             item.cardapioitem_id = item_atual.cardapioitem_id
-        if anterior != novo:
-            alteracoes.append({
-                "produto_id": int(item.produto_id),
-                "nmproduto": produto.nmproduto,
-                "preco_anterior": float(anterior),
-                "preco_atual": float(novo),
-                "origem": 'campanha_grupo' if era_grupo else 'cardapio',
-            })
     if itens:
         db.flush()
-    unicas = {}
-    for alteracao in alteracoes:
-        chave = (alteracao['produto_id'], alteracao['origem'])
-        unicas[chave] = alteracao
-    return list(unicas.values())
+    return (alteracoes_caixa if carrinho.usuario_id is not None
+            else precos_pendentes_revisao(db, carrinho.carrinho_id))
 
 
 def limpar_itens_indisponiveis(

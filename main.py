@@ -816,6 +816,8 @@ def garantir_cardapios_compartilhados() -> None:
                 }
                 if "vrpreco_original" not in colunas_itcarrinho:
                     conexao.execute(text("ALTER TABLE itcarrinho ADD COLUMN vrpreco_original DECIMAL(10,2) NULL"))
+                if "vrpreco_antes_revisao" not in colunas_itcarrinho:
+                    conexao.execute(text("ALTER TABLE itcarrinho ADD COLUMN vrpreco_antes_revisao DECIMAL(10,2) NULL"))
                 if "beneficioprodutocampanha_id" not in colunas_itcarrinho:
                     conexao.execute(text(
                         "ALTER TABLE itcarrinho "
