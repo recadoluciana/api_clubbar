@@ -51,5 +51,7 @@ class PagamentoReservaIn(BaseModel):
     payer_email: str | None = None
     payer_document: str | None = None
     device_id: str | None = None
+    usar_cartao_global: bool = False
+    usar_cartao_salvo: bool = False
     valor_total_confirmado: Decimal | None = Field(default=None, gt=0, decimal_places=2)
 

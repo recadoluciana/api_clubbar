@@ -109,9 +109,16 @@ def test_erro_servidor_mp_nao_e_tratado_como_recusa_definitiva(monkeypatch, meto
     assert error.value.status_code == 502
 
 
+@pytest.mark.parametrize('cartao_salvo', ['nenhum', 'global', 'loja', 'global_ausente'])
 @pytest.mark.parametrize('metodo', ['PIX', 'CREDIT_CARD'])
 @pytest.mark.parametrize('nova_cotacao', [True, False])
-def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_cotacao):
+def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_cotacao, cartao_salvo):
+    if metodo == 'PIX' and cartao_salvo != 'nenhum':
+        pytest.skip('Cartões salvos só se aplicam ao cartão')
+    from app.services import mercado_pago_cartao_global, cliente_mercadopago_service
+    monkeypatch.setattr(mercado_pago_cartao_global, 'credencial_central', AsyncMock(return_value=('central', 'conta', 'publica')))
+    monkeypatch.setattr(mercado_pago_cartao_global, 'buscar', MagicMock(return_value=None if cartao_salvo == 'global_ausente' else SimpleNamespace(customer_id='cliente-global')))
+    monkeypatch.setattr(cliente_mercadopago_service, 'buscar_vinculo', MagicMock(return_value=SimpleNamespace(customer_id='cliente-loja')))
     reserva = SimpleNamespace(cliente_id=3, loja_id=1, vrtotal=Decimal('7.99'),
                               vrunitario=Decimal('5.00'), vrtaxa=Decimal('2.99'), qtreservada=1,
                               dtexpiracao=datetime.now() + timedelta(minutes=5))
@@ -159,12 +166,25 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     monkeypatch.setattr(router, 'criar_pagamento_pix_mercado_pago', pix)
     monkeypatch.setattr(router, 'criar_pagamento_cartao_mercado_pago', cartao)
     valor = Decimal('8.09') if nova_cotacao else Decimal('7.99')
-    payload = PagamentoReservaIn(cliente_id=3, card_token='token-ficticio', payment_method_id='master', payer_email='cliente@example.com', valor_total_confirmado=valor if nova_cotacao else None)
+    payload = PagamentoReservaIn(cliente_id=3, card_token='token-ficticio', payment_method_id='master', payer_email='cliente@example.com', valor_total_confirmado=valor if nova_cotacao else None, usar_cartao_global=cartao_salvo in ('global', 'global_ausente'), usar_cartao_salvo=cartao_salvo == 'loja')
+    if cartao_salvo == 'global_ausente':
+        with pytest.raises(HTTPException) as erro:
+            asyncio.run(router.gerar_checkout_reserva_mercado_pago(2, payload, metodo, db, {}))
+        assert erro.value.status_code == 404
+        cartao.assert_not_awaited()
+        db.add.assert_not_called()
+        return
     resultado = asyncio.run(router.gerar_checkout_reserva_mercado_pago(2, payload, metodo, db, {}))
     criador = pix if metodo == 'PIX' else cartao
     criador.assert_awaited_once()
     assert criador.await_args.kwargs['nome_loja'] == 'Forró do X'
     assert criador.await_args.kwargs['valor'] == valor
+    if cartao_salvo != 'nenhum':
+        assert criador.await_args.kwargs['customer_id_teste'] == f'cliente-{cartao_salvo}'
+        if cartao_salvo == 'global':
+            mercado_pago_cartao_global.buscar.assert_called_once_with(db, 3, 'conta')
+        else:
+            cliente_mercadopago_service.buscar_vinculo.assert_called_once_with(db, 3, 6)
     assert salvo[0].valor == valor
     assert criador.await_args.kwargs['valor_taxa_clubbar'] == ((Decimal('3.00') if metodo == 'PIX' else Decimal('2.68')) if nova_cotacao else Decimal('2.99'))
     assert resultado['pagamento_id'] == salvo[0].external_reference
@@ -172,6 +192,19 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
         assert resultado['pix_copia_cola'] == 'pix-ficticio'
         assert reserva.dtexpiracao == prazo_pix
         assert resultado['segundos_restantes'] >= 840
+
+
+@pytest.mark.parametrize('metodo,global_,local', [('PIX', True, False), ('CREDIT_CARD', True, True)])
+def test_recusa_selecao_invalida_de_cartao_salvo(monkeypatch, metodo, global_, local):
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(provedor_pagamento='MERCADO_PAGO')
+    monkeypatch.setattr(router, 'exigir_cliente_autenticado', MagicMock())
+    monkeypatch.setattr(router, '_reserva_para_pagamento', MagicMock(return_value=SimpleNamespace(loja_id=1)))
+    payload = PagamentoReservaIn(cliente_id=3, usar_cartao_global=global_, usar_cartao_salvo=local)
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(router.gerar_checkout_reserva_mercado_pago(2, payload, metodo, db, {}))
+    assert erro.value.status_code == 422
+    db.add.assert_not_called()
 
 
 def test_segunda_cobranca_da_mesma_reserva_e_bloqueada(monkeypatch):
