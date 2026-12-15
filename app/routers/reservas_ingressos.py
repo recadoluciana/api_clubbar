@@ -792,6 +792,10 @@ async def gerar_checkout_reserva_mercado_pago(
         metodo = metodo.upper()
         if metodo not in {'PIX', 'CREDIT_CARD', 'CREDITO'}:
             raise HTTPException(422, 'Método Mercado Pago inválido.')
+        if (payload.usar_cartao_global or payload.usar_cartao_salvo) and metodo not in {'CREDIT_CARD', 'CREDITO'}:
+            raise HTTPException(422, 'Cartão salvo disponível somente para pagamento com cartão.')
+        if payload.usar_cartao_global and payload.usar_cartao_salvo:
+            raise HTTPException(422, 'Seleção de cartão inválida.')
         # Versões anteriores não apresentam a nova cotação. Preserve o valor
         # que elas exibiram; nunca acrescente a taxa sem confirmação do cliente.
         if payload.valor_total_confirmado is None:
@@ -840,6 +844,20 @@ async def gerar_checkout_reserva_mercado_pago(
                 item.dtexpiracao = max(item.dtexpiracao, prazo_pix)
         referencia = f'MP-{APP_ENV.upper()}-RESERVA-{reserva_id}-{uuid.uuid4().hex[:12]}'
         token, conta_mp = await obter_token_mercado_pago_loja(db, reserva.loja_id)
+        customer_cartao = None
+        if payload.usar_cartao_global:
+            from app.services.mercado_pago_cartao_global import buscar, credencial_central
+            _, conta_central_id, _ = await credencial_central()
+            vinculo = buscar(db, reserva.cliente_id, conta_central_id)
+            if not vinculo:
+                raise HTTPException(404, 'Cartão Clubbar não encontrado.')
+            customer_cartao = vinculo.customer_id
+        elif payload.usar_cartao_salvo:
+            from app.services.cliente_mercadopago_service import buscar_vinculo
+            vinculo = buscar_vinculo(db, reserva.cliente_id, conta_mp.lojamercadopago_id)
+            if not vinculo:
+                raise HTTPException(404, 'Cartão salvo não encontrado para este estabelecimento.')
+            customer_cartao = vinculo.customer_id
         checkout = CheckoutMercadoPago(
             lojamercadopago_id=conta_mp.lojamercadopago_id,
             reserva_ingresso_id=reserva_id,
@@ -870,6 +888,7 @@ async def gerar_checkout_reserva_mercado_pago(
                 installments=payload.parcelas, issuer_id=payload.issuer_id,
                 payer_email=payload.payer_email or cliente.emailcliente,
                 payer_document=payload.payer_document or cliente.nrcpfcliente, device_id=payload.device_id,
+                **({'customer_id_teste': customer_cartao} if customer_cartao else {}),
             )
         if metodo == 'PIX' and pagamento.get('date_of_expiration'):
             try:
