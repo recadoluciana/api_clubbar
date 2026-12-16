@@ -229,12 +229,28 @@ def test_recusa_do_provedor_devolve_reserva(db, monkeypatch):
     assert db.query(CashbackMovimento).filter_by(tipomovimento='DEBITO').one().sitcashback == 'CANCELADO'
 
 
+def test_cartao_nao_cobra_se_carrinho_mudou_apos_confirmacao(db, monkeypatch):
+    _preparar_pix(monkeypatch)
+    cartao = AsyncMock()
+    monkeypatch.setattr(pagamentos, 'criar_pagamento_cartao_mercado_pago', cartao)
+    payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=1, dsmetodopag='CREDIT_CARD',
+                          card_token='token', payment_method_id='visa', usar_cashback=True,
+                          valor_cashback=6, valor_total_confirmado=Decimal('5.00'))
+    with pytest.raises(pagamentos.HTTPException) as erro:
+        asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, db, {}))
+    assert erro.value.status_code == 409
+    cartao.assert_not_awaited()
+    assert db.query(CheckoutMercadoPago).count() == 0
+    assert db.query(CashbackSaldo).one().vrdisponivel == Decimal('10')
+
+
 def test_cartao_cobra_valor_com_desconto(db, monkeypatch):
     _preparar_pix(monkeypatch)
     cartao = AsyncMock(return_value={'id': 456, 'status': 'approved'})
     monkeypatch.setattr(pagamentos, 'criar_pagamento_cartao_mercado_pago', cartao)
     payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=1, dsmetodopag='CREDIT_CARD',
-                          card_token='token', payment_method_id='visa', usar_cashback=True, valor_cashback=6)
+                          card_token='token', payment_method_id='visa', usar_cashback=True, valor_cashback=6,
+                          valor_total_confirmado=Decimal('14.00'))
     resultado = asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, db, {}))
     assert resultado['valor_cobrado'] == 14
     assert cartao.await_args.kwargs['valor'] == Decimal('14')

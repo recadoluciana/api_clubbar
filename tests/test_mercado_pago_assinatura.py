@@ -48,6 +48,25 @@ def test_assinatura_aceita_chaves_distintas_e_rejeita_outras(monkeypatch):
     assert not webhook._assinatura_valida(_request('data.id=123', manifest, 'outra', 'abc'), '123')
 
 
+@pytest.mark.parametrize('mascara', ['•' * 64, '*' * 64, '●' * 64])
+def test_mascara_nao_e_segredo_nem_desliga_validacao(monkeypatch, mascara):
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', '')
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV', mascara)
+    manifest = 'id:123;ts:123;'
+    falsa = _request('data.id=123', manifest, mascara)
+    assert not webhook._assinatura_valida(falsa, '123')
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', 'chave-correta')
+    assert not webhook._assinatura_valida(falsa, '123')
+    assert webhook._assinatura_valida(_request('data.id=123', manifest, 'chave-correta'), '123')
+
+
+def test_assinatura_malformada_nao_causa_erro_interno(monkeypatch):
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', 'segredo')
+    request = Request({'type': 'http', 'query_string': b'data.id=123',
+                       'headers': [(b'x-signature', b'ts=123,v1=\xff')]})
+    assert not webhook._assinatura_valida(request, '123')
+
+
 def test_rota_rejeita_id_do_corpo_diferente_do_assinado(monkeypatch):
     monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', 'segredo')
     request = _request('data.id=123&type=payment', 'id:123;request-id:abc;ts:123;', 'segredo', 'abc')

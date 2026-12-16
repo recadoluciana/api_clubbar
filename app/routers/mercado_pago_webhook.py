@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 from datetime import datetime
 from decimal import Decimal
 
@@ -31,11 +32,17 @@ logger = logging.getLogger(__name__)
 
 def _assinatura_valida(request: Request, payment_id: str) -> bool:
     """Valida HMAC oficial quando a assinatura secreta foi configurada."""
-    secrets = [s for s in (MERCADO_PAGO_WEBHOOK_SECRET, MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV) if s]
-    if not secrets:
+    configurados = (MERCADO_PAGO_WEBHOOK_SECRET, MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV)
+    if not any(configurados):
         # A confirmação ainda consulta a API autenticada do vendedor; a
         # assinatura passa a ser obrigatória assim que o segredo for informado.
         return True
+    # A interface de credenciais pode devolver a máscara em vez da chave.
+    # Uma configuração inválida nunca deve habilitar o modo sem assinatura.
+    secrets = [s for s in configurados if s and re.search(r'[a-zA-Z0-9]', s)]
+    if not secrets:
+        logger.error('Webhook Mercado Pago recusado: chave de assinatura inválida')
+        return False
     assinatura = request.headers.get('x-signature', '')
     partes = dict(
         parte.strip().split('=', 1)
@@ -43,7 +50,7 @@ def _assinatura_valida(request: Request, payment_id: str) -> bool:
         if '=' in parte
     )
     ts, recebida = partes.get('ts'), partes.get('v1')
-    if not ts or not recebida:
+    if not ts or not recebida or not re.fullmatch(r'[0-9a-f]{64}', recebida):
         logger.warning('Webhook Mercado Pago recusado: assinatura ausente ou incompleta')
         return False
     request_id = request.headers.get('x-request-id', '')
@@ -132,13 +139,13 @@ async def receber_webhook_mercado_pago(request: Request):
             if not pagamento:
                 continue
             referencia = str(pagamento.get('external_reference') or '')
-            consulta_checkout = db.query(CheckoutMercadoPago).filter(
+            filtros = [
                 CheckoutMercadoPago.external_reference == referencia,
                 CheckoutMercadoPago.lojamercadopago_id == configuracao.lojamercadopago_id,
-            )
+            ]
             if configuracao.loja_id is not None:
-                consulta_checkout = consulta_checkout.filter(CheckoutMercadoPago.loja_id == configuracao.loja_id)
-            checkout = consulta_checkout.with_for_update().first()
+                filtros.append(CheckoutMercadoPago.loja_id == configuracao.loja_id)
+            checkout = db.query(CheckoutMercadoPago).filter(*filtros).with_for_update().first()
             if checkout:
                 break
         if not checkout:
