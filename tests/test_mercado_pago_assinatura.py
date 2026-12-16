@@ -37,6 +37,15 @@ def test_assinatura_rejeita_segredo_incorreto(monkeypatch):
     assert not webhook._assinatura_valida(request, '123')
 
 
+def test_assinatura_aceita_chaves_distintas_e_rejeita_outras(monkeypatch):
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', 'aplicacao-existente')
+    monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV', 'aplicacao-apple')
+    manifest = 'id:123;request-id:abc;ts:123;'
+    for chave in ('aplicacao-existente', 'aplicacao-apple'):
+        assert webhook._assinatura_valida(_request('data.id=123', manifest, chave, 'abc'), '123')
+    assert not webhook._assinatura_valida(_request('data.id=123', manifest, 'outra', 'abc'), '123')
+
+
 def test_rota_rejeita_id_do_corpo_diferente_do_assinado(monkeypatch):
     monkeypatch.setattr(webhook, 'MERCADO_PAGO_WEBHOOK_SECRET', 'segredo')
     request = _request('data.id=123&type=payment', 'id:123;request-id:abc;ts:123;', 'segredo', 'abc')

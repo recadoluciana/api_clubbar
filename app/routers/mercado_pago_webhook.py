@@ -10,7 +10,10 @@ from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.core.config import MERCADO_PAGO_CLIENT_ID, MERCADO_PAGO_WEBHOOK_SECRET
+from app.core.config import (
+    MERCADO_PAGO_CLIENT_ID, MERCADO_PAGO_WEBHOOK_SECRET,
+    MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV,
+)
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.reserva_ingresso import ReservaIngresso
@@ -28,7 +31,8 @@ logger = logging.getLogger(__name__)
 
 def _assinatura_valida(request: Request, payment_id: str) -> bool:
     """Valida HMAC oficial quando a assinatura secreta foi configurada."""
-    if not MERCADO_PAGO_WEBHOOK_SECRET:
+    secrets = [s for s in (MERCADO_PAGO_WEBHOOK_SECRET, MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV) if s]
+    if not secrets:
         # A confirmação ainda consulta a API autenticada do vendedor; a
         # assinatura passa a ser obrigatória assim que o segredo for informado.
         return True
@@ -49,12 +53,10 @@ def _assinatura_valida(request: Request, payment_id: str) -> bool:
     if request_id:
         manifest += f'request-id:{request_id};'
     manifest += f'ts:{ts};'
-    esperada = hmac.new(
-        MERCADO_PAGO_WEBHOOK_SECRET.encode(),
-        manifest.encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    valida = hmac.compare_digest(esperada, recebida)
+    valida = any(hmac.compare_digest(
+        hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest(),
+        recebida,
+    ) for secret in secrets)
     if not valida:
         logger.warning(
             'Webhook Mercado Pago recusado: HMAC divergente (data.id=%s, request-id=%s, ids_coincidem=%s)',
