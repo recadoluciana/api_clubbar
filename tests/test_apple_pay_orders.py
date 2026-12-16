@@ -65,7 +65,8 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert UUID(req["headers"]["X-Idempotency-Key"]).version == 4
     assert req["headers"]["X-meli-session-id"] == "dispositivo"
     dados = req["json"]
-    assert dados["total_amount"] == "5.00" and dados["currency_id"] == "BRL"
+    assert dados["total_amount"] == "5.00"
+    assert set(dados) == {"type", "processing_mode", "total_amount", "external_reference", "payer", "transactions"}
     assert dados["external_reference"] == piloto.ref
     assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
     assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
@@ -127,6 +128,22 @@ def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
     assert "token-ficticio" not in caplog.text
     assert "high_risk" in caplog.text
     assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
+
+
+def test_campo_nao_suportado_nao_cobra_novamente_nem_expoe_dados(db, piloto, caplog):
+    piloto.post.return_value = httpx.Response(400, json={"errors": [{
+        "code": "unsupported_properties", "message": "Unsupported properties: currency_id",
+        "details": ["token-ficticio", "teste@example.com", "12345678909"],
+    }]})
+    with pytest.raises(HTTPException) as exc:
+        piloto.pagar()
+    assert exc.value.status_code == 422
+    assert "currency_id" not in piloto.post.await_args.kwargs["json"]
+    assert "currency_id" in caplog.text
+    assert not any(v in caplog.text for v in ("token-ficticio", "teste@example.com", "12345678909"))
+    assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
+    piloto.post.assert_awaited_once()
+    piloto.venda.assert_not_awaited()
 
 
 def test_recusa_sem_identificador_e_definitiva(db, piloto):

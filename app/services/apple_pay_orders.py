@@ -50,8 +50,10 @@ async def criar(*, access_token: str, checkout, cliente, payload) -> dict | None
     if not email or len(cpf) != 11:
         raise HTTPException(422, "Confira o e-mail e o CPF no seu cadastro.")
     valor = format(checkout.valor, ".2f")
+    # O Apple Pay usa BRL no navegador. O POST de Orders online rejeita
+    # currency_id no corpo. A moeda recebida continua validada em interpretar().
     dados = {
-        "type": "online", "processing_mode": "automatic", "currency_id": "BRL",
+        "type": "online", "processing_mode": "automatic",
         "total_amount": valor, "external_reference": checkout.external_reference,
         "payer": {"email": email, "identification": {"type": "CPF", "number": cpf}},
         "transactions": {"payments": [{
@@ -75,6 +77,19 @@ async def criar(*, access_token: str, checkout, cliente, payload) -> dict | None
     body = _json(resposta)
     if not resposta.is_success:
         registrar_erro_mercado_pago("apple_pay_orders", resposta)
+        erros = body.get("errors")
+        for erro in (erros[:20] if isinstance(erros, list) else []):
+            if isinstance(erro, dict) and erro.get("code") in (
+                "unsupported_properties", "required_properties", "property_value", "property_type"
+            ):
+                # Somente nomes conhecidos. Nunca gravar o conteúdo do erro ou do cartão.
+                campos = sorted(set(re.findall(
+                    r"\b(?:currency_id|type|processing_mode|total_amount|external_reference|payer|"
+                    r"email|identification|number|transactions|payments|amount|payment_method|id|token|installments)\b",
+                    str(erro.get("message", "")) + " " + str(erro.get("details", "")),
+                )))
+                logger.warning("Apple Pay Orders checkout=%s erro=%s campos=%s",
+                               checkout.checkout_mercadopago_id, erro["code"], campos)
         if resposta.status_code in {400, 401, 403, 404, 422}:
             raise HTTPException(422, "O Mercado Pago não aceitou a solicitação do Apple Pay.")
         if resposta.status_code != 402:
