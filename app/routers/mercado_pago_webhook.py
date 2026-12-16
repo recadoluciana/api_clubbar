@@ -111,10 +111,20 @@ async def receber_webhook_mercado_pago(request: Request):
         ultimo_erro = None
         pagamento = None
         for configuracao in configuracoes:
-            if configuracao.loja_id is None:
-                continue
+            loja_token = configuracao.loja_id
+            if loja_token is None:
+                # Contas vinculadas ao titular financeiro podem atender várias
+                # lojas. Um checkout histórico autoriza recuperar o token; o
+                # pagamento ainda precisa corresponder ao checkout consultado.
+                historico = db.query(CheckoutMercadoPago.loja_id).filter(
+                    CheckoutMercadoPago.lojamercadopago_id == configuracao.lojamercadopago_id,
+                    CheckoutMercadoPago.loja_id.isnot(None),
+                ).first()
+                if not historico:
+                    continue
+                loja_token = historico[0]
             try:
-                token, _ = await obter_token_loja(db, int(configuracao.loja_id), int(configuracao.lojamercadopago_id))
+                token, _ = await obter_token_loja(db, int(loja_token), int(configuracao.lojamercadopago_id))
                 pagamento = await buscar_pagamento_por_id(access_token=token, payment_id=payment_id)
             except HTTPException as erro:
                 ultimo_erro = erro
@@ -122,11 +132,13 @@ async def receber_webhook_mercado_pago(request: Request):
             if not pagamento:
                 continue
             referencia = str(pagamento.get('external_reference') or '')
-            checkout = db.query(CheckoutMercadoPago).filter(
+            consulta_checkout = db.query(CheckoutMercadoPago).filter(
                 CheckoutMercadoPago.external_reference == referencia,
-                CheckoutMercadoPago.loja_id == configuracao.loja_id,
                 CheckoutMercadoPago.lojamercadopago_id == configuracao.lojamercadopago_id,
-            ).with_for_update().first()
+            )
+            if configuracao.loja_id is not None:
+                consulta_checkout = consulta_checkout.filter(CheckoutMercadoPago.loja_id == configuracao.loja_id)
+            checkout = consulta_checkout.with_for_update().first()
             if checkout:
                 break
         if not checkout:
