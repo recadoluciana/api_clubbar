@@ -248,6 +248,19 @@ app.include_router(dispositivos_promocao.router)
 
 
 @app.on_event("startup")
+def garantir_validade_ticket_grupo():
+    if engine.dialect.name != "mysql":
+        return
+    inspector = inspect(engine)
+    if "beneficioprodutogrupo" not in inspector.get_table_names():
+        return
+    colunas = {coluna["name"] for coluna in inspector.get_columns("beneficioprodutogrupo")}
+    if "validade_ticket_dias" not in colunas:
+        with engine.begin() as conexao:
+            conexao.execute(text("ALTER TABLE beneficioprodutogrupo ADD COLUMN validade_ticket_dias INT NULL"))
+
+
+@app.on_event("startup")
 def criar_tabela_consentimento_promocao():
     if engine.dialect.name == "mysql":
         colunas_cliente = {item["name"] for item in inspect(engine).get_columns("cliente")}

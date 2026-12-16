@@ -8,7 +8,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 import main
-from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem
 from app.models.loja import Loja
 from app.models.carrinho import Carrinho
 from app.models.venda import Venda
@@ -26,7 +26,7 @@ def _bigint_sqlite(_type, _compiler, **_kwargs):
 @pytest.fixture
 def db():
     engine = create_engine('sqlite://')
-    for model in (Loja, BeneficioProdutoCampanha, BeneficioProdutoResgate, Carrinho, Venda, ItVenda, PagVenda):
+    for model in (Loja, BeneficioProdutoCampanha, BeneficioProdutoResgate, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem, Carrinho, Venda, ItVenda, PagVenda):
         model.__table__.create(engine)
     with Session(engine, autoflush=False) as session:
         yield session
@@ -88,6 +88,26 @@ def test_validacao_dias():
     assert router.CampanhaIn(**dados).validade_ticket_dias is None
     with pytest.raises(ValidationError):
         router.CampanhaIn(**dados, validade_ticket_dias=0)
+
+
+@pytest.mark.parametrize('dias,controle,esperado', [(14, 'S', 14), (14, 'N', 14), (None, 'S', 90), (None, 'N', None)])
+def test_validade_grupo_nao_altera_regra_da_loja(db, monkeypatch, dias, controle, esperado):
+    db.add(Loja(loja_id=1, organizacao_id=1, nmloja='Loja', cpfcnpjloja='1', idvalidadeprod=controle, nrdiavalidade=90))
+    db.add(BeneficioProdutoGrupo(grupo_id=1, organizacao_id=1, loja_id=1, nome='Grupo', inicio=datetime(2025, 1, 1), validade_ticket_dias=dias))
+    db.add(BeneficioProdutoGrupoItem(grupoitem_id=1, grupo_id=1, produto_id=3))
+    db.add(Venda(venda_id=7, organizacao_id=1, loja_id=1, cliente_id=2, tipovenda='PRODUTO', sitvenda='PENDENTE'))
+    db.add(PagVenda(venda_id=7, dsmetodopag='PIX', vrpagvenda=20, sitpagvenda='PENDENTE'))
+    for numero, grupo in enumerate((1, None)):
+        db.add(ItVenda(venda_id=7, tipoitem='PRODUTO', produto_id=3, vrunititvenda=10, qrtokenitvenda=str(numero), grupoitem_id=grupo))
+    db.commit()
+    monkeypatch.setattr('app.services.pagamento_status_service.validar_cortesias_da_venda', lambda *args: None)
+    set_venda_como_paga(db, venda_id=7, finalizar_carrinho=False)
+    db.commit()
+    itens = db.query(ItVenda).order_by(ItVenda.itvenda_id).all()
+    hoje = datetime.now(FUSO_BRASIL).date()
+    assert itens[0].dtexpiraitvenda == (hoje + timedelta(days=esperado) if esperado else None)
+    assert itens[1].dtexpiraitvenda == (hoje + timedelta(days=90) if controle == 'S' else None)
+    assert db.get(Loja, 1).nrdiavalidade == 90
 
 
 def test_ficha_guarda_horario_da_promocao_no_momento_da_compra(db):
