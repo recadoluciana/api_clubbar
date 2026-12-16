@@ -14,6 +14,7 @@ class BeneficioProdutoGrupo(Base):
     urlimagem = Column(String(255), nullable=True)
     inicio = Column(DateTime, nullable=False)
     fim = Column(DateTime, nullable=True)
+    validade_ticket_dias = Column(Integer, nullable=True)
     situacao = Column(String(20), nullable=False, default='ATIVA')
     dtcriacao = Column(DateTime, nullable=False, server_default=func.current_timestamp())
 

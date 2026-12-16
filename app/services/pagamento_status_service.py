@@ -12,7 +12,7 @@ from app.models.loja import Loja
 from app.models.itvenda import ItVenda
 from app.models.carrinho import Carrinho
 from app.models.itcarrinho import ItCarrinho
-from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem
 from app.services.cortesia_produto_service import validar_cortesias_da_venda
 from app.utils.datetime_utils import FUSO_BRASIL
 
@@ -173,10 +173,14 @@ def set_venda_como_paga(
     campanhas = {c.beneficioprodutocampanha_id: c for c in db.query(BeneficioProdutoCampanha).filter(
         BeneficioProdutoCampanha.beneficioprodutocampanha_id.in_(campanhas_ids)
     ).all()} if campanhas_ids else {}
+    ids_grupo = {i.grupoitem_id for i in itens if i.grupoitem_id}
+    validades_grupo = dict(db.query(BeneficioProdutoGrupoItem.grupoitem_id, BeneficioProdutoGrupo.validade_ticket_dias)
+        .join(BeneficioProdutoGrupo, BeneficioProdutoGrupo.grupo_id == BeneficioProdutoGrupoItem.grupo_id)
+        .filter(BeneficioProdutoGrupoItem.grupoitem_id.in_(ids_grupo)).all()) if ids_grupo else {}
     for item in itens:
         campanha_id = item.beneficioprodutocampanha_id or resgates.get(item.beneficioprodutoresgate_id)
         campanha = campanhas.get(campanha_id)
-        dias = campanha.validade_ticket_dias if campanha else None
+        dias = campanha.validade_ticket_dias if campanha else validades_grupo.get(item.grupoitem_id)
         if dias:
             item.dtexpiraitvenda = datetime.now(FUSO_BRASIL).date() + timedelta(days=dias)
 

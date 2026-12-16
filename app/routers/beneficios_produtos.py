@@ -135,6 +135,7 @@ class GrupoIn(BaseModel):
     urlimagem: str | None = Field(default=None, max_length=255)
     inicio: datetime
     fim: datetime | None = None
+    validade_ticket_dias: int | None = Field(default=None, ge=1, le=36500)
     situacao: str = Field(default='ATIVA', pattern='^(ATIVA|INATIVA)$')
     itens: list[GrupoItemIn] = Field(min_length=1, max_length=500)
 
@@ -541,6 +542,7 @@ def _grupo_saida(db: Session, grupo: BeneficioProdutoGrupo) -> dict:
     return {'grupo_id': grupo.grupo_id, 'organizacao_id': grupo.organizacao_id,
             'loja_id': grupo.loja_id, 'cardapio_id': grupo.cardapio_id, 'nome': grupo.nome,
             'urlimagem': grupo.urlimagem, 'inicio': grupo.inicio, 'fim': grupo.fim,
+            'validade_ticket_dias': grupo.validade_ticket_dias,
             'situacao': grupo.situacao,
             'itens': [{'grupoitem_id': i.grupoitem_id, 'produto_id': i.produto_id,
                        'nmproduto': p.nmproduto,
@@ -611,7 +613,10 @@ def editar_grupo(grupo_id: int, dados: GrupoIn, usuario: dict = Depends(get_usua
     if not grupo:
         raise HTTPException(404, 'Campanha não encontrada.')
     _validar_grupo(db, dados, usuario, grupo_id)
-    for key, value in dados.model_dump(exclude={'itens'}).items(): setattr(grupo, key, value)
+    valores = dados.model_dump(exclude={'itens'})
+    if 'validade_ticket_dias' not in dados.model_fields_set:
+        valores.pop('validade_ticket_dias', None)
+    for key, value in valores.items(): setattr(grupo, key, value)
     antigos = {i.produto_id: i for i in db.query(BeneficioProdutoGrupoItem).filter_by(grupo_id=grupo_id).all()}
     selecionados = {i.produto_id for i in dados.itens}
     for item in antigos.values(): item.ativo = item.produto_id in selecionados
