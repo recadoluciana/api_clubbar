@@ -1366,7 +1366,7 @@ def _programacao_valida(item: CardapioProgramacao, agora: datetime) -> bool:
 
 @router.get("/lojas/{loja_id}/cardapio-publicado")
 def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False, evento_id: int | None = None):
-    _loja(db, loja_id)
+    loja = _loja(db, loja_id)
     agora = _agora_brasilia()
     if evento_id is not None:
         evento = db.query(Evento).filter(Evento.evento_id == evento_id, Evento.loja_id == loja_id, Evento.statusevento == 'ATIVO').first()
@@ -1433,6 +1433,10 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
         )
         return {"disponivel": possui_produto}
     conteudo = _conteudo(db, selecionado[2], selecionado[1], loja_id=loja_id)
+    # Zero indica que a loja não limita o prazo. A campanha pode definir o seu.
+    conteudo["validade_padrao_fichas_dias"] = (
+        max(0, loja.nrdiavalidade or 0) if (loja.idvalidadeprod or "S").upper() == "S" else 0
+    )
     if evento_id is not None:
         conteudo['evento_fim'] = evento.dtfimevento
         conteudo['evento_segundos_restantes'] = max(0, (evento.dtfimevento - _agora_brasilia()).total_seconds())

@@ -106,6 +106,14 @@ def test_vinculo_de_evento_respeita_loja_e_termino(cenario):
     assert cenario.get(Cardapio, 10).evento_id is None
 
 
+def test_cardapio_compartilhado_informa_validade_das_fichas_por_loja(cenario):
+    cenario.get(Loja, 1).nrdiavalidade = 30
+    cenario.get(Loja, 2).idvalidadeprod = 'N'
+    cenario.commit()
+    assert cardapio_publicado(1, cenario)['validade_padrao_fichas_dias'] == 30
+    assert cardapio_publicado(2, cenario)['validade_padrao_fichas_dias'] == 0
+
+
 def test_disponibilidade_consulta_apenas_itens_ativos(cenario, monkeypatch):
     def nao_carregar_conteudo(*args, **kwargs):
         pytest.fail('A consulta rápida não deve carregar o cardápio completo')
