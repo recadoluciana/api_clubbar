@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from app.core.config import MERCADO_PAGO_API_BASE_URL
 from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
+from app.services.rateio_reembolso import ratear_cashback_por_item
 
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
@@ -44,18 +45,64 @@ def _json(resposta: httpx.Response) -> dict:
         return {}
 
 
-async def criar(*, access_token: str, checkout, cliente, payload) -> dict | None:
+def _pagador(cliente) -> dict:
     email = (cliente.emailcliente or "").strip().lower()
     cpf = re.sub(r"\D", "", str(cliente.nrcpfcliente or ""))
     if not email or len(cpf) != 11:
         raise HTTPException(422, "Confira o e-mail e o CPF no seu cadastro.")
+    pagador = {"email": email, "identification": {"type": "CPF", "number": cpf}}
+    partes = (cliente.nmcliente or "").split()
+    if partes:
+        pagador["first_name"] = partes[0]
+    if len(partes) > 1:
+        pagador["last_name"] = " ".join(partes[1:])
+    return pagador
+
+
+def montar_itens(itens: list[dict], *, cashback: Decimal, valor: Decimal) -> list[dict]:
+    """Converte as linhas recalculadas pela API em itens pelo valor efetivamente pago."""
+    totais = []
+    for indice, item in enumerate(itens):
+        quantidade = int(item["qtitcarrinho"])
+        if quantidade <= 0 or quantidade != item["qtitcarrinho"]:
+            raise HTTPException(409, "Quantidade inválida no carrinho.")
+        totais.append((indice, Decimal(str(item["vrunitario"])) * quantidade))
+    if sum(total for _, total in totais) - cashback != valor:
+        raise HTTPException(409, "O total dos produtos diverge do pagamento.")
+    descontos = ratear_cashback_por_item(totais, cashback)
+    linhas = []
+    for indice, total in totais:
+        item = itens[indice]
+        quantidade = int(item["qtitcarrinho"])
+        produto = {
+            "external_code": str(item["produto_id"]),
+            "title": " ".join(item["nmproduto"].split())[:256],
+        }
+        descricao = " ".join((item.get("dsproduto") or "").split())
+        if descricao:
+            produto["description"] = descricao[:256]
+        # Se o desconto não divide por igual, as unidades restantes recebem
+        # um centavo a mais. Itens totalmente gratuitos ficam fora da cobrança.
+        centavos = int((total - descontos[indice]) * 100)
+        preco, resto = divmod(centavos, quantidade)
+        for unitario, unidades in ((preco, quantidade - resto), (preco + 1, resto)):
+            if unidades and unitario:
+                linhas.append({**produto, "quantity": unidades,
+                               "unit_price": format(Decimal(unitario) / 100, ".2f")})
+    if not linhas or len(linhas) > 100:
+        raise HTTPException(422, "A quantidade de itens não é compatível com o Apple Pay.")
+    return linhas
+
+
+async def criar(*, access_token: str, checkout, cliente, payload, itens: list[dict]) -> dict | None:
     valor = format(checkout.valor, ".2f")
     # O Apple Pay usa BRL no navegador. O POST de Orders online rejeita
     # currency_id no corpo. A moeda recebida continua validada em interpretar().
     dados = {
         "type": "online", "processing_mode": "automatic",
         "total_amount": valor, "external_reference": checkout.external_reference,
-        "payer": {"email": email, "identification": {"type": "CPF", "number": cpf}},
+        "payer": _pagador(cliente),
+        "items": itens,
         "transactions": {"payments": [{
             "amount": valor,
             "payment_method": {
@@ -85,6 +132,7 @@ async def criar(*, access_token: str, checkout, cliente, payload) -> dict | None
                 # Somente nomes conhecidos. Nunca gravar o conteúdo do erro ou do cartão.
                 campos = sorted(set(re.findall(
                     r"\b(?:currency_id|type|processing_mode|total_amount|external_reference|payer|"
+                    r"first_name|last_name|items|title|description|external_code|quantity|unit_price|"
                     r"email|identification|number|transactions|payments|amount|payment_method|id|token|installments)\b",
                     str(erro.get("message", "")) + " " + str(erro.get("details", "")),
                 )))
@@ -152,6 +200,7 @@ def interpretar(order: dict, checkout) -> dict:
             or checkout.preference_id not in {checkout.external_reference, order_id}
             or order.get("external_reference") != checkout.external_reference
             or order.get("currency_id", "BRL") != "BRL"
+            or order.get("currency", "BRL") != "BRL"
             or order.get("type", "online") != "online"
             or order.get("processing_mode", "automatic") != "automatic"
             or not isinstance(pagamentos, list) or len(pagamentos) != 1

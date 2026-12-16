@@ -8,11 +8,12 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from tests.test_cashback_mercado_pago import db, _preparar_pix
+from tests.test_cashback_mercado_pago import db
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.loja import Loja
+from app.models.produto import Produto
 from app.routers import pagamentos, mercado_pago_webhook as webhook
 from app.schemas.pagamentos import PagarNovoIn
 from app.services import apple_pay_orders as orders, venda_gateway_service
@@ -32,15 +33,27 @@ def _order(ref, status="processed", detalhe="accredited"):
 
 @pytest.fixture
 def piloto(db, monkeypatch):
-    pix = _preparar_pix(monkeypatch)
+    pix = AsyncMock()
+    monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", lambda *_: None)
+    monkeypatch.setattr(pagamentos, "criar_pagamento_pix_mercado_pago", pix)
+    monkeypatch.setattr(pagamentos, "obter_token_mercado_pago_loja",
+                        AsyncMock(return_value=("token", SimpleNamespace(lojamercadopago_id=9))))
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
+        "produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 2.5,
+        "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
+    }]})
     monkeypatch.setattr(pagamentos, "APP_ENV", "production")
-    monkeypatch.setattr(pagamentos, "_montar_itens_asaas", lambda items: ([], 5, 0))
+    Produto.__table__.create(db.connection())
+    db.add(Produto(produto_id=71, organizacao_id=1, nmproduto="Água com gás",
+                   dsproduto="Garrafa de 500 ml", sitproduto="ATIVO"))
     monkeypatch.setattr(pagamentos, "_notificar_confirmacao_mercado_pago", Mock())
     loja = Loja(loja_id=2, organizacao_id=1, nmloja="Forró do X", cpfcnpjloja="12345678902",
                 provedor_pagamento="MERCADO_PAGO", vrtaxaprod=0)
     db.add(loja)
     db.query(Carrinho).one().loja_id = 2
-    db.query(Cliente).one().nrcpfcliente = "12345678909"
+    cliente = db.query(Cliente).one()
+    cliente.nrcpfcliente = "12345678909"
+    cliente.nmcliente = "  Júlia   de  Araújo Silva  "
     db.commit()
     payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=2, dsmetodopag="CREDIT_CARD",
                           card_token="token-ficticio", payment_method_id="visa", device_id="dispositivo",
@@ -66,10 +79,15 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert req["headers"]["X-meli-session-id"] == "dispositivo"
     dados = req["json"]
     assert dados["total_amount"] == "5.00"
-    assert set(dados) == {"type", "processing_mode", "total_amount", "external_reference", "payer", "transactions"}
+    assert set(dados) == {"type", "processing_mode", "total_amount", "external_reference", "payer", "transactions", "items"}
     assert dados["external_reference"] == piloto.ref
     assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
     assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
+    assert dados["payer"]["first_name"] == "Júlia"
+    assert dados["payer"]["last_name"] == "de Araújo Silva"
+    assert dados["items"] == [{"external_code": "71", "title": "Água com gás",
+                               "description": "Garrafa de 500 ml", "quantity": 2, "unit_price": "2.50"}]
+    assert "observação privada" not in str(dados)
     assert not {"application_fee", "marketplace_fee", "notification_url"} & dados.keys()
     assert dados["transactions"]["payments"] == [{"amount": "5.00", "payment_method": {
         "id": "visa", "type": "credit_card", "token": "token-ficticio", "installments": 1}}]
@@ -80,6 +98,42 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert status["status"] == "PAGO"
     piloto.venda.assert_awaited_once()
     piloto.get.assert_not_awaited()
+
+
+def test_nome_unico_e_produto_sem_descricao(db, piloto):
+    db.query(Cliente).one().nmcliente = "José"
+    db.query(Produto).one().dsproduto = None
+    db.commit()
+    piloto.pagar()
+    dados = piloto.post.await_args.kwargs["json"]
+    assert dados["payer"]["first_name"] == "José"
+    assert "last_name" not in dados["payer"]
+    assert "description" not in dados["items"][0]
+
+
+def test_cashback_preserva_centavos_e_quantidades():
+    itens = [
+        {"produto_id": 10, "nmproduto": "Água", "vrunitario": 1, "qtitcarrinho": 3},
+        {"produto_id": 20, "nmproduto": "Suco", "vrunitario": 3, "qtitcarrinho": 1},
+        {"produto_id": 30, "nmproduto": "Brinde", "vrunitario": 0, "qtitcarrinho": 1},
+    ]
+    linhas = orders.montar_itens(itens, cashback=Decimal("1.00"), valor=Decimal("5.00"))
+    assert [(i["external_code"], i["quantity"], i["unit_price"]) for i in linhas] == [
+        ("10", 2, "0.83"), ("10", 1, "0.84"), ("20", 1, "2.50"),
+    ]
+    assert sum(Decimal(i["unit_price"]) * i["quantity"] for i in linhas) == Decimal("5.00")
+
+
+def test_total_dos_itens_divergente_bloqueia_antes_de_cobrar(db, piloto, monkeypatch):
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [
+        {"produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": 4.99},
+    ]})
+    monkeypatch.setattr(pagamentos, "_montar_itens_asaas", lambda items: ([], 5, 0))
+    with pytest.raises(HTTPException) as exc:
+        piloto.pagar()
+    assert exc.value.status_code == 409
+    assert db.query(CheckoutMercadoPago).count() == 0
+    piloto.post.assert_not_awaited()
 
 
 @pytest.mark.parametrize("caso", ["dev", "outra_loja", "taxa", "total", "recalculado", "salvo", "pix", "parcelas"])
@@ -116,6 +170,8 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja):
     asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
     assert piloto.post.await_args.args[0].endswith("/v1/payments")
     assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.25 if loja == 1 else None)
+    dados = piloto.post.await_args.kwargs["json"]
+    assert "items" not in dados and not {"first_name", "last_name"} & dados["payer"].keys()
 
 
 def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
@@ -133,14 +189,16 @@ def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
 def test_campo_nao_suportado_nao_cobra_novamente_nem_expoe_dados(db, piloto, caplog):
     piloto.post.return_value = httpx.Response(400, json={"errors": [{
         "code": "unsupported_properties", "message": "Unsupported properties: currency_id",
-        "details": ["token-ficticio", "teste@example.com", "12345678909"],
+        "details": ["token-ficticio", "teste@example.com", "12345678909",
+                    "payer.first_name Júlia", "payer.last_name Araújo", "items.title Água"],
     }]})
     with pytest.raises(HTTPException) as exc:
         piloto.pagar()
     assert exc.value.status_code == 422
     assert "currency_id" not in piloto.post.await_args.kwargs["json"]
     assert "currency_id" in caplog.text
-    assert not any(v in caplog.text for v in ("token-ficticio", "teste@example.com", "12345678909"))
+    assert all(v in caplog.text for v in ("first_name", "last_name", "items", "title"))
+    assert not any(v in caplog.text for v in ("token-ficticio", "teste@example.com", "12345678909", "Júlia", "Araújo", "Água"))
     assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
     piloto.post.assert_awaited_once()
     piloto.venda.assert_not_awaited()
@@ -162,7 +220,7 @@ def test_estorno_piloto_nao_vai_para_api_legacy():
     assert _conta_original_mercado_pago(None, None, pagamento, "123") == 1
 
 
-@pytest.mark.parametrize("caso", ["valor", "pago", "referencia", "moeda", "transacao", "detalhe", "status"])
+@pytest.mark.parametrize("caso", ["valor", "pago", "referencia", "moeda", "currency", "transacao", "detalhe", "status"])
 def test_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
     order = _order(piloto.ref)
     if caso == "valor":
@@ -173,6 +231,8 @@ def test_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
         order["external_reference"] = "outra"
     elif caso == "moeda":
         order["currency_id"] = "USD"
+    elif caso == "currency":
+        order["currency"] = "USD"
     elif caso == "transacao":
         order["transactions"]["payments"].append({})
     elif caso == "detalhe":

@@ -525,7 +525,7 @@ def _recalcular_itens_carrinho(
     itens: list[Dict[str, Any]],
     loja_id: int,
     organizacao_id: int,
-    *, validar_grupo: bool = True,
+    *, validar_grupo: bool = True, incluir_descricao: bool = False,
 ) -> tuple[list[Dict[str, Any]], float]:
     itens_recalculados = []
     total_geral = 0.0
@@ -643,6 +643,7 @@ def _recalcular_itens_carrinho(
                 "lote_id"        : None,
                 "idtipoproduto"  : "P",
                 "nmproduto"      : produto.nmproduto,
+                **({"dsproduto": produto.dsproduto} if incluir_descricao else {}),
                 "qt_prod"        : qt_prod,
                 "qtitcarrinho"   : qt_prod,
                 "vrunitario"     : vrunitario,
@@ -897,7 +898,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         if not carrinho_id:
             raise HTTPException(400, 'Carrinho inválido')
         itens, _ = _recalcular_itens_carrinho(
-            db, carrinho['itens'], payload.loja_id, payload.organizacao_id
+            db, carrinho['itens'], payload.loja_id, payload.organizacao_id,
+            **({'incluir_descricao': True} if usar_orders else {}),
         )
         validar_itens_evento_para_compra(db, itens)
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)
@@ -973,6 +975,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             db.refresh(loja, with_for_update=True)
             if valor_cobrado != apple_pay_orders.VALOR or loja.vrtaxaprod != 0:
                 raise HTTPException(409, 'Valor ou comissão incompatível com o piloto do Apple Pay.')
+            itens_order = apple_pay_orders.montar_itens(itens, cashback=valor_cashback, valor=valor_cobrado)
         valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
             raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
@@ -996,6 +999,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         if usar_orders:
             order = await apple_pay_orders.criar(
                 access_token=token, checkout=checkout, cliente=cliente, payload=payload,
+                itens=itens_order,
             )
             # Depois do envio, falhas de conciliação jamais liberam outra cobrança.
             reserva_registrada = False
