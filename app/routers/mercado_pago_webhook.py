@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 from datetime import datetime
 from decimal import Decimal
 
@@ -10,7 +11,10 @@ from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.core.config import MERCADO_PAGO_CLIENT_ID, MERCADO_PAGO_WEBHOOK_SECRET
+from app.core.config import (
+    MERCADO_PAGO_CLIENT_ID, MERCADO_PAGO_WEBHOOK_SECRET,
+    MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV,
+)
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.reserva_ingresso import ReservaIngresso
@@ -28,10 +32,17 @@ logger = logging.getLogger(__name__)
 
 def _assinatura_valida(request: Request, payment_id: str) -> bool:
     """Valida HMAC oficial quando a assinatura secreta foi configurada."""
-    if not MERCADO_PAGO_WEBHOOK_SECRET:
+    configurados = (MERCADO_PAGO_WEBHOOK_SECRET, MERCADO_PAGO_WEBHOOK_SECRET_APPLE_PAY_DEV)
+    if not any(configurados):
         # A confirmação ainda consulta a API autenticada do vendedor; a
         # assinatura passa a ser obrigatória assim que o segredo for informado.
         return True
+    # A interface de credenciais pode devolver a máscara em vez da chave.
+    # Uma configuração inválida nunca deve habilitar o modo sem assinatura.
+    secrets = [s for s in configurados if s and re.search(r'[a-zA-Z0-9]', s)]
+    if not secrets:
+        logger.error('Webhook Mercado Pago recusado: chave de assinatura inválida')
+        return False
     assinatura = request.headers.get('x-signature', '')
     partes = dict(
         parte.strip().split('=', 1)
@@ -39,7 +50,7 @@ def _assinatura_valida(request: Request, payment_id: str) -> bool:
         if '=' in parte
     )
     ts, recebida = partes.get('ts'), partes.get('v1')
-    if not ts or not recebida:
+    if not ts or not recebida or not re.fullmatch(r'[0-9a-f]{64}', recebida):
         logger.warning('Webhook Mercado Pago recusado: assinatura ausente ou incompleta')
         return False
     request_id = request.headers.get('x-request-id', '')
@@ -49,12 +60,10 @@ def _assinatura_valida(request: Request, payment_id: str) -> bool:
     if request_id:
         manifest += f'request-id:{request_id};'
     manifest += f'ts:{ts};'
-    esperada = hmac.new(
-        MERCADO_PAGO_WEBHOOK_SECRET.encode(),
-        manifest.encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    valida = hmac.compare_digest(esperada, recebida)
+    valida = any(hmac.compare_digest(
+        hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest(),
+        recebida,
+    ) for secret in secrets)
     if not valida:
         logger.warning(
             'Webhook Mercado Pago recusado: HMAC divergente (data.id=%s, request-id=%s, ids_coincidem=%s)',
@@ -109,10 +118,20 @@ async def receber_webhook_mercado_pago(request: Request):
         ultimo_erro = None
         pagamento = None
         for configuracao in configuracoes:
-            if configuracao.loja_id is None:
-                continue
+            loja_token = configuracao.loja_id
+            if loja_token is None:
+                # Contas vinculadas ao titular financeiro podem atender várias
+                # lojas. Um checkout histórico autoriza recuperar o token; o
+                # pagamento ainda precisa corresponder ao checkout consultado.
+                historico = db.query(CheckoutMercadoPago.loja_id).filter(
+                    CheckoutMercadoPago.lojamercadopago_id == configuracao.lojamercadopago_id,
+                    CheckoutMercadoPago.loja_id.isnot(None),
+                ).first()
+                if not historico:
+                    continue
+                loja_token = historico[0]
             try:
-                token, _ = await obter_token_loja(db, int(configuracao.loja_id), int(configuracao.lojamercadopago_id))
+                token, _ = await obter_token_loja(db, int(loja_token), int(configuracao.lojamercadopago_id))
                 pagamento = await buscar_pagamento_por_id(access_token=token, payment_id=payment_id)
             except HTTPException as erro:
                 ultimo_erro = erro
@@ -120,11 +139,13 @@ async def receber_webhook_mercado_pago(request: Request):
             if not pagamento:
                 continue
             referencia = str(pagamento.get('external_reference') or '')
-            checkout = db.query(CheckoutMercadoPago).filter(
+            filtros = [
                 CheckoutMercadoPago.external_reference == referencia,
-                CheckoutMercadoPago.loja_id == configuracao.loja_id,
                 CheckoutMercadoPago.lojamercadopago_id == configuracao.lojamercadopago_id,
-            ).with_for_update().first()
+            ]
+            if configuracao.loja_id is not None:
+                filtros.append(CheckoutMercadoPago.loja_id == configuracao.loja_id)
+            checkout = db.query(CheckoutMercadoPago).filter(*filtros).with_for_update().first()
             if checkout:
                 break
         if not checkout:

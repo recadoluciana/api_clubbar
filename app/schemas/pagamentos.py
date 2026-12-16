@@ -1,4 +1,6 @@
 # app/schemas/pagamentos.py
+from decimal import Decimal
+
 from pydantic import BaseModel, Field, constr
 from typing import Literal, Optional
 
@@ -44,6 +46,7 @@ class PagarNovoIn(BaseModel):
 
     # Mercado Pago Cartão
     card_token: Optional[str] = None
+    valor_total_confirmado: Optional[Decimal] = Field(default=None, gt=0, decimal_places=2)
     usar_cartao_salvo_teste: bool = False
     usar_cartao_salvo: bool = False
     usar_cartao_global: bool = False

@@ -942,6 +942,8 @@ async def pagar_mercado_pago_cliente(
             raise HTTPException(409, 'O saldo de cashback mudou. Atualize o resumo antes de pagar.')
         valor_cobrado = Decimal(str(valor_total)).quantize(Decimal('0.01')) - valor_cashback
         _exigir_valor_positivo(valor_cobrado)
+        if payload.valor_total_confirmado is not None and payload.valor_total_confirmado != valor_cobrado:
+            raise HTTPException(409, 'O total da compra mudou. Confira o carrinho antes de pagar.')
         valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
             raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
