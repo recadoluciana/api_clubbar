@@ -86,6 +86,7 @@ from app.services.cashback_service import reservar_uso, vincular_uso_ao_checkout
 from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
+from app.services import apple_pay_orders
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
     cancelar_pagamento_por_id as cancelar_pagamento_mercado_pago_por_id,
@@ -826,10 +827,25 @@ async def pagar_mercado_pago_cliente(
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
+    return await _pagar_produtos_mp(payload, db, usuario, usar_orders=False)
+
+
+@router.post('/apple-pay/orders')
+async def pagar_apple_pay_orders(
+    payload: PagarNovoIn,
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
+):
+    return await _pagar_produtos_mp(payload, db, usuario, usar_orders=True)
+
+
+async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *, usar_orders: bool):
     """Cria uma cobrança de produtos com reserva de cashback vinculada ao checkout."""
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     if payload.usuario_id is not None or payload.origem_checkout != 'CLIENT':
         raise HTTPException(403, detail='Origem de pagamento inválida')
+    if usar_orders:
+        apple_pay_orders.validar_piloto(payload, APP_ENV)
     metodo = str(payload.dsmetodopag or '').upper()
     if metodo not in {'PIX', 'CREDIT_CARD', 'CREDITO'}:
         raise HTTPException(422, 'Método de pagamento Mercado Pago não suportado.')
@@ -894,12 +910,17 @@ async def pagar_mercado_pago_cliente(
 
         # Serializa as tentativas do mesmo carrinho. Um Pix anterior pode
         # continuar pagável no provedor mesmo se cancelado apenas no Clubbar.
-        db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().one()
+        carrinho_db = db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().one()
+        if usar_orders and (carrinho_db.sitcarrinho != 'ABERTO' or carrinho_db.loja_id != payload.loja_id
+                            or carrinho_db.cliente_id != payload.cliente_id):
+            raise HTTPException(409, 'Carrinho indisponível para o Apple Pay.')
         pendentes = db.query(CheckoutMercadoPago).filter(
             CheckoutMercadoPago.carrinho_id == carrinho_id,
             CheckoutMercadoPago.venda_id.is_(None),
             CheckoutMercadoPago.status.in_(['CREATING', 'PENDING', 'IN_PROCESS', 'ACTIVE', 'APPROVED']),
         ).with_for_update().all()
+        if pendentes and (usar_orders or any(c.metodo_solicitado == apple_pay_orders.METODO for c in pendentes)):
+            raise HTTPException(409, 'Há um pagamento pendente. Confira a carteira antes de tentar novamente.')
         if pendentes and (any(i.get('produto_brinde_id') for i in itens) or any(payload.usar_cashback or Decimal(str(c.vrcashbackusado or 0)) > 0 for c in pendentes)):
             raise HTTPException(409, 'Há um pagamento pendente para este carrinho. Aguarde a confirmação ou o cancelamento no Mercado Pago.')
 
@@ -933,6 +954,10 @@ async def pagar_mercado_pago_cliente(
                 raise HTTPException(404, 'Cartão salvo não encontrado para este estabelecimento.')
             customer_teste = vinculo.customer_id
         referencia = f'MP-{APP_ENV.upper()}-CLIENT-{carrinho_id}-{uuid.uuid4().hex[:12]}'
+        if usar_orders:
+            referencia = apple_pay_orders.referencia_token(payload.card_token)
+            if db.query(CheckoutMercadoPago).filter_by(external_reference=referencia).first():
+                raise HTTPException(409, 'Esta autorização do Apple Pay já foi recebida.')
         valor_cashback, debitos = reservar_uso(
             db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id,
             loja_id=payload.loja_id, total_produtos=valor_total,
@@ -944,6 +969,10 @@ async def pagar_mercado_pago_cliente(
         _exigir_valor_positivo(valor_cobrado)
         if payload.valor_total_confirmado is not None and payload.valor_total_confirmado != valor_cobrado:
             raise HTTPException(409, 'O total da compra mudou. Confira o carrinho antes de pagar.')
+        if usar_orders:
+            db.refresh(loja, with_for_update=True)
+            if valor_cobrado != apple_pay_orders.VALOR or loja.vrtaxaprod != 0:
+                raise HTTPException(409, 'Valor ou comissão incompatível com o piloto do Apple Pay.')
         valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
             raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
@@ -951,7 +980,8 @@ async def pagar_mercado_pago_cliente(
             lojamercadopago_id=conta_mp.lojamercadopago_id, carrinho_id=carrinho_id,
             cliente_id=payload.cliente_id, loja_id=payload.loja_id,
             preference_id=referencia, external_reference=referencia, status='CREATING',
-            metodo_solicitado=payload.dsmetodopag, valor=valor_cobrado,
+            metodo_solicitado=apple_pay_orders.METODO if usar_orders else payload.dsmetodopag,
+            valor=valor_cobrado,
             vrcashbackusado=valor_cashback, vrtaxaclubbar=valor_taxa_clubbar,
             dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
         )
@@ -963,6 +993,22 @@ async def pagar_mercado_pago_cliente(
         # uma resposta perdida pode corresponder a um pagamento real.
         db.commit()
         reserva_registrada = True
+        if usar_orders:
+            order = await apple_pay_orders.criar(
+                access_token=token, checkout=checkout, cliente=cliente, payload=payload,
+            )
+            # Depois do envio, falhas de conciliação jamais liberam outra cobrança.
+            reserva_registrada = False
+            if order:
+                await _aplicar_order_apple_pay(db, checkout, order, origem='ORDERS')
+            else:
+                db.refresh(checkout, with_for_update=True)
+                if checkout.status == 'CREATING':
+                    checkout.status = 'PENDING'
+                db.commit()
+            return {'ok': True, 'gateway': 'MERCADO_PAGO', 'pagamento_id': checkout.preference_id,
+                    'status': checkout.status, 'valor_cobrado': float(checkout.valor),
+                    'external_reference': checkout.external_reference}
         # Pix direto preserva o split via application_fee no token OAuth da loja.
         if metodo == 'PIX':
             pagamento_pix = await criar_pagamento_pix_mercado_pago(
@@ -1027,18 +1073,61 @@ async def pagar_mercado_pago_cliente(
 
     except HTTPException as erro:
         db.rollback()
-        if reserva_registrada and checkout is not None and erro.status_code in (409, 422):
+        recusa_order = usar_orders and erro.status_code == 402
+        if reserva_registrada and checkout is not None and (recusa_order or erro.status_code in (409, 422)):
             db.refresh(checkout, with_for_update=True)
             if not checkout.venda_id:
                 checkout.status = 'REJECTED'
                 cancelar_uso_pendente(db, checkout)
                 liberar_reserva(db, referencia=checkout.external_reference)
                 db.commit()
+            if recusa_order:
+                return {'ok': True, 'gateway': 'MERCADO_PAGO', 'pagamento_id': checkout.preference_id,
+                        'status': checkout.status, 'valor_cobrado': float(checkout.valor),
+                        'external_reference': checkout.external_reference}
         raise
     except Exception as erro:
         db.rollback()
-        print('[MERCADO_PAGO][ERRO]', repr(erro))
+        print('[MERCADO_PAGO][ERRO]', type(erro).__name__ if usar_orders else repr(erro))
         raise HTTPException(500, 'Não foi possível criar o checkout Mercado Pago.') from erro
+
+
+async def _aplicar_order_apple_pay(db: Session, checkout: CheckoutMercadoPago, order: dict, *, origem: str):
+    """Uma única confirmação para retorno imediato, reconciliação e webhook."""
+    db.refresh(checkout, with_for_update=True)
+    pagamento = apple_pay_orders.interpretar(order, checkout)
+    if checkout.venda_id:
+        return {'status': 'PAGO', 'pagamento_id': checkout.preference_id,
+                'loja_id': checkout.loja_id, 'venda_id': checkout.venda_id}
+    if checkout.status in {'REJECTED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'REFUNDED'}:
+        if pagamento['status'] == 'APPROVED':
+            raise HTTPException(503, 'Order aprovada em checkout encerrado. Conciliação necessária.')
+        return {'status': 'CANCELADO', 'pagamento_id': checkout.preference_id}
+    checkout.preference_id = order['id']
+    checkout.payment_id = pagamento['id']
+    checkout.status = pagamento['status']
+    if checkout.status != 'APPROVED':
+        if checkout.status == 'REJECTED':
+            cancelar_uso_pendente(db, checkout)
+            liberar_reserva(db, referencia=checkout.external_reference)
+        db.commit()
+        return {'status': 'CANCELADO' if checkout.status == 'REJECTED' else 'PENDENTE',
+                'pagamento_id': checkout.preference_id}
+    from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
+    resultado = await criar_venda_paga_por_carrinho_gateway(
+        db, carrinho_id=checkout.carrinho_id, gateway='MERCADO_PAGO',
+        pagamento=pagamento, checkout_origem=checkout,
+    )
+    if not resultado.get('venda_id'):
+        raise HTTPException(503, 'Order aprovada sem venda. Conciliação necessária.')
+    checkout.venda_id = resultado['venda_id']
+    checkout.dsorigemconfirmacao = origem
+    checkout.dtconfirmacao = datetime.now()
+    db.commit()
+    _notificar_confirmacao_mercado_pago(db, checkout)
+    return {'status': 'PAGO', 'pagamento_id': checkout.preference_id,
+            'venda_id': checkout.venda_id, 'loja_id': checkout.loja_id,
+            'cashback_gerado': resultado.get('cashback_gerado', 0)}
 
 
 async def _consultar_status_checkout_mercado_pago(
@@ -1056,11 +1145,19 @@ async def _consultar_status_checkout_mercado_pago(
     if str(checkout.status).upper() in {'CANCELLED', 'EXPIRED'}:
         return {'pagamento_id': preference_id, 'status': 'SUBSTITUIDO'}
 
+    piloto = getattr(checkout, 'metodo_solicitado', None) == apple_pay_orders.METODO
+    if piloto and checkout.status in {'REJECTED', 'CANCELED', 'REFUNDED'}:
+        return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
     if not checkout.lojamercadopago_id:
         raise HTTPException(409, 'Conta original do Mercado Pago não identificada para este pagamento.')
     token, _ = await obter_token_mercado_pago_loja(
         db, checkout.loja_id, lojamercadopago_id=checkout.lojamercadopago_id
     )
+    if piloto:
+        order = await apple_pay_orders.consultar(access_token=token, checkout=checkout)
+        if not order:
+            return {'pagamento_id': preference_id, 'status': 'PENDENTE'}
+        return await _aplicar_order_apple_pay(db, checkout, order, origem='CONSULTA')
     if checkout.payment_id:
         pagamento = await buscar_pagamento_mercado_pago_por_id(
             access_token=token, payment_id=str(checkout.payment_id)

@@ -1,0 +1,173 @@
+"""Piloto de produtos no Forró do X. As Orders usam o OAuth original da loja."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+import httpx
+from fastapi import HTTPException
+
+from app.core.config import MERCADO_PAGO_API_BASE_URL
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
+
+logger = logging.getLogger(__name__)
+METODO = "APPLE_PAY_ORDERS"
+LOJA = 2
+VALOR = Decimal("5.00")
+BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
+
+
+def validar_piloto(payload, ambiente: str) -> None:
+    if (ambiente not in {"production", "prod"} or payload.loja_id != LOJA
+            or payload.valor_total_confirmado != VALOR
+            or payload.dsmetodopag != "CREDIT_CARD"
+            or payload.usar_cartao_salvo or payload.usar_cartao_salvo_teste
+            or payload.usar_cartao_global or payload.installments != 1):
+        raise HTTPException(422, "Apple Pay indisponível para esta compra.")
+
+
+def referencia_token(token: str) -> str:
+    # O mesmo callback não pode gerar outra cobrança, inclusive após recusa.
+    # A coluna external_reference é UNIQUE. Não persistimos o token.
+    return "MP-AP-" + hashlib.sha256(token.strip().encode()).hexdigest()[:40]
+
+
+def _json(resposta: httpx.Response) -> dict:
+    try:
+        body = resposta.json()
+        return body if isinstance(body, dict) else {}
+    except ValueError:
+        return {}
+
+
+async def criar(*, access_token: str, checkout, cliente, payload) -> dict | None:
+    email = (cliente.emailcliente or "").strip().lower()
+    cpf = re.sub(r"\D", "", str(cliente.nrcpfcliente or ""))
+    if not email or len(cpf) != 11:
+        raise HTTPException(422, "Confira o e-mail e o CPF no seu cadastro.")
+    valor = format(checkout.valor, ".2f")
+    dados = {
+        "type": "online", "processing_mode": "automatic", "currency_id": "BRL",
+        "total_amount": valor, "external_reference": checkout.external_reference,
+        "payer": {"email": email, "identification": {"type": "CPF", "number": cpf}},
+        "transactions": {"payments": [{
+            "amount": valor,
+            "payment_method": {
+                "id": payload.payment_method_id, "type": "credit_card",
+                "token": payload.card_token, "installments": 1,
+            },
+        }]},
+    }
+    headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": str(uuid.uuid4())}
+    if payload.device_id:
+        headers["X-meli-session-id"] = payload.device_id
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resposta = await client.post(BASE, headers=headers, json=dados)
+    except httpx.RequestError:
+        # Resultado incerto. A única ação segura a seguir é consultar a order.
+        logger.warning("Apple Pay Orders sem resposta checkout=%s", checkout.checkout_mercadopago_id)
+        return None
+    body = _json(resposta)
+    if not resposta.is_success:
+        registrar_erro_mercado_pago("apple_pay_orders", resposta)
+        if resposta.status_code in {400, 401, 403, 404, 422}:
+            raise HTTPException(422, "O Mercado Pago não aceitou a solicitação do Apple Pay.")
+        if resposta.status_code != 402:
+            return None
+        if isinstance(body.get("data"), dict) and body["data"].get("id"):
+            body = body["data"]
+        if not body.get("id"):
+            raise HTTPException(402, "Pagamento recusado pelo Mercado Pago.")
+    return body or None
+
+
+def id_valido(order_id: str) -> bool:
+    return bool(re.fullmatch(r"ORD[A-Za-z0-9_-]{1,110}", order_id))
+
+
+async def consultar(*, access_token: str, checkout, order_id: str | None = None) -> dict | None:
+    headers = {"Authorization": f"Bearer {access_token}"}
+    order_id = order_id or checkout.preference_id
+    try:
+        async with httpx.AsyncClient(timeout=10, headers=headers) as client:
+            if order_id == checkout.external_reference:
+                # POST sem resposta. A busca requer um intervalo de até 30 dias.
+                agora = datetime.now(timezone.utc)
+                criacao = checkout.dtcriacao.replace(tzinfo=timezone.utc)
+                res = await client.get(BASE, params={
+                    "external_reference": checkout.external_reference,
+                    "begin_date": (criacao - timedelta(days=1)).isoformat(timespec="seconds"),
+                    "end_date": min(agora, criacao + timedelta(days=1)).isoformat(timespec="seconds"),
+                })
+                if res.status_code != 200:
+                    registrar_erro_mercado_pago("buscar_apple_pay_orders", res)
+                    return None
+                matches = [o for o in (_json(res).get("data") or [])
+                           if isinstance(o, dict) and o.get("external_reference") == checkout.external_reference]
+                if len(matches) != 1:
+                    return None
+                order_id = str(matches[0].get("id") or "")
+            if not id_valido(order_id):
+                return None
+            res = await client.get(f"{BASE}/{order_id}")
+            if res.status_code != 200:
+                registrar_erro_mercado_pago("consultar_apple_pay_orders", res)
+                return None
+            order = _json(res)
+            if order.get("id") != order_id:
+                raise HTTPException(502, "Identificador da order divergente.")
+            return order
+    except httpx.RequestError:
+        return None
+
+
+def interpretar(order: dict, checkout) -> dict:
+    """Valida a order e seu único pagamento antes de produzir dados de venda."""
+    order_id = str(order.get("id") or "")
+    transacoes = order.get("transactions") or {}
+    pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
+    if (not id_valido(order_id)
+            or checkout.metodo_solicitado != METODO or checkout.loja_id != LOJA
+            or checkout.valor != VALOR or checkout.vrtaxaclubbar != 0
+            or checkout.preference_id not in {checkout.external_reference, order_id}
+            or order.get("external_reference") != checkout.external_reference
+            or order.get("currency_id", "BRL") != "BRL"
+            or order.get("type", "online") != "online"
+            or order.get("processing_mode", "automatic") != "automatic"
+            or not isinstance(pagamentos, list) or len(pagamentos) != 1
+            or not isinstance(pagamentos[0], dict)):
+        raise HTTPException(502, "Order incompatível com o checkout do Apple Pay.")
+    pagamento = pagamentos[0]
+    payment_id = str(pagamento.get("id") or "")
+    metodo = pagamento.get("payment_method") or {}
+    if (not re.fullmatch(r"PAY[A-Za-z0-9_-]{1,110}", payment_id)
+            or checkout.payment_id not in (None, payment_id)
+            or not isinstance(metodo, dict) or metodo.get("type", "credit_card") != "credit_card"):
+        raise HTTPException(502, "Pagamento da order divergente.")
+    estados = (order.get("status"), pagamento.get("status"))
+    detalhe = str(pagamento.get("status_detail") or "")
+    status = "PENDING"
+    valores = [order.get("total_amount"), pagamento.get("amount")]
+    if (estados == ("processed", "processed") and detalhe == "accredited"
+            and order.get("status_detail") == "accredited"):
+        valores.extend([order.get("total_paid_amount", VALOR), pagamento.get("paid_amount", VALOR)])
+        status = "APPROVED"
+    elif estados in (("failed", "failed"), ("canceled", "canceled"), ("expired", "expired")):
+        status = "REJECTED"
+    try:
+        if any(Decimal(str(v)) != VALOR for v in valores):
+            raise InvalidOperation
+    except InvalidOperation:
+        raise HTTPException(502, "Valor da order divergente.")
+    registrar = logger.warning if status == "REJECTED" else logger.info
+    registrar("Apple Pay Orders checkout=%s order=%s status=%s detalhe=%s",
+              checkout.checkout_mercadopago_id, order_id, status,
+              detalhe if re.fullmatch(r"[a-z_]{1,64}", detalhe) else "indisponivel")
+    return {"id": payment_id, "status": status, "value": VALOR,
+            "externalReference": checkout.external_reference,
+            "payment_method_id": metodo.get("id"), "payment_type_id": "credit_card"}

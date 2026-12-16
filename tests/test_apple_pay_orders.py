@@ -1,0 +1,210 @@
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from tests.test_cashback_mercado_pago import db, _preparar_pix
+from app.models.carrinho import Carrinho
+from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.cliente import Cliente
+from app.models.loja import Loja
+from app.routers import pagamentos, mercado_pago_webhook as webhook
+from app.schemas.pagamentos import PagarNovoIn
+from app.services import apple_pay_orders as orders, venda_gateway_service
+from tests.test_mercado_pago_assinatura import _request
+
+
+def _order(ref, status="processed", detalhe="accredited"):
+    return {
+        "id": "ORD123", "type": "online", "external_reference": ref,
+        "total_amount": "5.00", "currency_id": "BRL", "status": status, "status_detail": detalhe,
+        "transactions": {"payments": [{
+            "id": "PAY123", "amount": "5.00", "status": status, "status_detail": detalhe,
+            "payment_method": {"type": "credit_card", "id": "visa"},
+        }]},
+    }
+
+
+@pytest.fixture
+def piloto(db, monkeypatch):
+    pix = _preparar_pix(monkeypatch)
+    monkeypatch.setattr(pagamentos, "APP_ENV", "production")
+    monkeypatch.setattr(pagamentos, "_montar_itens_asaas", lambda items: ([], 5, 0))
+    monkeypatch.setattr(pagamentos, "_notificar_confirmacao_mercado_pago", Mock())
+    loja = Loja(loja_id=2, organizacao_id=1, nmloja="Forró do X", cpfcnpjloja="12345678902",
+                provedor_pagamento="MERCADO_PAGO", vrtaxaprod=0)
+    db.add(loja)
+    db.query(Carrinho).one().loja_id = 2
+    db.query(Cliente).one().nrcpfcliente = "12345678909"
+    db.commit()
+    payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=2, dsmetodopag="CREDIT_CARD",
+                          card_token="token-ficticio", payment_method_id="visa", device_id="dispositivo",
+                          valor_total_confirmado=Decimal("5.00"))
+    ref = orders.referencia_token(payload.card_token)
+    venda = AsyncMock(return_value={"venda_id": 123})
+    monkeypatch.setattr(venda_gateway_service, "criar_venda_paga_por_carrinho_gateway", venda)
+    post = AsyncMock(return_value=httpx.Response(201, json=_order(ref)))
+    get = AsyncMock(return_value=httpx.Response(200, json=_order(ref)))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    return SimpleNamespace(post=post, get=get, venda=venda, payload=payload, loja=loja, ref=ref, pix=pix,
+                           pagar=lambda: asyncio.run(pagamentos.pagar_apple_pay_orders(payload, db, {})))
+
+
+def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
+    assert piloto.pagar()["status"] == "APPROVED"
+    piloto.post.assert_awaited_once()
+    assert piloto.post.await_args.args[0].endswith("/v1/orders")
+    req = piloto.post.await_args.kwargs
+    assert req["headers"]["Authorization"] == "Bearer token"
+    assert UUID(req["headers"]["X-Idempotency-Key"]).version == 4
+    assert req["headers"]["X-meli-session-id"] == "dispositivo"
+    dados = req["json"]
+    assert dados["total_amount"] == "5.00" and dados["currency_id"] == "BRL"
+    assert dados["external_reference"] == piloto.ref
+    assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
+    assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
+    assert not {"application_fee", "marketplace_fee", "notification_url"} & dados.keys()
+    assert dados["transactions"]["payments"] == [{"amount": "5.00", "payment_method": {
+        "id": "visa", "type": "credit_card", "token": "token-ficticio", "installments": 1}}]
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.preference_id == "ORD123" and checkout.payment_id == "PAY123"
+    assert checkout.metodo_solicitado == orders.METODO and checkout.venda_id == 123
+    status = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago("ORD123", db, {}))
+    assert status["status"] == "PAGO"
+    piloto.venda.assert_awaited_once()
+    piloto.get.assert_not_awaited()
+
+
+@pytest.mark.parametrize("caso", ["dev", "outra_loja", "taxa", "total", "recalculado", "salvo", "pix", "parcelas"])
+def test_fora_do_piloto_falha_sem_cobrar(db, piloto, monkeypatch, caso):
+    if caso == "dev":
+        monkeypatch.setattr(pagamentos, "APP_ENV", "development")
+    elif caso == "outra_loja":
+        piloto.payload.loja_id = 1
+    elif caso == "taxa":
+        piloto.loja.vrtaxaprod = Decimal("0.01")  # mesmo se o cálculo arredondar para zero
+        db.commit()
+    elif caso == "total":
+        piloto.payload.valor_total_confirmado = Decimal("10")
+    elif caso == "recalculado":
+        monkeypatch.setattr(pagamentos, "_montar_itens_asaas", lambda items: ([], 6, 0))
+    elif caso == "salvo":
+        piloto.payload.usar_cartao_global = True
+    elif caso == "pix":
+        piloto.payload.dsmetodopag = "PIX"
+    else:
+        piloto.payload.installments = 2
+    with pytest.raises(HTTPException) as exc:
+        piloto.pagar()
+    assert exc.value.status_code in (409, 422)
+    piloto.post.assert_not_awaited()
+    piloto.pix.assert_not_awaited()
+    assert db.query(CheckoutMercadoPago).count() == 0
+
+
+@pytest.mark.parametrize("loja", [1, 2])
+def test_cartao_comum_permanece_em_payments(db, piloto, loja):
+    piloto.payload.loja_id = loja
+    piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
+    asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
+    assert piloto.post.await_args.args[0].endswith("/v1/payments")
+    assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.25 if loja == 1 else None)
+
+
+def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
+    piloto.post.return_value = httpx.Response(402, json=_order(piloto.ref, "failed", "high_risk"))
+    assert piloto.pagar()["status"] == "REJECTED"
+    with pytest.raises(HTTPException):
+        piloto.pagar()
+    piloto.post.assert_awaited_once()
+    piloto.venda.assert_not_awaited()
+    assert "token-ficticio" not in caplog.text
+    assert "high_risk" in caplog.text
+    assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
+
+
+def test_recusa_sem_identificador_e_definitiva(db, piloto):
+    piloto.post.return_value = httpx.Response(402, json={"errors": [{"code": "failed"}]})
+    assert piloto.pagar()["status"] == "REJECTED"
+    assert db.query(CheckoutMercadoPago).one().payment_id is None
+    piloto.venda.assert_not_awaited()
+
+
+def test_estorno_piloto_nao_vai_para_api_legacy():
+    from app.routers.entregas import _conta_original_mercado_pago
+    pagamento = SimpleNamespace(lojamercadopago_id=1, reference_id="MP-AP-teste")
+    with pytest.raises(HTTPException) as exc:
+        _conta_original_mercado_pago(None, None, pagamento, "PAY123")
+    assert exc.value.status_code == 409
+    assert _conta_original_mercado_pago(None, None, pagamento, "123") == 1
+
+
+@pytest.mark.parametrize("caso", ["valor", "pago", "referencia", "moeda", "transacao", "detalhe", "status"])
+def test_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
+    order = _order(piloto.ref)
+    if caso == "valor":
+        order["transactions"]["payments"][0]["amount"] = "4.99"
+    elif caso == "pago":
+        order["total_paid_amount"] = "4.99"
+    elif caso == "referencia":
+        order["external_reference"] = "outra"
+    elif caso == "moeda":
+        order["currency_id"] = "USD"
+    elif caso == "transacao":
+        order["transactions"]["payments"].append({})
+    elif caso == "detalhe":
+        order["transactions"]["payments"][0]["status_detail"] = "waiting_capture"
+    else:
+        order["status"] = "processing"
+    piloto.post.return_value = httpx.Response(201, json=order)
+    if caso in {"detalhe", "status"}:
+        assert piloto.pagar()["status"] == "PENDING"
+    else:
+        with pytest.raises(HTTPException) as exc:
+            piloto.pagar()
+        assert exc.value.status_code == 502
+    piloto.venda.assert_not_awaited()
+    assert db.query(CheckoutMercadoPago).one().venda_id is None
+
+
+def test_timeout_bloqueia_outra_cobranca_e_recupera_por_referencia(db, piloto):
+    piloto.post.side_effect = httpx.ReadTimeout("timeout")
+    assert piloto.pagar()["status"] == "PENDING"
+    piloto.payload.card_token = "outro-token"
+    with pytest.raises(HTTPException):
+        piloto.pagar()
+    with pytest.raises(HTTPException):
+        asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
+    piloto.get.side_effect = [httpx.Response(200, json={"data": [_order(piloto.ref)]}),
+                              httpx.Response(200, json=_order(piloto.ref))]
+    res = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago_por_referencia(piloto.ref, db, {}))
+    assert res["status"] == "PAGO" and res["pagamento_id"] == "ORD123"
+    assert piloto.get.await_args.args[0].endswith("/v1/orders/ORD123")
+    piloto.post.assert_awaited_once()
+    piloto.venda.assert_awaited_once()
+
+
+def test_webhook_exige_assinatura_e_consulta_order_mesmo_com_evento_duplicado(db, piloto, monkeypatch):
+    piloto.post.return_value = httpx.Response(201, json=_order(piloto.ref, "processing", "pending_review"))
+    assert piloto.pagar()["status"] == "PENDING"
+    monkeypatch.setattr(webhook, "MERCADO_PAGO_WEBHOOK_SECRET", "segredo")
+    monkeypatch.setattr(webhook, "SessionLocal", lambda: db)
+    monkeypatch.setattr(webhook, "obter_token_loja", AsyncMock(return_value=("oauth", SimpleNamespace(mercadopago_user_id=8))))
+    def evento(chave):
+        request = _request("type=order&data.id=ORD123", "id:ord123;ts:123;", chave)
+        request.json = AsyncMock(return_value={"type": "order", "user_id": "8", "data": {
+            "external_reference": piloto.ref, "id": "ORD123", "status": "processed"}})
+        return asyncio.run(webhook.receber_webhook_mercado_pago(request))
+    with pytest.raises(HTTPException) as exc:
+        evento("errada")
+    assert exc.value.status_code == 401
+    piloto.get.assert_not_awaited()
+    assert evento("segredo")["status"] == "PAGO"
+    assert evento("segredo")["status"] == "PAGO"
+    piloto.venda.assert_awaited_once()
