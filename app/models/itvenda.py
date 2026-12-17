@@ -42,6 +42,7 @@ class ItVenda(Base):
         server_default="PENDENTE",
     )
     nrmesa = Column(String(50), nullable=True)
+    nmretiradacontrolebar = Column(String(150), nullable=True)
 
     userentregaitvenda = Column(BigInteger, ForeignKey("usuario.usuario_id", ondelete="RESTRICT", onupdate="RESTRICT"), nullable=True)
     nmuserentregaitvenda = Column(String(100), nullable=True)

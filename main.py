@@ -261,6 +261,19 @@ def garantir_validade_ticket_grupo():
 
 
 @app.on_event("startup")
+def garantir_nome_retirada_controle_bar():
+    if engine.dialect.name != "mysql":
+        return
+    inspector = inspect(engine)
+    if "itvenda" not in inspector.get_table_names():
+        return
+    colunas = {coluna["name"] for coluna in inspector.get_columns("itvenda")}
+    if "nmretiradacontrolebar" not in colunas:
+        with engine.begin() as conexao:
+            conexao.execute(text("ALTER TABLE itvenda ADD COLUMN nmretiradacontrolebar VARCHAR(150) NULL"))
+
+
+@app.on_event("startup")
 def criar_tabela_consentimento_promocao():
     if engine.dialect.name == "mysql":
         colunas_cliente = {item["name"] for item in inspect(engine).get_columns("cliente")}
