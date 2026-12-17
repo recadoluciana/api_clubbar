@@ -14,7 +14,7 @@ def test_produtos_pendentes_informam_cortesia_e_valor_da_venda():
         getattr(consulta, metodo).return_value = consulta
     db.query.side_effect = [pagamento, consulta]
     base = dict(venda_id=1, dtcriacao=None, dtexpiraitvenda=None,
-                dtentregaitvenda=None, nrmesa=None, dsobsitvenda=None,
+                dtentregaitvenda=None, nrmesa=None, dsobsitvenda=None, nmretiradacontrolebar=None,
                 identregaitvenda='NAO', idcontrolebar='PENDENTE',
                 nmuserentregaitvenda=None)
     cliente = SimpleNamespace(nmcliente='Cliente')

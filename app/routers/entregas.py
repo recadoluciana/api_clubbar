@@ -123,6 +123,12 @@ class AtualizarControleBarIn(BaseModel):
     observacao: str | None = Field(default=None, max_length=255)
 
 
+class DadosControleBarIn(BaseModel):
+    nrmesa: str = Field(max_length=50)
+    nome: str = Field(max_length=150)
+    observacao: str = Field(max_length=255)
+
+
 class AtualizarSituacaoEntregaIn(BaseModel):
     situacao: str
     motivo_recusa: str | None = Field(default=None, max_length=255)
@@ -2157,6 +2163,7 @@ def listar_produtos_controle_bar(
                 "nrmesa": item.nrmesa or "",
                 "dsobsitvenda": item.dsobsitvenda or "",
                 "nmcliente": cliente.nmcliente or "Não informado",
+                "nome_retirada": item.nmretiradacontrolebar or "",
                 "eh_cortesia": bool(eh_cortesia),
                 "valor_unitario": float(item.vrunititvenda) if item.vrunititvenda is not None else None,
                 "identregaitvenda": item.identregaitvenda or "NAO",
@@ -2202,6 +2209,7 @@ def listar_produtos_em_producao(
                 "nrmesa": item.nrmesa or "",
                 "dsobsitvenda": item.dsobsitvenda or "",
                 "nmcliente": cliente.nmcliente or "Não informado",
+                "nome_retirada": item.nmretiradacontrolebar or "",
                 "idcontrolebar": item.idcontrolebar or "PENDENTE",
                 "dtpreparacao": item.dtentregaitvenda,
                 "nmuserentregaitvenda": item.nmuserentregaitvenda or "",
@@ -2209,6 +2217,38 @@ def listar_produtos_em_producao(
             for item, produto, cliente in itens
         ]
     }
+
+
+@router.patch("/controle-bar/{itvenda_id}/dados")
+def atualizar_dados_controle_bar(
+    itvenda_id: int,
+    dados: DadosControleBarIn,
+    usuario_id: int,
+    payload: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    usuario = _usuario_barman_waiter(usuario_id, payload, db)
+    resultado = (
+        db.query(ItVenda, Venda)
+        .join(Venda, Venda.venda_id == ItVenda.venda_id)
+        .filter(ItVenda.itvenda_id == itvenda_id, ItVenda.tipoitem == 'PRODUTO',
+                ItVenda.sititvenda == 'ATIVO')
+        .first()
+    )
+    if not resultado:
+        raise HTTPException(status_code=404, detail='Produto não encontrado ou indisponível.')
+    item, venda = resultado
+    if venda.loja_id != usuario.loja_id:
+        raise HTTPException(status_code=403, detail='Este produto pertence a outro estabelecimento.')
+    if (item.idcontrolebar or '').upper() != 'EM_PRODUCAO':
+        raise HTTPException(status_code=409, detail='O produto não está na etapa preparando/buscando.')
+    item.nrmesa = dados.nrmesa.strip() or None
+    item.nmretiradacontrolebar = dados.nome.strip() or None
+    item.dsobsitvenda = dados.observacao.strip() or None
+    db.commit()
+    return {'ok': True, 'nrmesa': item.nrmesa or '',
+            'nome_retirada': item.nmretiradacontrolebar or '',
+            'dsobsitvenda': item.dsobsitvenda or ''}
 
 
 @router.post("/controle-bar/{itvenda_id}")
