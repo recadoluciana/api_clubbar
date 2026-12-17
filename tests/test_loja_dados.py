@@ -19,7 +19,7 @@ class LojaDadosTest(unittest.TestCase):
             complementoloja=None, cidade_id=1, nmcidade="Cidade",
             urllogoloja=None, urlfachadaloja=None,
             vrtaxaprod=5, vrtaxaing=10, vrtaxaminimaingresso=2.99,
-            emailorganizacao=None, telorganizacao=None, email_lead=None,
+            emailorganizacao="contato@organizacao.com", telorganizacao=None, email_lead="cadastro@estabelecimento.com",
             telefone_lead=None, permiteentrega=False,
         )
         consulta = Mock()
@@ -32,6 +32,7 @@ class LojaDadosTest(unittest.TestCase):
 
         self.assertTrue(any(coluna is Loja.vrtaxaminimaingresso for coluna in colunas))
         self.assertEqual(saida["vrtaxaminimaingresso"], 2.99)
+        self.assertEqual(saida["emailcontato"], "contato@organizacao.com")
 
 
 if __name__ == "__main__":
