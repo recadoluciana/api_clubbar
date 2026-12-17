@@ -1382,11 +1382,12 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
     ).order_by(Cardapio.cardapio_id).all()
     candidatos = []
     for associacao, cardapio in cardapios:
-        programacoes = db.query(CardapioProgramacao).filter(
-            CardapioProgramacao.cardapioloja_id == associacao.cardapioloja_id,
-        ).all()
-        if evento_id is None and cardapio.tipocardapio != "PRINCIPAL" and not any(_programacao_valida(p, agora) for p in programacoes):
-            continue
+        if evento_id is None and cardapio.tipocardapio != "PRINCIPAL":
+            programacoes = db.query(CardapioProgramacao).filter(
+                CardapioProgramacao.cardapioloja_id == associacao.cardapioloja_id,
+            ).all()
+            if not any(_programacao_valida(p, agora) for p in programacoes):
+                continue
         versao = db.query(CardapioVersao).filter(CardapioVersao.cardapio_id == cardapio.cardapio_id, CardapioVersao.statusversao.in_(["PUBLICADA", "PROGRAMADA"]), func.coalesce(CardapioVersao.dtiniciovigencia, agora) <= agora).filter((CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora)).order_by(CardapioVersao.nrversao.desc()).first()
         if versao: candidatos.append((associacao, cardapio, versao))
     if not candidatos:
@@ -1431,7 +1432,7 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
             .first()
             is not None
         )
-        return {"disponivel": possui_produto}
+        return {"disponivel": possui_produto, "vendas_habilitadas": bool(selecionado[0].vendas_habilitadas)}
     conteudo = _conteudo(db, selecionado[2], selecionado[1], loja_id=loja_id)
     # Zero indica que a loja não limita o prazo. A campanha pode definir o seu.
     conteudo["validade_padrao_fichas_dias"] = (

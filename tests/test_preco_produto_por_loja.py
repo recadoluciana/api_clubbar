@@ -119,15 +119,18 @@ def test_disponibilidade_consulta_apenas_itens_ativos(cenario, monkeypatch):
         pytest.fail('A consulta rápida não deve carregar o cardápio completo')
 
     monkeypatch.setattr('app.routers.cardapios._conteudo', nao_carregar_conteudo)
-    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': True}
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': True, 'vendas_habilitadas': True}
+    cenario.get(CardapioLoja, 11).vendas_habilitadas = False
+    cenario.flush()
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': True, 'vendas_habilitadas': False}
     produto = cenario.query(Produto).filter_by(produto_id=3).one()
     produto.sitproduto = 'INATIVO'
     cenario.commit()
-    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': False}
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True)['disponivel'] is False
     produto.sitproduto = 'ATIVO'
     cenario.query(CardapioItem).filter_by(cardapioitem_id=30).one().sititem = 'INATIVO'
     cenario.commit()
-    assert cardapio_publicado(1, cenario, somente_disponibilidade=True) == {'disponivel': False}
+    assert cardapio_publicado(1, cenario, somente_disponibilidade=True)['disponivel'] is False
 
 
 def test_selecao_de_uma_loja_nao_altera_o_cardapio_compartilhado(cenario):
