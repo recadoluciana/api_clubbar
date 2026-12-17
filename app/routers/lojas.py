@@ -759,6 +759,7 @@ def atualizar_loja(
     endloja: str | None = Form(None),
     nrceploja: str | None = Form(None),
     nrendeloja: str | None = Form(None),
+    complementoloja: str | None = Form(None),
     dsinstaloja: str | None = Form(None),
     nrtelloja: str | None = Form(None),
     aberto24x7: str | None = Form(None),
@@ -869,6 +870,12 @@ def atualizar_loja(
                 obrigatorio=True,
             )
 
+        if complementoloja is not None:
+            complemento = complementoloja.strip()
+            if len(complemento) > 120:
+                raise HTTPException(status_code=422, detail="O complemento pode ter no máximo 120 caracteres.")
+            loja.complementoloja = complemento or None
+
         if dsinstaloja is not None:
             loja.dsinstaloja = dsinstaloja
 
@@ -954,6 +961,7 @@ def atualizar_loja(
                 "endloja": loja.endloja,
                 "nrceploja": loja.nrceploja,
                 "nrendeloja": loja.nrendeloja,
+                "complementoloja": loja.complementoloja,
                 "dsinstaloja": loja.dsinstaloja,
                 "nrtelloja": loja.nrtelloja,
                 "aberto24x7": loja.aberto24x7,
