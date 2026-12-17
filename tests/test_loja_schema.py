@@ -11,6 +11,20 @@ from app.routers.lojas import criar_loja, atualizar_loja
 
 
 class LojaSchemaTest(unittest.TestCase):
+    def test_edicao_complemento_salva_limpa_e_preserva_quando_omitido(self):
+        loja = Loja(loja_id=2, organizacao_id=1, complementoloja='Original', idvalidadeprod='N', nrdiavalidade=0)
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = loja
+        parametros = {nome: None for nome in inspect.signature(atualizar_loja).parameters if nome not in {'loja_id', 'db', 'payload'}}
+        with patch('app.routers.lojas.validar_permissao_mutacao_loja'), patch('app.routers.lojas.validar_localidade'), patch('app.routers.lojas.obter_ou_criar_config') as config, patch('app.routers.lojas.salvar_estilos_da_loja'), patch('app.routers.lojas.estilos_da_loja', return_value=[]):
+            config.return_value.sitcashback = 'INATIVO'
+            config.return_value.pccashback = 0
+            for entrada, esperado in [(' Sala 2 ', 'Sala 2'), (None, 'Sala 2'), (' ', None)]:
+                parametros['complementoloja'] = entrada
+                resposta = atualizar_loja(2, db=db, payload={}, **parametros)
+                self.assertEqual(loja.complementoloja, esperado)
+                self.assertEqual(resposta['loja']['complementoloja'], esperado)
+
     def test_edicao_nao_altera_documento_da_loja_diretamente(self):
         loja = Loja(loja_id=2, organizacao_id=1, cpfcnpjloja="52998224725")
         db = MagicMock()
