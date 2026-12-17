@@ -15,12 +15,12 @@ class LojaDadosTest(unittest.TestCase):
             loja_id=4, organizacao_id=1, estado_id=1, nmorganizacao="Grupo",
             nmloja="Loja", endloja="Rua", nrceploja="30130000", nrendeloja="10",
             dsbairroloja="Centro", aberto24x7="N", idvalidadeprod="S",
-            nrtelloja=None, dsinstaloja=None, dsrefeloja=None,
+            nrtelloja="1133333333", dsinstaloja=None, dsrefeloja=None,
             complementoloja=None, cidade_id=1, nmcidade="Cidade",
             urllogoloja=None, urlfachadaloja=None,
             vrtaxaprod=5, vrtaxaing=10, vrtaxaminimaingresso=2.99,
-            emailorganizacao="contato@organizacao.com", telorganizacao=None, email_lead="cadastro@estabelecimento.com",
-            telefone_lead=None, permiteentrega=False,
+            emailorganizacao="contato@organizacao.com", telorganizacao="11999999999", email_lead="cadastro@estabelecimento.com",
+            telefone_lead="11888888888", permiteentrega=False,
         )
         consulta = Mock()
         consulta.join.return_value.outerjoin.return_value.outerjoin.return_value.filter.return_value.first.return_value = row
@@ -33,6 +33,7 @@ class LojaDadosTest(unittest.TestCase):
         self.assertTrue(any(coluna is Loja.vrtaxaminimaingresso for coluna in colunas))
         self.assertEqual(saida["vrtaxaminimaingresso"], 2.99)
         self.assertEqual(saida["emailcontato"], "contato@organizacao.com")
+        self.assertEqual(saida["whatsapp"], "11999999999")
 
 
 if __name__ == "__main__":
