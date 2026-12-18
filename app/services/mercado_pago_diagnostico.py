@@ -42,9 +42,10 @@ _DETALHES_CARTAO = {
 
 def registrar_diagnostico_cartao(
     *, loja_id: int | None, checkout_id: int | None, salvo: bool,
-    cabecalho_dispositivo: bool, http: int | None, status: object, detalhe: object,
+    cabecalho_dispositivo: bool, descritor_enviado: bool, descritor_retornado: bool,
+    http: int | None, status: object, detalhe: object,
 ) -> None:
-    """Apenas a presença do cabeçalho e códigos conhecidos, sem valores livres."""
+    """Registra a presença dos campos e os códigos conhecidos, sem seus valores."""
     if http is None:
         resultado = "sem_resposta"
     elif isinstance(status, str) and status in _STATUS_CARTAO:
@@ -54,10 +55,12 @@ def registrar_diagnostico_cartao(
     codigo = detalhe if isinstance(detalhe, str) and detalhe in _DETALHES_CARTAO else "indisponivel"
     logger_cartao.info(
         "MP_CARTAO loja_id=%s checkout_id=%s cartao_salvo=%s cabecalho_dispositivo=%s "
-        "http=%s status=%s status_detail=%s",
+        "http=%s status=%s status_detail=%s descritor_enviado=%s descritor_retornado=%s",
         loja_id, checkout_id, "sim" if salvo else "nao",
         "presente" if cabecalho_dispositivo else "ausente",
         http if http is not None else "indisponivel", resultado, codigo,
+        "sim" if descritor_enviado else "nao",
+        "sim" if descritor_retornado else "nao",
     )
 
 
