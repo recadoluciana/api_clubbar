@@ -23,7 +23,8 @@ from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gat
 from app.services.reserva_mercado_pago_service import confirmar_pagamento_reserva_mp
 from app.services.cashback_service import cancelar_uso_pendente
 from app.services.compre_ganhe_reserva_service import liberar_reserva
-from app.routers.pagamentos import _notificar_confirmacao_mercado_pago
+from app.services import apple_pay_orders
+from app.routers.pagamentos import _aplicar_order_apple_pay, _notificar_confirmacao_mercado_pago
 
 
 router = APIRouter(tags=["Webhook Mercado Pago"])
@@ -88,7 +89,8 @@ async def receber_webhook_mercado_pago(request: Request):
         (corpo.get('data') or {}).get('id') or request.query_params.get('data.id') or ''
     ).strip()
     user_id = str(corpo.get('user_id') or request.query_params.get('user_id') or '').strip()
-    if tipo not in {'payment', 'payments'} or not payment_id or not user_id:
+    eh_order = tipo in {'order', 'orders'}
+    if not payment_id or (not eh_order and (tipo not in {'payment', 'payments'} or not user_id)):
         return {'ok': True, 'ignorado': True}
     if not _assinatura_valida(request, payment_id):
         application_id = str(corpo.get('application_id') or '').strip()
@@ -109,6 +111,28 @@ async def receber_webhook_mercado_pago(request: Request):
 
     db: Session = SessionLocal()
     try:
+        if eh_order:
+            if not apple_pay_orders.id_valido(payment_id):
+                return {'ok': True, 'ignorado': True}
+            referencia = str((corpo.get('data') or {}).get('external_reference') or '')
+            # A referência e o ID da order são únicos. O vínculo original
+            # define a conta OAuth, inclusive após troca de titular da loja.
+            consulta = db.query(CheckoutMercadoPago).filter_by(
+                metodo_solicitado=apple_pay_orders.METODO,
+            )
+            # O evento pode chegar antes da resposta do POST.
+            checkout = (consulta.filter_by(external_reference=referencia) if referencia
+                        else consulta.filter_by(preference_id=payment_id)).first()
+            if not checkout or not checkout.lojamercadopago_id:
+                return {'ok': True, 'ignorado': True}
+            token, conta = await obter_token_loja(db, checkout.loja_id, checkout.lojamercadopago_id)
+            if user_id and str(conta.mercadopago_user_id) != user_id:
+                return {'ok': True, 'ignorado': True}
+            order = await apple_pay_orders.consultar(access_token=token, checkout=checkout, order_id=payment_id)
+            if not order:
+                raise HTTPException(503, 'Order ainda não confirmada pelo Mercado Pago.')
+            resultado = await _aplicar_order_apple_pay(db, checkout, order, origem='WEBHOOK')
+            return {'ok': True, 'status': resultado['status']}
         configuracoes = db.query(LojaMercadoPago).filter(
             LojaMercadoPago.mercadopago_user_id == user_id,
         ).all()
@@ -151,6 +175,8 @@ async def receber_webhook_mercado_pago(request: Request):
         if not checkout:
             if ultimo_erro:
                 raise ultimo_erro
+            return {'ok': True, 'ignorado': True}
+        if getattr(checkout, 'metodo_solicitado', None) == apple_pay_orders.METODO:
             return {'ok': True, 'ignorado': True}
         status_checkout = str(checkout.status or '').upper()
         if status_checkout == 'REFUNDED':
