@@ -249,7 +249,11 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert req["headers"]["X-meli-session-id"] == "dispositivo"
     dados = req["json"]
     assert dados["total_amount"] == "10.00"
-    assert set(dados) == {"type", "processing_mode", "total_amount", "external_reference", "payer", "transactions", "items"}
+    assert set(dados) == {
+        "type", "processing_mode", "total_amount", "external_reference",
+        "payer", "transactions", "items", "description",
+    }
+    assert dados["description"] == "Água com gás"
     assert dados["external_reference"] == piloto.ref
     assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
     assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
@@ -278,6 +282,7 @@ def test_nome_unico_e_produto_sem_descricao(db, piloto):
     dados = piloto.post.await_args.kwargs["json"]
     assert dados["payer"]["first_name"] == "José"
     assert "last_name" not in dados["payer"]
+    assert dados["description"] == "Água com gás"
     assert "description" not in dados["items"][0]
 
 
@@ -292,6 +297,25 @@ def test_cashback_preserva_centavos_e_quantidades():
         ("10", 2, "0.83"), ("10", 1, "0.84"), ("20", 1, "2.50"),
     ]
     assert sum(Decimal(i["unit_price"]) * i["quantity"] for i in linhas) == Decimal("5.00")
+
+
+def test_descricao_da_order_lista_os_titulos_sem_repetir_linhas(db, piloto):
+    linhas = [
+        {"external_code": "71", "title": "Água sem gás", "quantity": 1, "unit_price": "3.99"},
+        {"external_code": "71", "title": "Água sem gás", "quantity": 1, "unit_price": "4.00"},
+        {"external_code": "72", "title": "Suco", "quantity": 1, "unit_price": "12.00"},
+    ]
+    checkout = SimpleNamespace(
+        valor=Decimal("19.99"), external_reference=piloto.ref,
+        loja_id=2, checkout_mercadopago_id=1,
+    )
+    asyncio.run(orders.criar(
+        access_token="token", checkout=checkout, cliente=db.query(Cliente).one(),
+        payload=piloto.payload, itens=linhas,
+    ))
+    dados = piloto.post.await_args.kwargs["json"]
+    assert dados["description"] == "Água sem gás, Suco"
+    assert dados["items"] == linhas
 
 
 def test_order_antiga_de_cinco_reais_continua_conciliavel():

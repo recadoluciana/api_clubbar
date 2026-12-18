@@ -98,6 +98,8 @@ def montar_itens(itens: list[dict], *, cashback: Decimal, valor: Decimal) -> lis
 
 async def criar(*, access_token: str, checkout, cliente, payload, itens: list[dict]) -> dict | None:
     valor = format(checkout.valor, ".2f")
+    titulos = dict.fromkeys(item["title"] for item in itens if item["title"])
+    descricao = ", ".join(titulos)[:256].rstrip()
     # O Apple Pay usa BRL no navegador. O POST de Orders online rejeita
     # currency_id no corpo. A moeda recebida continua validada em interpretar().
     dados = {
@@ -113,6 +115,8 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
             },
         }]},
     }
+    if descricao:
+        dados["description"] = descricao
     headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": str(uuid.uuid4())}
     headers.update(cabecalho_sessao_dispositivo(payload.device_id))
     resposta = None
