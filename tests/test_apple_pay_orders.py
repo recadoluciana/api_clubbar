@@ -55,7 +55,6 @@ def piloto(db, monkeypatch):
         "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
     }]})
     monkeypatch.setattr(pagamentos, "APP_ENV", "production")
-    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "2")
     usuario = {"role": "cliente", "sub": "2"}
     Produto.__table__.create(db.connection())
     db.add(Produto(produto_id=71, organizacao_id=1, nmproduto="Água com gás",
@@ -110,7 +109,7 @@ def test_produtos_em_outra_loja_sem_comissao(db, piloto, monkeypatch, valor):
     piloto.venda.assert_awaited_once()
 
 
-def test_provedor_exige_chave_e_revalida_o_piloto_antes_de_cobrar(db, piloto, monkeypatch):
+def test_provedor_exige_chave_e_revalida_elegibilidade_antes_de_cobrar(db, piloto, monkeypatch):
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
     db.add(LojaMercadoPago(organizacao_id=1, titularfinanceiro_id=8, ambiente="production",
                           statusintegracao="ATIVA", access_token_criptografado="token-ficticio"))
@@ -123,8 +122,8 @@ def test_provedor_exige_chave_e_revalida_o_piloto_antes_de_cobrar(db, piloto, mo
     assert not habilitado()
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
     assert habilitado()
-    monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
-    assert not habilitado()
+    piloto.loja.sitloja = "INATIVA"
+    db.commit()
     with pytest.raises(HTTPException) as exc:
         piloto.pagar()
     assert exc.value.status_code == 409
@@ -132,7 +131,7 @@ def test_provedor_exige_chave_e_revalida_o_piloto_antes_de_cobrar(db, piloto, mo
 
 
 @pytest.fixture
-def piloto_sem_split(db, piloto, monkeypatch):
+def checkout_sem_split(db, piloto, monkeypatch):
     monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", exigir_cliente_autenticado)
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
@@ -145,8 +144,11 @@ def piloto_sem_split(db, piloto, monkeypatch):
 
 @pytest.mark.parametrize("ambiente", ["production", "development"])
 @pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (9, "2.00"), (11, "0.00"), (12, "3.00")])
-def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id, comissao, ambiente, monkeypatch):
-    p = piloto_sem_split
+def test_apple_pay_sem_split_para_clientes_de_lojas_elegiveis(
+    db, checkout_sem_split, loja_id, comissao, ambiente, monkeypatch
+):
+    p = checkout_sem_split
+    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "999")
     monkeypatch.setattr(pagamentos, "APP_ENV", ambiente)
     db.query(LojaMercadoPago).one().ambiente = ambiente
     p.loja.loja_id = loja_id
@@ -159,8 +161,9 @@ def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id
         return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(loja_id, usuario, db))["apple_pay_produtos"]
 
     assert habilitado(p.usuario)
+    assert habilitado({"role": "cliente", "sub": "3"})
+    assert not habilitado({"role": "operador", "sub": "2"})
     for outro in ({"role": "cliente", "sub": "3"}, {"role": "operador", "sub": "2"}):
-        assert not habilitado(outro)
         with pytest.raises(HTTPException) as exc:
             asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, outro))
         assert exc.value.status_code == 403
@@ -178,17 +181,15 @@ def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id
     assert p.loja.vrtaxaprod == Decimal(comissao)
 
 
-@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outro_login_sem_comissao", "ambiente_invalido"])
-def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_split, monkeypatch, caso):
-    p = piloto_sem_split
-    if caso == "desligado":
-        monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
-    elif caso in ("outro_login", "outro_login_sem_comissao"):
-        monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "3")
-        if caso == "outro_login_sem_comissao":
-            p.loja.vrtaxaprod = 0
-    else:
+@pytest.mark.parametrize("caso", ["loja_inativa", "provedor_asaas", "ambiente_invalido"])
+def test_apple_pay_recusa_loja_ou_ambiente_incompativel(db, checkout_sem_split, monkeypatch, caso):
+    p = checkout_sem_split
+    if caso == "ambiente_invalido":
         monkeypatch.setattr(pagamentos, "APP_ENV", "test")
+    elif caso == "loja_inativa":
+        p.loja.sitloja = "INATIVA"
+    else:
+        p.loja.provedor_pagamento = "ASAAS"
     db.commit()
     with pytest.raises(HTTPException) as exc:
         asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
@@ -198,8 +199,8 @@ def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_s
 
 
 @pytest.mark.parametrize("metodo", ["PIX", "CREDIT_CARD"])
-def test_piloto_preserva_comissao_pix_e_cartao(db, piloto_sem_split, metodo):
-    p = piloto_sem_split
+def test_apple_pay_preserva_comissao_pix_e_cartao(db, checkout_sem_split, metodo):
+    p = checkout_sem_split
     p.payload.dsmetodopag = metodo
     p.pix.return_value = {"id": 43, "point_of_interaction": {"transaction_data": {"qr_code": "pix"}}}
     p.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
@@ -211,13 +212,13 @@ def test_piloto_preserva_comissao_pix_e_cartao(db, piloto_sem_split, metodo):
         assert p.post.await_args.kwargs["json"]["application_fee"] == 0.20
 
 
-def test_confirmacao_apos_fim_do_piloto_preserva_isencao_nos_itens(db, piloto_sem_split, monkeypatch):
-    p = piloto_sem_split
+def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_sem_split, monkeypatch):
+    p = checkout_sem_split
     p.post.return_value = httpx.Response(201, json=_order(p.ref, "processing", "pending_review"))
     asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
     checkout = db.query(CheckoutMercadoPago).one()
     assert checkout.venda_id is None and checkout.vrtaxaclubbar == 0
-    monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
+    p.loja.sitloja = "INATIVA"
 
     db.execute(CreateTable(PagVenda.__table__, include_foreign_key_constraints=[]))
     db.add(PagVenda(pagvenda_id=42, venda_id=123, dsmetodopag="CREDITO", vrpagvenda=10))
