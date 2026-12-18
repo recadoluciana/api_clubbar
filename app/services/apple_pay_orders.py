@@ -18,7 +18,8 @@ from app.services.rateio_reembolso import ratear_cashback_por_item
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
 LOJA = 2
-VALOR = Decimal("5.00")
+VALOR = Decimal("10.00")
+VALORES_HISTORICOS = {Decimal("5.00"), VALOR}
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
 
 
@@ -196,7 +197,7 @@ def interpretar(order: dict, checkout) -> dict:
     pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
     if (not id_valido(order_id)
             or checkout.metodo_solicitado != METODO or checkout.loja_id != LOJA
-            or checkout.valor != VALOR or checkout.vrtaxaclubbar != 0
+            or checkout.valor not in VALORES_HISTORICOS or checkout.vrtaxaclubbar != 0
             or checkout.preference_id not in {checkout.external_reference, order_id}
             or order.get("external_reference") != checkout.external_reference
             or order.get("currency_id", "BRL") != "BRL"
@@ -219,12 +220,12 @@ def interpretar(order: dict, checkout) -> dict:
     valores = [order.get("total_amount"), pagamento.get("amount")]
     if (estados == ("processed", "processed") and detalhe == "accredited"
             and order.get("status_detail") == "accredited"):
-        valores.extend([order.get("total_paid_amount", VALOR), pagamento.get("paid_amount", VALOR)])
+        valores.extend([order.get("total_paid_amount", checkout.valor), pagamento.get("paid_amount", checkout.valor)])
         status = "APPROVED"
     elif estados in (("failed", "failed"), ("canceled", "canceled"), ("expired", "expired")):
         status = "REJECTED"
     try:
-        if any(Decimal(str(v)) != VALOR for v in valores):
+        if any(Decimal(str(v)) != checkout.valor for v in valores):
             raise InvalidOperation
     except InvalidOperation:
         raise HTTPException(502, "Valor da order divergente.")
@@ -232,6 +233,6 @@ def interpretar(order: dict, checkout) -> dict:
     registrar("Apple Pay Orders checkout=%s order=%s status=%s detalhe=%s",
               checkout.checkout_mercadopago_id, order_id, status,
               detalhe if re.fullmatch(r"[a-z_]{1,64}", detalhe) else "indisponivel")
-    return {"id": payment_id, "status": status, "value": VALOR,
+    return {"id": payment_id, "status": status, "value": checkout.valor,
             "externalReference": checkout.external_reference,
             "payment_method_id": metodo.get("id"), "payment_type_id": "credit_card"}

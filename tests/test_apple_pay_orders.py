@@ -23,9 +23,9 @@ from tests.test_mercado_pago_assinatura import _request
 def _order(ref, status="processed", detalhe="accredited"):
     return {
         "id": "ORD123", "type": "online", "external_reference": ref,
-        "total_amount": "5.00", "currency_id": "BRL", "status": status, "status_detail": detalhe,
+        "total_amount": "10.00", "currency_id": "BRL", "status": status, "status_detail": detalhe,
         "transactions": {"payments": [{
-            "id": "PAY123", "amount": "5.00", "status": status, "status_detail": detalhe,
+            "id": "PAY123", "amount": "10.00", "status": status, "status_detail": detalhe,
             "payment_method": {"type": "credit_card", "id": "visa"},
         }]},
     }
@@ -39,7 +39,7 @@ def piloto(db, monkeypatch):
     monkeypatch.setattr(pagamentos, "obter_token_mercado_pago_loja",
                         AsyncMock(return_value=("token", SimpleNamespace(lojamercadopago_id=9))))
     monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
-        "produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 2.5,
+        "produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 5,
         "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
     }]})
     monkeypatch.setattr(pagamentos, "APP_ENV", "production")
@@ -57,7 +57,7 @@ def piloto(db, monkeypatch):
     db.commit()
     payload = PagarNovoIn(cliente_id=2, organizacao_id=1, loja_id=2, dsmetodopag="CREDIT_CARD",
                           card_token="token-ficticio", payment_method_id="visa", device_id="dispositivo",
-                          valor_total_confirmado=Decimal("5.00"))
+                          valor_total_confirmado=Decimal("10.00"))
     ref = orders.referencia_token(payload.card_token)
     venda = AsyncMock(return_value={"venda_id": 123})
     monkeypatch.setattr(venda_gateway_service, "criar_venda_paga_por_carrinho_gateway", venda)
@@ -78,7 +78,7 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert UUID(req["headers"]["X-Idempotency-Key"]).version == 4
     assert req["headers"]["X-meli-session-id"] == "dispositivo"
     dados = req["json"]
-    assert dados["total_amount"] == "5.00"
+    assert dados["total_amount"] == "10.00"
     assert set(dados) == {"type", "processing_mode", "total_amount", "external_reference", "payer", "transactions", "items"}
     assert dados["external_reference"] == piloto.ref
     assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
@@ -86,10 +86,10 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert dados["payer"]["first_name"] == "Júlia"
     assert dados["payer"]["last_name"] == "de Araújo Silva"
     assert dados["items"] == [{"external_code": "71", "title": "Água com gás",
-                               "description": "Garrafa de 500 ml", "quantity": 2, "unit_price": "2.50"}]
+                               "description": "Garrafa de 500 ml", "quantity": 2, "unit_price": "5.00"}]
     assert "observação privada" not in str(dados)
     assert not {"application_fee", "marketplace_fee", "notification_url"} & dados.keys()
-    assert dados["transactions"]["payments"] == [{"amount": "5.00", "payment_method": {
+    assert dados["transactions"]["payments"] == [{"amount": "10.00", "payment_method": {
         "id": "visa", "type": "credit_card", "token": "token-ficticio", "installments": 1}}]
     checkout = db.query(CheckoutMercadoPago).one()
     assert checkout.preference_id == "ORD123" and checkout.payment_id == "PAY123"
@@ -124,6 +124,18 @@ def test_cashback_preserva_centavos_e_quantidades():
     assert sum(Decimal(i["unit_price"]) * i["quantity"] for i in linhas) == Decimal("5.00")
 
 
+def test_order_antiga_de_cinco_reais_continua_conciliavel():
+    order = _order('ref-antiga')
+    order['total_amount'] = '5.00'
+    order['transactions']['payments'][0]['amount'] = '5.00'
+    checkout = SimpleNamespace(metodo_solicitado=orders.METODO, loja_id=2,
+        valor=Decimal('5.00'), vrtaxaclubbar=0, preference_id='ORD123',
+        external_reference='ref-antiga', payment_id=None, checkout_mercadopago_id=1)
+    resultado = orders.interpretar(order, checkout)
+    assert resultado['status'] == 'APPROVED'
+    assert resultado['value'] == Decimal('5.00')
+
+
 def test_total_dos_itens_divergente_bloqueia_antes_de_cobrar(db, piloto, monkeypatch):
     monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [
         {"produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": 4.99},
@@ -146,7 +158,7 @@ def test_fora_do_piloto_falha_sem_cobrar(db, piloto, monkeypatch, caso):
         piloto.loja.vrtaxaprod = Decimal("0.01")  # mesmo se o cálculo arredondar para zero
         db.commit()
     elif caso == "total":
-        piloto.payload.valor_total_confirmado = Decimal("10")
+        piloto.payload.valor_total_confirmado = Decimal("5")
     elif caso == "recalculado":
         monkeypatch.setattr(pagamentos, "_montar_itens_asaas", lambda items: ([], 6, 0))
     elif caso == "salvo":
@@ -169,7 +181,7 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja):
     piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
     asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
     assert piloto.post.await_args.args[0].endswith("/v1/payments")
-    assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.25 if loja == 1 else None)
+    assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.50 if loja == 1 else None)
     dados = piloto.post.await_args.kwargs["json"]
     assert "items" not in dados and not {"first_name", "last_name"} & dados["payer"].keys()
 
