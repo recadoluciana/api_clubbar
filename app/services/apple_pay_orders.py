@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -18,13 +19,20 @@ from app.services.rateio_reembolso import ratear_cashback_por_item
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
+LOJAS_PILOTO_SEM_SPLIT = frozenset({2, 8, 10})  # Forró do X, Copo a Copo e Oh! Madalena
 
 
-def loja_elegivel(loja, ambiente: str) -> bool:
-    # Orders ainda não documenta o equivalente a application_fee do split 1:1.
-    # Verificar a alíquota contratada, mesmo se o valor arredondasse para zero.
-    return (ambiente in {"production", "prod"} and loja.sitloja == "ATIVA"
-            and loja.provedor_pagamento == "MERCADO_PAGO" and loja.vrtaxaprod == 0)
+def loja_elegivel(loja, ambiente: str, usuario: dict) -> bool:
+    if (ambiente not in {"production", "prod"} or loja.sitloja != "ATIVA"
+            or loja.provedor_pagamento != "MERCADO_PAGO"):
+        return False
+    if loja.vrtaxaprod == 0:
+        return True
+    # A exceção temporária depende do JWT validado, nunca de dados do carrinho.
+    cliente = os.getenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "").strip()
+    return (loja.vrtaxaprod == 2 and loja.loja_id in LOJAS_PILOTO_SEM_SPLIT
+            and cliente.isdecimal() and usuario.get("role") == "cliente"
+            and str(usuario.get("sub")) == cliente)
 
 
 def validar_compra(payload) -> None:

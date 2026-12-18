@@ -10,15 +10,18 @@ from fastapi import HTTPException
 from sqlalchemy.schema import CreateTable
 
 from tests.test_cashback_mercado_pago import db
+from app.core.cliente_auth import exigir_cliente_autenticado
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.loja import Loja
 from app.models.lojamercadopago import LojaMercadoPago
+from app.models.pagvenda import PagVenda
 from app.models.produto import Produto
 from app.routers import pagamentos, mercado_pago_webhook as webhook
 from app.schemas.pagamentos import PagarNovoIn
 from app.services import apple_pay_orders as orders, venda_gateway_service
+from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
 from tests.test_mercado_pago_assinatura import _request
 
 
@@ -117,6 +120,115 @@ def test_provedor_exige_chave_e_comissao_zerada_e_revalida_antes_de_cobrar(db, p
         piloto.pagar()
     assert exc.value.status_code == 409
     piloto.post.assert_not_awaited()
+
+
+@pytest.fixture
+def piloto_sem_split(db, piloto, monkeypatch):
+    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "2")
+    monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", exigir_cliente_autenticado)
+    monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
+    db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
+    db.add(LojaMercadoPago(organizacao_id=1, titularfinanceiro_id=8, ambiente="production",
+                          statusintegracao="ATIVA", access_token_criptografado="token-ficticio"))
+    piloto.loja.vrtaxaprod = Decimal("2.00")
+    db.commit()
+    piloto.usuario = {"role": "cliente", "sub": "2"}
+    return piloto
+
+
+@pytest.mark.parametrize("loja_id", [2, 8, 10])
+def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id):
+    p = piloto_sem_split
+    p.loja.loja_id = loja_id
+    p.payload.loja_id = loja_id
+    db.query(Carrinho).one().loja_id = loja_id
+    db.commit()
+
+    def habilitado(usuario):
+        return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(loja_id, usuario, db))["apple_pay_produtos"]
+
+    assert habilitado(p.usuario)
+    for outro in ({"role": "cliente", "sub": "3"}, {"role": "operador", "sub": "2"}):
+        assert not habilitado(outro)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, outro))
+        assert exc.value.status_code == 403
+    p.post.assert_not_awaited()
+    resultado = asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
+    assert resultado["status"] == "APPROVED"
+    p.post.assert_awaited_once()
+    assert p.post.await_args.args[0].endswith("/v1/orders")
+    req = p.post.await_args.kwargs
+    assert req["headers"]["Authorization"] == "Bearer token"
+    assert req["json"]["total_amount"] == "10.00"
+    assert not {"splits", "marketplace_fee", "application_fee"} & req["json"].keys()
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.loja_id == loja_id and checkout.vrtaxaclubbar == 0 and checkout.venda_id == 123
+    assert p.loja.vrtaxaprod == 2
+
+
+@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outra_loja", "outra_taxa", "desenvolvimento"])
+def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_split, monkeypatch, caso):
+    p = piloto_sem_split
+    if caso == "desligado":
+        monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
+    elif caso == "outro_login":
+        monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "3")
+    elif caso == "outra_loja":
+        p.loja.loja_id = 11
+        p.payload.loja_id = 11
+        db.query(Carrinho).one().loja_id = 11
+    elif caso == "outra_taxa":
+        p.loja.vrtaxaprod = Decimal("3.00")
+    else:
+        monkeypatch.setattr(pagamentos, "APP_ENV", "development")
+    db.commit()
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
+    assert exc.value.status_code == 409
+    p.post.assert_not_awaited()
+    assert db.query(CheckoutMercadoPago).count() == 0
+
+
+@pytest.mark.parametrize("metodo", ["PIX", "CREDIT_CARD"])
+def test_piloto_preserva_comissao_pix_e_cartao(db, piloto_sem_split, metodo):
+    p = piloto_sem_split
+    p.payload.dsmetodopag = metodo
+    p.pix.return_value = {"id": 43, "point_of_interaction": {"transaction_data": {"qr_code": "pix"}}}
+    p.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
+    asyncio.run(pagamentos.pagar_mercado_pago_cliente(p.payload, db, p.usuario))
+    assert db.query(CheckoutMercadoPago).one().vrtaxaclubbar == Decimal("0.20")
+    if metodo == "PIX":
+        assert p.pix.await_args.kwargs["valor_taxa_clubbar"] == Decimal("0.20")
+    else:
+        assert p.post.await_args.kwargs["json"]["application_fee"] == 0.20
+
+
+def test_confirmacao_apos_fim_do_piloto_preserva_isencao_nos_itens(db, piloto_sem_split, monkeypatch):
+    p = piloto_sem_split
+    p.post.return_value = httpx.Response(201, json=_order(p.ref, "processing", "pending_review"))
+    asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.venda_id is None and checkout.vrtaxaclubbar == 0
+    monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
+
+    db.execute(CreateTable(PagVenda.__table__, include_foreign_key_constraints=[]))
+    db.add(PagVenda(pagvenda_id=42, venda_id=123, dsmetodopag="CREDITO", vrpagvenda=10))
+    db.commit()
+    gravar = AsyncMock(return_value={"venda_id": 123, "pagvenda_id": 42})
+    monkeypatch.setattr(venda_gateway_service, "criar_venda_paga_por_carrinho_gateway",
+                        criar_venda_paga_por_carrinho_gateway)
+    monkeypatch.setattr(venda_gateway_service, "criar_ou_obter_venda_idempotente", gravar)
+    monkeypatch.setattr(venda_gateway_service, "get_carrinho", lambda *_: {"itens": [
+        {"produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 5, "pctaxaitvenda": 2},
+    ]})
+    monkeypatch.setattr(venda_gateway_service, "set_venda_como_paga", Mock())
+    monkeypatch.setattr(venda_gateway_service, "confirmar_uso", Mock())
+    monkeypatch.setattr(venda_gateway_service, "gerar_cashback_venda", Mock(return_value=None))
+    asyncio.run(pagamentos._aplicar_order_apple_pay(db, checkout, _order(p.ref), origem="WEBHOOK"))
+    item, = gravar.await_args.kwargs["carrinho"]["itens"]
+    assert item["pctaxaitvenda"] == item["vrtaxaitvenda"] == 0
+    assert item["subtotal"] == 10 and checkout.venda_id == 123
 
 
 def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):

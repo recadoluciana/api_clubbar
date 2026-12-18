@@ -820,7 +820,7 @@ async def consultar_provedor_pagamento_loja(
         'mercado_pago_pronto': mercado_pago_pronto,
         'mercado_pago_public_key': public_key,
         'apple_pay_produtos': bool(
-            mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV)
+            mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
     }
 
@@ -885,7 +885,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'Organização e estabelecimento divergentes.')
         if str(getattr(loja, 'provedor_pagamento', 'MERCADO_PAGO')).upper() != 'MERCADO_PAGO':
             raise HTTPException(409, 'Este estabelecimento está configurado para receber pelo Asaas.')
-        if usar_orders and not apple_pay_orders.loja_elegivel(loja, APP_ENV):
+        if usar_orders and not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario):
             raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
         if payload.entrega and loja.permiteentrega != 'S':
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
@@ -978,12 +978,15 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'O total da compra mudou. Confira o carrinho antes de pagar.')
         if usar_orders:
             db.refresh(loja, with_for_update=True)
-            if (not apple_pay_orders.loja_elegivel(loja, APP_ENV)
+            if (not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
                     or loja.titularfinanceiro_id != conta_mp.titularfinanceiro_id
                     or loja.organizacao_id != payload.organizacao_id):
                 raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
             itens_order = apple_pay_orders.montar_itens(itens, cashback=valor_cashback, valor=valor_cobrado)
-        valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
+            # Orders é enviado sem split. A isenção vale só para este checkout.
+            valor_taxa_clubbar = Decimal('0.00')
+        else:
+            valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
             raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
         checkout = CheckoutMercadoPago(

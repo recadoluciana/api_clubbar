@@ -17,6 +17,7 @@ from app.models.itcarrinho import ItCarrinho
 from app.models.loja import Loja
 from app.models.pedidoentrega import PedidoEntrega
 from app.models.venda import Venda
+from app.services import apple_pay_orders
 from app.services.carrinho_service import get_carrinho
 from app.services.venda_service import (
     adicionar_itens_produto_venda,
@@ -229,7 +230,14 @@ async def criar_venda_paga_por_carrinho_gateway(
             detail='O carrinho foi alterado. Gere uma nova tentativa de pagamento.',
         )
     fator_taxa = (valor_pago / valor_carrinho) if valor_carrinho else Decimal("1")
-    if desconto_cashback > 0:
+    # O carrinho reflete a taxa atual da loja. A confirmação, inclusive por
+    # webhook após o fim do piloto, deve respeitar a isenção do checkout.
+    if (gateway == "MERCADO_PAGO"
+            and getattr(checkout_origem, "metodo_solicitado", None) == apple_pay_orders.METODO
+            and checkout_origem.vrtaxaclubbar == 0):
+        for item in itens_recalculados:
+            item["pctaxaitvenda"] = item["vrtaxaitvenda"] = Decimal("0.00")
+    elif desconto_cashback > 0:
         for item in itens_recalculados:
             item["vrtaxaitvenda"] = (Decimal(str(item.get("vrtaxaitvenda") or 0)) * fator_taxa).quantize(Decimal("0.01"))
     print("depois de recalcular itens >>>>>>>>>>>", itens_recalculados)
