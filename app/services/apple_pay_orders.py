@@ -15,6 +15,7 @@ from app.core.config import MERCADO_PAGO_API_BASE_URL
 from app.services.mercado_pago_comprador import dados_basicos, dados_contato
 from app.services.mercado_pago_diagnostico import (
     cabecalho_sessao_dispositivo,
+    registrar_detalhe_apple_pay_422,
     registrar_diagnostico_apple_pay,
     registrar_erro_mercado_pago,
 )
@@ -137,6 +138,10 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
     body = _json(resposta)
     if not resposta.is_success:
         registrar_erro_mercado_pago("apple_pay_orders", resposta)
+        if resposta.status_code == 422:
+            registrar_detalhe_apple_pay_422(
+                checkout_id=checkout.checkout_mercadopago_id, resposta=body,
+            )
         erros = body.get("errors")
         for erro in (erros[:20] if isinstance(erros, list) else []):
             if isinstance(erro, dict) and erro.get("code") in (
@@ -151,12 +156,13 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
                 )))
                 logger.warning("Apple Pay Orders checkout=%s erro=%s campos=%s",
                                checkout.checkout_mercadopago_id, erro["code"], campos)
-        if resposta.status_code in {400, 401, 403, 404, 422}:
+        if resposta.status_code in {400, 401, 403, 404}:
             raise HTTPException(422, "O Mercado Pago não aceitou a solicitação do Apple Pay.")
-        if resposta.status_code != 402:
+        if resposta.status_code not in {402, 422}:
             return None
         if isinstance(body.get("data"), dict) and body["data"].get("id"):
             body = body["data"]
+        # A rejeição sem ordem usa o retorno definitivo que o Client já trata.
         if not body.get("id"):
             raise HTTPException(402, "Pagamento recusado pelo Mercado Pago.")
     return body or None

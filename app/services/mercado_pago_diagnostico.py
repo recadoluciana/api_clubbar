@@ -25,6 +25,33 @@ def registrar_diagnostico_apple_pay(
         http if http is not None else "indisponivel",
     )
 
+
+def registrar_detalhe_apple_pay_422(*, checkout_id: int, resposta: dict) -> None:
+    """Registra motivos e campos conhecidos sem gravar textos ou valores do provedor."""
+    detalhes = " ".join(
+        str(resposta.get(chave) or "")[:4000]
+        for chave in (
+            "error", "code", "status_detail", "message", "detail", "details", "errors", "cause", "causes", "data",
+        )
+    ).lower()
+    motivos = sorted(set(re.findall(
+        r"\b(?:invalid_card_token|card_token_not_found|card_token_used|expired_card_token|"
+        r"invalid_payment_method|pseudotoken_payment_method_gone|invalid_payer|unauthorized_payer_token|"
+        r"invalid_customer_id|invalid_email_for_sandbox|invalid_total_amount|invalid_installments|"
+        r"unprocessable_entity|unsupported_properties|required_properties|property_value|property_type)\b",
+        detalhes,
+    )))
+    campos = sorted(set(re.findall(
+        r"\b(?:payer\.(?:email|identification(?:\.(?:number|type))?|phone|address)|"
+        r"payment_method\.(?:id|token|type|installments)|total_amount|external_reference)\b",
+        detalhes,
+    )))
+    logger_cartao.warning(
+        "MP_APPLE_PAY_422 checkout_id=%s motivos=%s campos=%s",
+        checkout_id, motivos, campos,
+    )
+
+
 _STATUS_CARTAO = {
     "approved", "authorized", "rejected", "pending", "in_process", "in_mediation",
     "cancelled", "canceled", "refunded", "charged_back",
