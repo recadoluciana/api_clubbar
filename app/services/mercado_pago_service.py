@@ -584,6 +584,8 @@ async def criar_pagamento_cartao(
         registrar_diagnostico_cartao(
             loja_id=loja_id, checkout_id=checkout_id, salvo=bool(customer_id_teste),
             cabecalho_dispositivo="X-meli-session-id" in headers,
+            descritor_enviado=bool(dados.get("statement_descriptor")),
+            descritor_retornado=isinstance(retorno, dict) and bool(retorno.get("statement_descriptor")),
             http=resposta.status_code if resposta is not None else None,
             status=retorno.get("status") if isinstance(retorno, dict) else None,
             detalhe=retorno.get("status_detail") if isinstance(retorno, dict) else None,
