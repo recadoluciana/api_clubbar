@@ -17,6 +17,7 @@ from app.models.cliente import Cliente
 from app.models.loja import Loja
 from app.models.eventolotepreco import EventoLotePreco
 from app.models.eventolote import EventoLote
+from app.models.evento import Evento
 from app.schemas.reserva_ingresso import ReservaIngressoCreate, ReservaIngressoGrupoCreate, ItemReservaIngressoCreate, ParticipanteReservaIn, ParticipantesReservaUpdate, PagamentoReservaIn
 from app.services.reserva_ingresso_service import criar_reserva, beneficios_validos_para_reserva
 from app.services.asaas_service import criar_checkout_asaas, criar_cobranca_pix_asaas, obter_ou_criar_customer_asaas_loja, buscar_pagamento_confirmado_por_id, buscar_pagamento_confirmado_por_checkout, buscar_pagamento_confirmado_por_qrcode_pix, buscar_pagamento_confirmado_por_referencia, cancelar_pagamento_asaas, validar_endereco_cobranca_para_cartao
@@ -35,6 +36,7 @@ from app.services.mercado_pago_service import (
     buscar_pagamento_por_referencia as buscar_pagamento_mercado_pago,
     criar_pagamento_pix as criar_pagamento_pix_mercado_pago,
     criar_pagamento_cartao as criar_pagamento_cartao_mercado_pago,
+    item_pagamento_cartao,
     buscar_pagamento_por_id as buscar_pagamento_mp_por_id,
     obter_token_loja as obter_token_mercado_pago_loja,
 )
@@ -835,10 +837,23 @@ async def gerar_checkout_reserva_mercado_pago(
                             'segundos_restantes': max(0, int((reserva.dtexpiracao - datetime.now()).total_seconds())),
                             'valor_total': float(existente.valor), 'gateway': 'MERCADO_PAGO'}
             raise HTTPException(409, 'Já existe um pagamento para esta reserva. Confira o status antes de tentar novamente.')
+        itens_cartao = []
         if metodo in {'CREDIT_CARD', 'CREDITO'}:
             if not payload.card_token or not payload.payment_method_id:
                 raise HTTPException(422, 'Informe os dados tokenizados do cartão.')
             dados_basicos(cliente, payload.payer_document)
+            titulo_evento = db.query(Evento.nmtituloevento).filter_by(evento_id=reserva.evento_id).scalar()
+            itens_cartao = [
+                item_pagamento_cartao(
+                    id_item=item.lotepreco_id,
+                    titulo=titulo_evento or 'Ingresso',
+                    quantidade=item.qtreservada,
+                    valor_unitario=item.vrunitario,
+                    categoria='tickets',
+                    descricao=item.nmbeneficiosnapshot,
+                )
+                for item in _grupo(db, reserva) if item.vrunitario > 0
+            ]
         if metodo == 'PIX':
             # O Mercado Pago exige 30 minutos para o Pix. Protege todo o grupo
             # até a validade do código, incluindo margem para latência da API.
@@ -890,6 +905,7 @@ async def gerar_checkout_reserva_mercado_pago(
                 loja_id=reserva.loja_id, checkout_id=checkout_criado_id,
                 **comum, card_token=payload.card_token, payment_method_id=payload.payment_method_id,
                 installments=payload.parcelas, issuer_id=payload.issuer_id,
+                itens=itens_cartao,
                 comprador=cliente, payer_document=payload.payer_document, device_id=payload.device_id,
                 **({'customer_id_teste': customer_cartao} if customer_cartao else {}),
             )

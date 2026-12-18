@@ -30,7 +30,8 @@ from app.models.pedidoentrega import PedidoEntrega
 from app.models.venda import Venda
 from app.models.produto import Produto
 from app.models.loja import Loja
-from app.models.cardapio import Cardapio, CardapioItem, CardapioVersao
+from app.models.cardapio import Cardapio, CardapioItem, CardapioVersao, CardapioVersaoCategoria
+from app.models.categoria import Categoria
 from app.models.eventolote import EventoLote
 from app.models.eventolotepreco import EventoLotePreco
 from app.models.cashback_movimento import CashbackMovimento
@@ -94,6 +95,7 @@ from app.services.mercado_pago_service import (
     buscar_pagamento_por_referencia as buscar_pagamento_mercado_pago,
     criar_pagamento_pix as criar_pagamento_pix_mercado_pago,
     criar_pagamento_cartao as criar_pagamento_cartao_mercado_pago,
+    item_pagamento_cartao,
     criar_order_checkout_pro as criar_order_checkout_pro_mercado_pago,
     criar_preferencia as criar_preferencia_mercado_pago,
     obter_token_loja as obter_token_mercado_pago_loja,
@@ -595,6 +597,7 @@ def _recalcular_itens_carrinho(
                     "lote_id"        : lote.lote_id,
                     "idtipoproduto"  : "I",
                     "nmproduto"      : produto.nmproduto,
+                    **({"dsproduto": produto.dsproduto} if incluir_descricao else {}),
                     "qt_prod"        : qt_prod,
                     "qtitcarrinho"   : qt_prod,
                     "vrunitario"     : vrunitario,
@@ -844,6 +847,33 @@ async def pagar_apple_pay_orders(
     return await _pagar_produtos_mp(payload, db, usuario, usar_orders=True)
 
 
+def _itens_cartao_mercado_pago(db: Session, itens: list[dict]) -> list[dict]:
+    ids_cardapio = {item["cardapioitem_id"] for item in itens if item.get("cardapioitem_id")}
+    categorias = {}
+    if ids_cardapio:
+        categorias = dict(
+            db.query(CardapioItem.cardapioitem_id, Categoria.nmcategoria)
+            .join(CardapioVersaoCategoria, CardapioItem.cardapioversaocategoria_id == CardapioVersaoCategoria.cardapioversaocategoria_id)
+            .join(Categoria, Categoria.categoria_id == CardapioVersaoCategoria.categoria_id)
+            .filter(CardapioItem.cardapioitem_id.in_(ids_cardapio))
+            .all()
+        )
+    return [
+        item_pagamento_cartao(
+            id_item=item["produto_id"],
+            titulo=item["nmproduto"],
+            descricao=item.get("dsproduto"),
+            categoria=(
+                "tickets" if item.get("idtipoproduto") == "I" else
+                "-".join(categorias.get(item.get("cardapioitem_id"), "").lower().split()) or "others"
+            ),
+            quantidade=item["qtitcarrinho"],
+            valor_unitario=Decimal(str(item["vrunitario"])),
+        )
+        for item in itens if item["vrunitario"] > 0
+    ]
+
+
 async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *, usar_orders: bool):
     """Cria uma cobrança de produtos com reserva de cashback vinculada ao checkout."""
     exigir_cliente_autenticado(usuario, payload.cliente_id)
@@ -907,11 +937,16 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(400, 'Carrinho inválido')
         itens, _ = _recalcular_itens_carrinho(
             db, carrinho['itens'], payload.loja_id, payload.organizacao_id,
-            **({'incluir_descricao': True} if usar_orders else {}),
+            **({'incluir_descricao': True} if metodo != 'PIX' else {}),
         )
         validar_itens_evento_para_compra(db, itens)
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)
         _exigir_valor_positivo(valor_total)
+        itens_cartao = (
+            _itens_cartao_mercado_pago(db, itens)
+            if not usar_orders and metodo != 'PIX'
+            else []
+        )
 
         from app.services import mercado_pago_cartao_central_experimento as central_experimento
         experimento_central = payload.usar_cartao_salvo and central_experimento.elegivel(payload.loja_id, payload.cliente_id)
@@ -1071,6 +1106,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                 valor=valor_cobrado, valor_taxa_clubbar=Decimal(str(valor_taxa_clubbar)),
                 card_token=payload.card_token, payment_method_id=payload.payment_method_id or '',
                 installments=payload.installments or 1, issuer_id=payload.issuer_id,
+                itens=itens_cartao,
                 comprador=None if payload.usar_cartao_salvo_teste else cliente,
                 payer_email=email_teste,
                 payer_document=payload.payer_document,

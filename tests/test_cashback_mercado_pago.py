@@ -166,7 +166,9 @@ def test_pagamento_cancelado_devolve_saldo_uma_unica_vez(db):
 def _preparar_pix(monkeypatch):
     monkeypatch.setattr(pagamentos, 'exigir_cliente_autenticado', lambda *_: None)
     monkeypatch.setattr(pagamentos, 'get_carrinho', lambda *_: {'carrinho_id': 3, 'itens': [{'produto_id': 1}]})
-    monkeypatch.setattr(pagamentos, '_recalcular_itens_carrinho', lambda *_: ([{'produto_id': 1}], 20))
+    monkeypatch.setattr(pagamentos, '_recalcular_itens_carrinho', lambda *_, **__: ([{
+        'produto_id': 1, 'nmproduto': 'Produto teste', 'qtitcarrinho': 2, 'vrunitario': 10,
+    }], 20))
     monkeypatch.setattr(pagamentos, '_montar_itens_asaas', lambda *_: ([], 20, 0))
     monkeypatch.setattr(pagamentos, 'obter_token_mercado_pago_loja', AsyncMock(return_value=('token', SimpleNamespace(lojamercadopago_id=9))))
     pix = AsyncMock(return_value={'id': 123, 'point_of_interaction': {'transaction_data': {'qr_code': 'codigo'}}})
