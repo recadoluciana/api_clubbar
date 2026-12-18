@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -30,10 +29,8 @@ def loja_elegivel(loja, ambiente: str, usuario: dict) -> bool:
     if (ambiente not in {"production", "prod", "development"} or loja.sitloja != "ATIVA"
             or loja.provedor_pagamento != "MERCADO_PAGO"):
         return False
-    # O piloto sem split usa a identidade autenticada, inclusive em lojas sem comissão.
-    cliente = os.getenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "").strip()
-    return (cliente.isdecimal() and usuario.get("role") == "cliente"
-            and str(usuario.get("sub")) == cliente)
+    cliente = str(usuario.get("sub", ""))
+    return usuario.get("role") == "cliente" and cliente.isdecimal() and int(cliente) > 0
 
 
 def validar_compra(payload) -> None:
