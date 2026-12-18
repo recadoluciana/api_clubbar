@@ -819,6 +819,9 @@ async def consultar_provedor_pagamento_loja(
         'provedor_pagamento': provedor,
         'mercado_pago_pronto': mercado_pago_pronto,
         'mercado_pago_public_key': public_key,
+        'apple_pay_produtos': bool(
+            mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV)
+        ),
     }
 
 
@@ -846,7 +849,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
     if payload.usuario_id is not None or payload.origem_checkout != 'CLIENT':
         raise HTTPException(403, detail='Origem de pagamento inválida')
     if usar_orders:
-        apple_pay_orders.validar_piloto(payload, APP_ENV)
+        apple_pay_orders.validar_compra(payload)
     metodo = str(payload.dsmetodopag or '').upper()
     if metodo not in {'PIX', 'CREDIT_CARD', 'CREDITO'}:
         raise HTTPException(422, 'Método de pagamento Mercado Pago não suportado.')
@@ -882,6 +885,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'Organização e estabelecimento divergentes.')
         if str(getattr(loja, 'provedor_pagamento', 'MERCADO_PAGO')).upper() != 'MERCADO_PAGO':
             raise HTTPException(409, 'Este estabelecimento está configurado para receber pelo Asaas.')
+        if usar_orders and not apple_pay_orders.loja_elegivel(loja, APP_ENV):
+            raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
         if payload.entrega and loja.permiteentrega != 'S':
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
 
@@ -973,8 +978,10 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'O total da compra mudou. Confira o carrinho antes de pagar.')
         if usar_orders:
             db.refresh(loja, with_for_update=True)
-            if valor_cobrado != apple_pay_orders.VALOR or loja.vrtaxaprod != 0:
-                raise HTTPException(409, 'Valor ou comissão incompatível com o piloto do Apple Pay.')
+            if (not apple_pay_orders.loja_elegivel(loja, APP_ENV)
+                    or loja.titularfinanceiro_id != conta_mp.titularfinanceiro_id
+                    or loja.organizacao_id != payload.organizacao_id):
+                raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
             itens_order = apple_pay_orders.montar_itens(itens, cashback=valor_cashback, valor=valor_cobrado)
         valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
@@ -1149,15 +1156,15 @@ async def _consultar_status_checkout_mercado_pago(
     if str(checkout.status).upper() in {'CANCELLED', 'EXPIRED'}:
         return {'pagamento_id': preference_id, 'status': 'SUBSTITUIDO'}
 
-    piloto = getattr(checkout, 'metodo_solicitado', None) == apple_pay_orders.METODO
-    if piloto and checkout.status in {'REJECTED', 'CANCELED', 'REFUNDED'}:
+    usa_orders = getattr(checkout, 'metodo_solicitado', None) == apple_pay_orders.METODO
+    if usa_orders and checkout.status in {'REJECTED', 'CANCELED', 'REFUNDED'}:
         return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
     if not checkout.lojamercadopago_id:
         raise HTTPException(409, 'Conta original do Mercado Pago não identificada para este pagamento.')
     token, _ = await obter_token_mercado_pago_loja(
         db, checkout.loja_id, lojamercadopago_id=checkout.lojamercadopago_id
     )
-    if piloto:
+    if usa_orders:
         order = await apple_pay_orders.consultar(access_token=token, checkout=checkout)
         if not order:
             return {'pagamento_id': preference_id, 'status': 'PENDENTE'}

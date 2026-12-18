@@ -115,8 +115,10 @@ async def receber_webhook_mercado_pago(request: Request):
             if not apple_pay_orders.id_valido(payment_id):
                 return {'ok': True, 'ignorado': True}
             referencia = str((corpo.get('data') or {}).get('external_reference') or '')
+            # A referência e o ID da order são únicos. O vínculo original
+            # define a conta OAuth, inclusive após troca de titular da loja.
             consulta = db.query(CheckoutMercadoPago).filter_by(
-                loja_id=apple_pay_orders.LOJA, metodo_solicitado=apple_pay_orders.METODO,
+                metodo_solicitado=apple_pay_orders.METODO,
             )
             # O evento pode chegar antes da resposta do POST.
             checkout = (consulta.filter_by(external_reference=referencia) if referencia

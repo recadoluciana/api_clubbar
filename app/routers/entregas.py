@@ -97,10 +97,10 @@ def _validar_horario_consumo(item, agora=None):
 
 
 def _conta_original_mercado_pago(db: Session, venda: Venda, pagamento: PagVenda, payment_id: str) -> int:
-    # Estornos do piloto precisam da order original. Evite reservar um
+    # Estornos do Apple Pay precisam da order original. Evite reservar um
     # cancelamento e enviar o ID alfanumérico à API legada de pagamentos.
     if payment_id.startswith("PAY") and str(getattr(pagamento, "reference_id", "")).startswith("MP-AP-"):
-        raise HTTPException(409, "Para estornar esta compra do piloto Apple Pay, fale com o suporte do Clubbar.")
+        raise HTTPException(409, "Para estornar esta compra com Apple Pay, fale com o suporte do Clubbar.")
     if pagamento.lojamercadopago_id:
         return pagamento.lojamercadopago_id
     if not pagamento.reference_id:

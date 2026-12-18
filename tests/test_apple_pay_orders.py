@@ -7,12 +7,14 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.schema import CreateTable
 
 from tests.test_cashback_mercado_pago import db
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.loja import Loja
+from app.models.lojamercadopago import LojaMercadoPago
 from app.models.produto import Produto
 from app.routers import pagamentos, mercado_pago_webhook as webhook
 from app.schemas.pagamentos import PagarNovoIn
@@ -37,7 +39,7 @@ def piloto(db, monkeypatch):
     monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", lambda *_: None)
     monkeypatch.setattr(pagamentos, "criar_pagamento_pix_mercado_pago", pix)
     monkeypatch.setattr(pagamentos, "obter_token_mercado_pago_loja",
-                        AsyncMock(return_value=("token", SimpleNamespace(lojamercadopago_id=9))))
+                        AsyncMock(return_value=("token", SimpleNamespace(lojamercadopago_id=9, titularfinanceiro_id=8))))
     monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
         "produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 5,
         "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
@@ -48,7 +50,7 @@ def piloto(db, monkeypatch):
                    dsproduto="Garrafa de 500 ml", sitproduto="ATIVO"))
     monkeypatch.setattr(pagamentos, "_notificar_confirmacao_mercado_pago", Mock())
     loja = Loja(loja_id=2, organizacao_id=1, nmloja="Forró do X", cpfcnpjloja="12345678902",
-                provedor_pagamento="MERCADO_PAGO", vrtaxaprod=0)
+                provedor_pagamento="MERCADO_PAGO", vrtaxaprod=0, titularfinanceiro_id=8)
     db.add(loja)
     db.query(Carrinho).one().loja_id = 2
     cliente = db.query(Cliente).one()
@@ -67,6 +69,54 @@ def piloto(db, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
     return SimpleNamespace(post=post, get=get, venda=venda, payload=payload, loja=loja, ref=ref, pix=pix,
                            pagar=lambda: asyncio.run(pagamentos.pagar_apple_pay_orders(payload, db, {})))
+
+
+def _trocar_loja(db, piloto):
+    loja = db.get(Loja, 1)
+    loja.vrtaxaprod = 0
+    loja.titularfinanceiro_id = 8
+    db.query(Carrinho).one().loja_id = 1
+    piloto.payload.loja_id = 1
+    db.commit()
+
+
+@pytest.mark.parametrize("valor", ["5.00", "6.00", "19.90", "125.80"])
+def test_produtos_em_outra_loja_sem_comissao(db, piloto, monkeypatch, valor):
+    _trocar_loja(db, piloto)
+    piloto.payload.valor_total_confirmado = Decimal(valor)
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [
+        {"produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": float(valor)},
+    ]})
+    order = _order(piloto.ref)
+    order["total_amount"] = order["transactions"]["payments"][0]["amount"] = valor
+    piloto.post.return_value = httpx.Response(201, json=order)
+    assert piloto.pagar()["status"] == "APPROVED"
+    assert piloto.post.await_args.kwargs["json"]["total_amount"] == valor
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.loja_id == 1 and checkout.valor == Decimal(valor) and checkout.vrtaxaclubbar == 0
+    piloto.venda.assert_awaited_once()
+
+
+def test_provedor_exige_chave_e_comissao_zerada_e_revalida_antes_de_cobrar(db, piloto, monkeypatch):
+    db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
+    db.add(LojaMercadoPago(organizacao_id=1, titularfinanceiro_id=8, ambiente="production",
+                          statusintegracao="ATIVA", access_token_criptografado="token-ficticio"))
+    db.commit()
+
+    def habilitado():
+        return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(2, {}, db))["apple_pay_produtos"]
+
+    monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "")
+    assert not habilitado()
+    monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
+    assert habilitado()
+    piloto.loja.vrtaxaprod = Decimal("2.00")
+    db.commit()
+    assert not habilitado()
+    with pytest.raises(HTTPException) as exc:
+        piloto.pagar()
+    assert exc.value.status_code == 409
+    piloto.post.assert_not_awaited()
 
 
 def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
@@ -148,12 +198,23 @@ def test_total_dos_itens_divergente_bloqueia_antes_de_cobrar(db, piloto, monkeyp
     piloto.post.assert_not_awaited()
 
 
-@pytest.mark.parametrize("caso", ["dev", "outra_loja", "taxa", "total", "recalculado", "salvo", "pix", "parcelas"])
-def test_fora_do_piloto_falha_sem_cobrar(db, piloto, monkeypatch, caso):
+@pytest.mark.parametrize("caso", ["dev", "outra_loja", "taxa", "total", "recalculado", "salvo", "pix",
+                                  "parcelas", "sem_total", "loja_inativa", "outro_titular"])
+def test_compra_incompativel_falha_sem_cobrar(db, piloto, monkeypatch, caso):
     if caso == "dev":
         monkeypatch.setattr(pagamentos, "APP_ENV", "development")
     elif caso == "outra_loja":
+        db.get(Loja, 1).vrtaxaprod = 0
+        db.commit()
         piloto.payload.loja_id = 1
+    elif caso == "sem_total":
+        piloto.payload.valor_total_confirmado = None
+    elif caso == "loja_inativa":
+        piloto.loja.sitloja = "INATIVA"
+        db.commit()
+    elif caso == "outro_titular":
+        piloto.loja.titularfinanceiro_id = 7
+        db.commit()
     elif caso == "taxa":
         piloto.loja.vrtaxaprod = Decimal("0.01")  # mesmo se o cálculo arredondar para zero
         db.commit()
@@ -223,7 +284,7 @@ def test_recusa_sem_identificador_e_definitiva(db, piloto):
     piloto.venda.assert_not_awaited()
 
 
-def test_estorno_piloto_nao_vai_para_api_legacy():
+def test_estorno_apple_pay_nao_vai_para_api_legacy():
     from app.routers.entregas import _conta_original_mercado_pago
     pagamento = SimpleNamespace(lojamercadopago_id=1, reference_id="MP-AP-teste")
     with pytest.raises(HTTPException) as exc:
@@ -279,21 +340,26 @@ def test_timeout_bloqueia_outra_cobranca_e_recupera_por_referencia(db, piloto):
     piloto.venda.assert_awaited_once()
 
 
-def test_webhook_exige_assinatura_e_consulta_order_mesmo_com_evento_duplicado(db, piloto, monkeypatch):
+@pytest.mark.parametrize("loja_id", [1, 2])
+def test_webhook_exige_assinatura_e_consulta_order_mesmo_com_evento_duplicado(db, piloto, monkeypatch, loja_id):
+    if loja_id == 1:
+        _trocar_loja(db, piloto)
     piloto.post.return_value = httpx.Response(201, json=_order(piloto.ref, "processing", "pending_review"))
     assert piloto.pagar()["status"] == "PENDING"
     monkeypatch.setattr(webhook, "MERCADO_PAGO_WEBHOOK_SECRET", "segredo")
     monkeypatch.setattr(webhook, "SessionLocal", lambda: db)
     monkeypatch.setattr(webhook, "obter_token_loja", AsyncMock(return_value=("oauth", SimpleNamespace(mercadopago_user_id=8))))
-    def evento(chave):
+    def evento(chave, recebedor="8"):
         request = _request("type=order&data.id=ORD123", "id:ord123;ts:123;", chave)
-        request.json = AsyncMock(return_value={"type": "order", "user_id": "8", "data": {
+        request.json = AsyncMock(return_value={"type": "order", "user_id": recebedor, "data": {
             "external_reference": piloto.ref, "id": "ORD123", "status": "processed"}})
         return asyncio.run(webhook.receber_webhook_mercado_pago(request))
     with pytest.raises(HTTPException) as exc:
         evento("errada")
     assert exc.value.status_code == 401
+    assert evento("segredo", "7")["ignorado"] is True
     piloto.get.assert_not_awaited()
     assert evento("segredo")["status"] == "PAGO"
     assert evento("segredo")["status"] == "PAGO"
+    assert webhook.obter_token_loja.await_args.args[1:] == (loja_id, 9)
     piloto.venda.assert_awaited_once()

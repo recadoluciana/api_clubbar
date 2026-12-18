@@ -1,4 +1,4 @@
-"""Piloto de produtos no Forró do X. As Orders usam o OAuth original da loja."""
+"""Apple Pay para produtos via Orders, com o OAuth da loja do checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -17,15 +17,18 @@ from app.services.rateio_reembolso import ratear_cashback_por_item
 
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
-LOJA = 2
-VALOR = Decimal("10.00")
-VALORES_HISTORICOS = {Decimal("5.00"), VALOR}
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
 
 
-def validar_piloto(payload, ambiente: str) -> None:
-    if (ambiente not in {"production", "prod"} or payload.loja_id != LOJA
-            or payload.valor_total_confirmado != VALOR
+def loja_elegivel(loja, ambiente: str) -> bool:
+    # Orders ainda não documenta o equivalente a application_fee do split 1:1.
+    # Verificar a alíquota contratada, mesmo se o valor arredondasse para zero.
+    return (ambiente in {"production", "prod"} and loja.sitloja == "ATIVA"
+            and loja.provedor_pagamento == "MERCADO_PAGO" and loja.vrtaxaprod == 0)
+
+
+def validar_compra(payload) -> None:
+    if (payload.valor_total_confirmado is None or payload.valor_total_confirmado <= 0
             or payload.dsmetodopag != "CREDIT_CARD"
             or payload.usar_cartao_salvo or payload.usar_cartao_salvo_teste
             or payload.usar_cartao_global or payload.installments != 1):
@@ -196,8 +199,8 @@ def interpretar(order: dict, checkout) -> dict:
     transacoes = order.get("transactions") or {}
     pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
     if (not id_valido(order_id)
-            or checkout.metodo_solicitado != METODO or checkout.loja_id != LOJA
-            or checkout.valor not in VALORES_HISTORICOS or checkout.vrtaxaclubbar != 0
+            or checkout.metodo_solicitado != METODO or not checkout.loja_id
+            or checkout.valor <= 0 or checkout.vrtaxaclubbar != 0
             or checkout.preference_id not in {checkout.external_reference, order_id}
             or order.get("external_reference") != checkout.external_reference
             or order.get("currency_id", "BRL") != "BRL"
