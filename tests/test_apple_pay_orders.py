@@ -48,6 +48,8 @@ def piloto(db, monkeypatch):
         "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
     }]})
     monkeypatch.setattr(pagamentos, "APP_ENV", "production")
+    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "2")
+    usuario = {"role": "cliente", "sub": "2"}
     Produto.__table__.create(db.connection())
     db.add(Produto(produto_id=71, organizacao_id=1, nmproduto="Água com gás",
                    dsproduto="Garrafa de 500 ml", sitproduto="ATIVO"))
@@ -70,8 +72,9 @@ def piloto(db, monkeypatch):
     get = AsyncMock(return_value=httpx.Response(200, json=_order(ref)))
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
-    return SimpleNamespace(post=post, get=get, venda=venda, payload=payload, loja=loja, ref=ref, pix=pix,
-                           pagar=lambda: asyncio.run(pagamentos.pagar_apple_pay_orders(payload, db, {})))
+    return SimpleNamespace(post=post, get=get, venda=venda, payload=payload, loja=loja, ref=ref,
+                           pix=pix, usuario=usuario,
+                           pagar=lambda: asyncio.run(pagamentos.pagar_apple_pay_orders(payload, db, usuario)))
 
 
 def _trocar_loja(db, piloto):
@@ -100,21 +103,20 @@ def test_produtos_em_outra_loja_sem_comissao(db, piloto, monkeypatch, valor):
     piloto.venda.assert_awaited_once()
 
 
-def test_provedor_exige_chave_e_comissao_zerada_e_revalida_antes_de_cobrar(db, piloto, monkeypatch):
+def test_provedor_exige_chave_e_revalida_o_piloto_antes_de_cobrar(db, piloto, monkeypatch):
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
     db.add(LojaMercadoPago(organizacao_id=1, titularfinanceiro_id=8, ambiente="production",
                           statusintegracao="ATIVA", access_token_criptografado="token-ficticio"))
     db.commit()
 
     def habilitado():
-        return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(2, {}, db))["apple_pay_produtos"]
+        return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(2, piloto.usuario, db))["apple_pay_produtos"]
 
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "")
     assert not habilitado()
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
     assert habilitado()
-    piloto.loja.vrtaxaprod = Decimal("2.00")
-    db.commit()
+    monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
     assert not habilitado()
     with pytest.raises(HTTPException) as exc:
         piloto.pagar()
@@ -124,7 +126,6 @@ def test_provedor_exige_chave_e_comissao_zerada_e_revalida_antes_de_cobrar(db, p
 
 @pytest.fixture
 def piloto_sem_split(db, piloto, monkeypatch):
-    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "2")
     monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", exigir_cliente_autenticado)
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
@@ -132,14 +133,14 @@ def piloto_sem_split(db, piloto, monkeypatch):
                           statusintegracao="ATIVA", access_token_criptografado="token-ficticio"))
     piloto.loja.vrtaxaprod = Decimal("2.00")
     db.commit()
-    piloto.usuario = {"role": "cliente", "sub": "2"}
     return piloto
 
 
-@pytest.mark.parametrize("loja_id", [2, 8, 10])
-def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id):
+@pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (9, "2.00"), (11, "0.00"), (12, "3.00")])
+def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id, comissao):
     p = piloto_sem_split
     p.loja.loja_id = loja_id
+    p.loja.vrtaxaprod = Decimal(comissao)
     p.payload.loja_id = loja_id
     db.query(Carrinho).one().loja_id = loja_id
     db.commit()
@@ -164,22 +165,18 @@ def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id
     assert not {"splits", "marketplace_fee", "application_fee"} & req["json"].keys()
     checkout = db.query(CheckoutMercadoPago).one()
     assert checkout.loja_id == loja_id and checkout.vrtaxaclubbar == 0 and checkout.venda_id == 123
-    assert p.loja.vrtaxaprod == 2
+    assert p.loja.vrtaxaprod == Decimal(comissao)
 
 
-@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outra_loja", "outra_taxa", "desenvolvimento"])
+@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outro_login_sem_comissao", "desenvolvimento"])
 def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_split, monkeypatch, caso):
     p = piloto_sem_split
     if caso == "desligado":
         monkeypatch.delenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID")
-    elif caso == "outro_login":
+    elif caso in ("outro_login", "outro_login_sem_comissao"):
         monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "3")
-    elif caso == "outra_loja":
-        p.loja.loja_id = 11
-        p.payload.loja_id = 11
-        db.query(Carrinho).one().loja_id = 11
-    elif caso == "outra_taxa":
-        p.loja.vrtaxaprod = Decimal("3.00")
+        if caso == "outro_login_sem_comissao":
+            p.loja.vrtaxaprod = 0
     else:
         monkeypatch.setattr(pagamentos, "APP_ENV", "development")
     db.commit()
@@ -310,7 +307,7 @@ def test_total_dos_itens_divergente_bloqueia_antes_de_cobrar(db, piloto, monkeyp
     piloto.post.assert_not_awaited()
 
 
-@pytest.mark.parametrize("caso", ["dev", "outra_loja", "taxa", "total", "recalculado", "salvo", "pix",
+@pytest.mark.parametrize("caso", ["dev", "outra_loja", "outro_provedor", "total", "recalculado", "salvo", "pix",
                                   "parcelas", "sem_total", "loja_inativa", "outro_titular"])
 def test_compra_incompativel_falha_sem_cobrar(db, piloto, monkeypatch, caso):
     if caso == "dev":
@@ -327,8 +324,8 @@ def test_compra_incompativel_falha_sem_cobrar(db, piloto, monkeypatch, caso):
     elif caso == "outro_titular":
         piloto.loja.titularfinanceiro_id = 7
         db.commit()
-    elif caso == "taxa":
-        piloto.loja.vrtaxaprod = Decimal("0.01")  # mesmo se o cálculo arredondar para zero
+    elif caso == "outro_provedor":
+        piloto.loja.provedor_pagamento = "ASAAS"
         db.commit()
     elif caso == "total":
         piloto.payload.valor_total_confirmado = Decimal("5")
