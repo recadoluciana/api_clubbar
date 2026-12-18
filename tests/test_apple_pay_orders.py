@@ -567,6 +567,43 @@ def test_recusa_sem_identificador_e_definitiva(db, piloto):
     piloto.venda.assert_not_awaited()
 
 
+def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog):
+    piloto.post.return_value = httpx.Response(422, json={
+        "error": "unprocessable_content",
+        "details": [{
+            "code": "invalid_card_token",
+            "field": "transactions.payments[0].payment_method.token",
+            "message": "token-ficticio teste@example.com 12345678909",
+        }],
+    })
+
+    assert piloto.pagar()["status"] == "REJECTED"
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.status == "REJECTED"
+    assert checkout.payment_id is None and checkout.venda_id is None
+    with pytest.raises(HTTPException) as exc:
+        piloto.pagar()
+    assert exc.value.status_code == 409
+    piloto.post.assert_awaited_once()
+    piloto.venda.assert_not_awaited()
+    assert "invalid_card_token" in caplog.text
+    assert "payment_method.token" in caplog.text
+    assert not any(valor in caplog.text for valor in (
+        "token-ficticio", "teste@example.com", "12345678909",
+    ))
+
+
+def test_order_422_com_id_preserva_a_ordem_do_mercado_pago(db, piloto):
+    piloto.post.return_value = httpx.Response(422, json={
+        "data": _order(piloto.ref, "failed", "invalid_card_token"),
+    })
+    assert piloto.pagar()["status"] == "REJECTED"
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.preference_id == "ORD123" and checkout.payment_id == "PAY123"
+    piloto.post.assert_awaited_once()
+    piloto.venda.assert_not_awaited()
+
+
 def test_estorno_apple_pay_nao_vai_para_api_legacy():
     from app.routers.entregas import _conta_original_mercado_pago
     pagamento = SimpleNamespace(lojamercadopago_id=1, reference_id="MP-AP-teste")
