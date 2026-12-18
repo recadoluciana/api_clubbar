@@ -38,6 +38,7 @@ from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mp_por_id,
     obter_token_loja as obter_token_mercado_pago_loja,
 )
+from app.services.mercado_pago_comprador import dados_basicos
 from app.services.campanha_doacao_service import (
     obter_campanha_para_reserva,
     registrar_snapshot_doacao,
@@ -834,8 +835,10 @@ async def gerar_checkout_reserva_mercado_pago(
                             'segundos_restantes': max(0, int((reserva.dtexpiracao - datetime.now()).total_seconds())),
                             'valor_total': float(existente.valor), 'gateway': 'MERCADO_PAGO'}
             raise HTTPException(409, 'Já existe um pagamento para esta reserva. Confira o status antes de tentar novamente.')
-        if metodo in {'CREDIT_CARD', 'CREDITO'} and (not payload.card_token or not payload.payment_method_id):
-            raise HTTPException(422, 'Informe os dados tokenizados do cartão.')
+        if metodo in {'CREDIT_CARD', 'CREDITO'}:
+            if not payload.card_token or not payload.payment_method_id:
+                raise HTTPException(422, 'Informe os dados tokenizados do cartão.')
+            dados_basicos(cliente, payload.payer_document)
         if metodo == 'PIX':
             # O Mercado Pago exige 30 minutos para o Pix. Protege todo o grupo
             # até a validade do código, incluindo margem para latência da API.
@@ -887,8 +890,7 @@ async def gerar_checkout_reserva_mercado_pago(
                 loja_id=reserva.loja_id, checkout_id=checkout_criado_id,
                 **comum, card_token=payload.card_token, payment_method_id=payload.payment_method_id,
                 installments=payload.parcelas, issuer_id=payload.issuer_id,
-                payer_email=payload.payer_email or cliente.emailcliente,
-                payer_document=payload.payer_document or cliente.nrcpfcliente, device_id=payload.device_id,
+                comprador=cliente, payer_document=payload.payer_document, device_id=payload.device_id,
                 **({'customer_id_teste': customer_cartao} if customer_cartao else {}),
             )
         if metodo == 'PIX' and pagamento.get('date_of_expiration'):

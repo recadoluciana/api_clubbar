@@ -122,7 +122,7 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     reserva = SimpleNamespace(cliente_id=3, loja_id=1, vrtotal=Decimal('7.99'),
                               vrunitario=Decimal('5.00'), vrtaxa=Decimal('2.99'), qtreservada=1,
                               dtexpiracao=datetime.now() + timedelta(minutes=5))
-    cliente = SimpleNamespace(emailcliente='cliente@example.com', nrcpfcliente='12345678909')
+    cliente = SimpleNamespace(nmcliente='Cliente Teste', emailcliente='cliente@example.com', nrcpfcliente='12345678909')
     conta = SimpleNamespace(lojamercadopago_id=6)
     db = MagicMock()
     loja_query, cliente_query, checkout_query = MagicMock(), MagicMock(), MagicMock()
@@ -176,6 +176,8 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
         return
     resultado = asyncio.run(router.gerar_checkout_reserva_mercado_pago(2, payload, metodo, db, {}))
     criador = pix if metodo == 'PIX' else cartao
+    if metodo != 'PIX':
+        assert criador.await_args.kwargs['comprador'] is cliente
     criador.assert_awaited_once()
     assert criador.await_args.kwargs['nome_loja'] == 'Forró do X'
     assert criador.await_args.kwargs['valor'] == valor

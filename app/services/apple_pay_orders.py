@@ -13,7 +13,12 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import MERCADO_PAGO_API_BASE_URL
-from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
+from app.services.mercado_pago_comprador import dados_basicos, dados_contato
+from app.services.mercado_pago_diagnostico import (
+    cabecalho_sessao_dispositivo,
+    registrar_diagnostico_apple_pay,
+    registrar_erro_mercado_pago,
+)
 from app.services.rateio_reembolso import ratear_cashback_por_item
 
 logger = logging.getLogger(__name__)
@@ -53,17 +58,9 @@ def _json(resposta: httpx.Response) -> dict:
         return {}
 
 
-def _pagador(cliente) -> dict:
-    email = (cliente.emailcliente or "").strip().lower()
-    cpf = re.sub(r"\D", "", str(cliente.nrcpfcliente or ""))
-    if not email or len(cpf) != 11:
-        raise HTTPException(422, "Confira o e-mail e o CPF no seu cadastro.")
-    pagador = {"email": email, "identification": {"type": "CPF", "number": cpf}}
-    partes = (cliente.nmcliente or "").split()
-    if partes:
-        pagador["first_name"] = partes[0]
-    if len(partes) > 1:
-        pagador["last_name"] = " ".join(partes[1:])
+def _pagador(cliente, documento_informado: str | None) -> dict:
+    pagador = dados_basicos(cliente, documento_informado, cpf_obrigatorio=True)
+    pagador.update(dados_contato(cliente, orders=True))
     return pagador
 
 
@@ -109,7 +106,7 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
     dados = {
         "type": "online", "processing_mode": "automatic",
         "total_amount": valor, "external_reference": checkout.external_reference,
-        "payer": _pagador(cliente),
+        "payer": _pagador(cliente, payload.payer_document),
         "items": itens,
         "transactions": {"payments": [{
             "amount": valor,
@@ -120,8 +117,8 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
         }]},
     }
     headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": str(uuid.uuid4())}
-    if payload.device_id:
-        headers["X-meli-session-id"] = payload.device_id
+    headers.update(cabecalho_sessao_dispositivo(payload.device_id))
+    resposta = None
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             resposta = await client.post(BASE, headers=headers, json=dados)
@@ -129,6 +126,13 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
         # Resultado incerto. A única ação segura a seguir é consultar a order.
         logger.warning("Apple Pay Orders sem resposta checkout=%s", checkout.checkout_mercadopago_id)
         return None
+    finally:
+        registrar_diagnostico_apple_pay(
+            loja_id=checkout.loja_id,
+            checkout_id=checkout.checkout_mercadopago_id,
+            cabecalho_dispositivo="X-meli-session-id" in headers,
+            http=resposta.status_code if resposta is not None else None,
+        )
     body = _json(resposta)
     if not resposta.is_success:
         registrar_erro_mercado_pago("apple_pay_orders", resposta)

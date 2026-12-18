@@ -87,6 +87,7 @@ from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services import apple_pay_orders
+from app.services.mercado_pago_comprador import dados_basicos
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
     cancelar_pagamento_por_id as cancelar_pagamento_mercado_pago_por_id,
@@ -899,6 +900,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         ).first()
         if not cliente:
             raise HTTPException(404, 'Cliente não encontrado.')
+        if metodo != 'PIX' and not payload.usar_cartao_salvo_teste:
+            dados_basicos(cliente, payload.payer_document, cpf_obrigatorio=usar_orders)
         carrinho_id = int(carrinho.get('carrinho_id') or 0)
         if not carrinho_id:
             raise HTTPException(400, 'Carrinho inválido')
@@ -1068,8 +1071,9 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                 valor=valor_cobrado, valor_taxa_clubbar=Decimal(str(valor_taxa_clubbar)),
                 card_token=payload.card_token, payment_method_id=payload.payment_method_id or '',
                 installments=payload.installments or 1, issuer_id=payload.issuer_id,
-                payer_email=email_teste or payload.payer_email or cliente.emailcliente,
-                payer_document=payload.payer_document or cliente.nrcpfcliente,
+                comprador=None if payload.usar_cartao_salvo_teste else cliente,
+                payer_email=email_teste,
+                payer_document=payload.payer_document,
                 device_id=payload.device_id, chave_idempotencia=payload.idempotency_key or str(uuid.uuid4()),
                 **({'customer_id_teste': customer_teste} if customer_teste else {}),
             )
