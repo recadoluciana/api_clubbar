@@ -27,7 +27,7 @@ from app.models.loja import Loja
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from sqlalchemy import or_, exists
 from app.services.mercado_pago_oauth_service import expira_em, renovar_tokens
-from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
+from app.services.mercado_pago_diagnostico import registrar_diagnostico_cartao, registrar_erro_mercado_pago
 
 
 logger = logging.getLogger(__name__)
@@ -504,6 +504,7 @@ async def criar_pagamento_cartao(
     device_id: str | None = None, chave_idempotencia: str,
     nome_loja: str | None = None,
     customer_id_teste: str | None = None,
+    loja_id: int | None = None, checkout_id: int | None = None,
 ) -> dict[str, Any]:
     """Cria cartão tokenizado no checkout transparente do Mercado Pago."""
     if not card_token or not payment_method_id:
@@ -531,16 +532,27 @@ async def criar_pagamento_cartao(
     if PUBLIC_API_BASE_URL:
         dados["notification_url"] = f"{PUBLIC_API_BASE_URL}/mercado-pago/webhook"
     headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": chave_idempotencia, "Content-Type": "application/json"}
-    if device_id:
-        headers["X-meli-session-id"] = device_id
-    async with httpx.AsyncClient(timeout=25) as cliente:
-        resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
-    if resposta.is_error:
-        registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
-        if resposta.status_code >= 500:
-            raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
-        raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
-    retorno = resposta.json()
+    if device_id and device_id.strip():
+        headers["X-meli-session-id"] = device_id.strip()
+    resposta = None
+    retorno = None
+    try:
+        async with httpx.AsyncClient(timeout=25) as cliente:
+            resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
+        if resposta.is_error:
+            registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
+            if resposta.status_code >= 500:
+                raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
+            raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
+        retorno = resposta.json()
+    finally:
+        registrar_diagnostico_cartao(
+            loja_id=loja_id, checkout_id=checkout_id, salvo=bool(customer_id_teste),
+            cabecalho_dispositivo="X-meli-session-id" in headers,
+            http=resposta.status_code if resposta is not None else None,
+            status=retorno.get("status") if isinstance(retorno, dict) else None,
+            detalhe=retorno.get("status_detail") if isinstance(retorno, dict) else None,
+        )
     if not retorno.get("id"):
         raise HTTPException(502, "Mercado Pago não retornou o pagamento.")
     return retorno
