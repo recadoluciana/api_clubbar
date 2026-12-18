@@ -18,6 +18,7 @@ from app.models.checkout_asaas_doacao import CheckoutAsaasDoacao
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.clienteidentidadesocial import ClienteIdentidadeSocial
+from app.models.cliente_email_confirmacao import ClienteEmailConfirmacao
 from app.models.politicacompra import PoliticaCompra
 from app.models.compra_evento import CompraEvento, CompraEventoItem
 from app.middleware.auditoria import AuditoriaMiddleware
@@ -1558,6 +1559,11 @@ def garantir_tabela_identidade_social_cliente() -> None:
 # As verificações de esquema abaixo são compatíveis com instância única, mas
 # algumas delas também atualizam dados legados. Em réplicas, executá-las ao
 # mesmo tempo poderia causar deadlock no MySQL durante uma inicialização.
+@app.on_event("startup")
+def garantir_tabela_confirmacao_email_cliente() -> None:
+    ClienteEmailConfirmacao.__table__.create(bind=engine, checkfirst=True)
+
+
 @app.on_event("startup")
 def garantir_confirmacao_mercado_pago():
     from app.models.lojamercadopago import LojaMercadoPagoPendente
