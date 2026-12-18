@@ -22,12 +22,18 @@ from app.core.config import (
     PUBLIC_CLIENT_BASE_URL,
 )
 from app.core.credential_crypto import criptografar_credencial, descriptografar_credencial
+from app.models.cliente import Cliente
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.loja import Loja
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from sqlalchemy import or_, exists
 from app.services.mercado_pago_oauth_service import expira_em, renovar_tokens
-from app.services.mercado_pago_diagnostico import registrar_diagnostico_cartao, registrar_erro_mercado_pago
+from app.services.mercado_pago_comprador import dados_basicos, dados_contato
+from app.services.mercado_pago_diagnostico import (
+    cabecalho_sessao_dispositivo,
+    registrar_diagnostico_cartao,
+    registrar_erro_mercado_pago,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -505,6 +511,7 @@ async def criar_pagamento_cartao(
     nome_loja: str | None = None,
     customer_id_teste: str | None = None,
     loja_id: int | None = None, checkout_id: int | None = None,
+    comprador: Cliente | None = None,
 ) -> dict[str, Any]:
     """Cria cartão tokenizado no checkout transparente do Mercado Pago."""
     if not card_token or not payment_method_id:
@@ -521,7 +528,12 @@ async def criar_pagamento_cartao(
         dados["issuer_id"] = issuer_id
     if customer_id_teste:
         dados["payer"].update({"type": "customer", "id": customer_id_teste})
-    if payer_document:
+    if comprador is not None:
+        dados["payer"].update(dados_basicos(comprador, payer_document))
+        contato = dados_contato(comprador, orders=False)
+        if contato:
+            dados["additional_info"] = {"payer": contato}
+    elif payer_document:
         numero = "".join(c for c in payer_document if c.isdigit())
         if numero:
             dados["payer"]["identification"] = {
@@ -532,8 +544,7 @@ async def criar_pagamento_cartao(
     if PUBLIC_API_BASE_URL:
         dados["notification_url"] = f"{PUBLIC_API_BASE_URL}/mercado-pago/webhook"
     headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": chave_idempotencia, "Content-Type": "application/json"}
-    if device_id and device_id.strip():
-        headers["X-meli-session-id"] = device_id.strip()
+    headers.update(cabecalho_sessao_dispositivo(device_id))
     resposta = None
     retorno = None
     try:

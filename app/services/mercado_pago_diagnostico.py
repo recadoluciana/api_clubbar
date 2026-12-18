@@ -8,6 +8,23 @@ logger = logging.getLogger(__name__)
 # O Uvicorn já envia INFO para o Railway. Não habilite o log HTTP completo.
 logger_cartao = logging.getLogger("uvicorn.error.mercado_pago")
 
+
+def cabecalho_sessao_dispositivo(device_id: str | None) -> dict[str, str]:
+    identificador = (device_id or "").strip()
+    if identificador.lower() in {"null", "undefined"} or not re.fullmatch(r"[!-~]{1,512}", identificador):
+        return {}
+    return {"X-meli-session-id": identificador}
+
+
+def registrar_diagnostico_apple_pay(
+    *, loja_id: int, checkout_id: int, cabecalho_dispositivo: bool, http: int | None,
+) -> None:
+    logger_cartao.info(
+        "MP_APPLE_PAY loja_id=%s checkout_id=%s cabecalho_dispositivo=%s http=%s",
+        loja_id, checkout_id, "presente" if cabecalho_dispositivo else "ausente",
+        http if http is not None else "indisponivel",
+    )
+
 _STATUS_CARTAO = {
     "approved", "authorized", "rejected", "pending", "in_process", "in_mediation",
     "cancelled", "canceled", "refunded", "charged_back",

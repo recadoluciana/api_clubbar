@@ -1,5 +1,8 @@
 import asyncio
+import json
+import logging
 from decimal import Decimal
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -7,6 +10,7 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import HTTPException
+from httpx import AsyncClient
 from sqlalchemy.schema import CreateTable
 
 from tests.test_cashback_mercado_pago import db
@@ -356,7 +360,92 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja):
     assert piloto.post.await_args.args[0].endswith("/v1/payments")
     assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.50 if loja == 1 else None)
     dados = piloto.post.await_args.kwargs["json"]
-    assert "items" not in dados and not {"first_name", "last_name"} & dados["payer"].keys()
+    assert "items" not in dados
+    assert dados["payer"]["first_name"] == "Júlia"
+    assert dados["payer"]["last_name"] == "de Araújo Silva"
+
+
+@pytest.mark.parametrize("usar_orders", [False, True])
+@pytest.mark.parametrize("cadastro_completo", [False, True])
+def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
+    db, piloto, monkeypatch, caplog, usar_orders, cadastro_completo,
+):
+    cliente = db.query(Cliente).one()
+    cliente.nrtelcliente = "+5511999990000" if cadastro_completo else "0000"
+    cliente.endcliente = "Rua de Cobrança"
+    cliente.nrendcliente = "15"
+    cliente.cepcliente = "01000-000" if cadastro_completo else None
+    cliente.bairrocliente = "Centro"
+    cliente.ufcliente = "sp"
+    cliente.cidadecliente = "São Paulo"
+    cliente.complcliente = "apto. 3"
+    db.commit()
+    piloto.payload.payer_email = "outro@example.com"
+    piloto.payload.payer_document = "123.456.789-09"
+    piloto.payload.device_id = "  sessao-ficticia-privada  "
+    requisicoes = []
+
+    def simular(request):
+        requisicoes.append(request)
+        retorno = _order(piloto.ref) if usar_orders else {"id": 42, "status": "approved"}
+        return httpx.Response(201, json=retorno)
+
+    http = AsyncClient(transport=httpx.MockTransport(simular))
+    monkeypatch.setattr(http, "post", partial(http.request, "POST"))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: http)
+    with caplog.at_level(logging.INFO):
+        if usar_orders:
+            piloto.pagar()
+        else:
+            asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, piloto.usuario))
+
+    req, = requisicoes
+    assert req.url.path == ("/v1/orders" if usar_orders else "/v1/payments")
+    assert req.headers["X-meli-session-id"] == "sessao-ficticia-privada"
+    dados = json.loads(req.content)
+    pagador = dados["payer"]
+    assert pagador["email"] == cliente.emailcliente
+    assert pagador["identification"] == {"type": "CPF", "number": "12345678909"}
+    assert pagador["first_name"] == "Júlia"
+    assert pagador["last_name"] == "de Araújo Silva"
+    contato = pagador if usar_orders else dados.get("additional_info", {}).get("payer", {})
+    if cadastro_completo:
+        assert contato["phone"] == {"area_code": "11", "number": "999990000"}
+        esperado = {"zip_code": "01000000", "street_name": "Rua de Cobrança"}
+        if usar_orders:
+            esperado.update(street_number="15", neighborhood="Centro", state="SP",
+                            city="São Paulo", complement="apto. 3")
+        else:
+            esperado["street_number"] = 15
+        assert contato["address"] == esperado
+    else:
+        assert not {"phone", "address"} & contato.keys()
+    assert "cabecalho_dispositivo=presente" in caplog.text
+    for privado in ("sessao-ficticia-privada", "999990000", "Rua de Cobrança", "12345678909", cliente.emailcliente):
+        assert privado not in caplog.text
+
+
+@pytest.mark.parametrize("usar_orders", [False, True])
+def test_documento_de_outra_pessoa_nao_e_enviado_com_dados_do_comprador(db, piloto, usar_orders):
+    piloto.payload.payer_document = "98765432100"
+    with pytest.raises(HTTPException) as erro:
+        if usar_orders:
+            piloto.pagar()
+        else:
+            asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, piloto.usuario))
+    assert erro.value.status_code == 422
+    assert "CPF informado" in erro.value.detail
+    piloto.post.assert_not_awaited()
+    assert db.query(CheckoutMercadoPago).count() == 0
+
+
+def test_apple_pay_omite_cabecalho_invalido_sem_registrar_o_valor(db, piloto, caplog):
+    piloto.payload.device_id = "sessao\r\ninvalida"
+    with caplog.at_level(logging.INFO):
+        piloto.pagar()
+    assert "X-meli-session-id" not in piloto.post.await_args.kwargs["headers"]
+    assert "cabecalho_dispositivo=ausente" in caplog.text
+    assert "sessao" not in caplog.text
 
 
 def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
