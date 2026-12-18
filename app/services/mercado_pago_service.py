@@ -37,6 +37,7 @@ from app.services.mercado_pago_diagnostico import (
 
 
 logger = logging.getLogger(__name__)
+DESCRITOR_FATURA = "CLUBBAR"
 
 
 class ReembolsoRecusadoDefinitivo(HTTPException):
@@ -340,7 +341,7 @@ async def criar_preferencia(
     dados: dict[str, Any] = {
         "items": itens,
         "external_reference": external_reference,
-        "statement_descriptor": "CLUBBAR",
+        "statement_descriptor": DESCRITOR_FATURA,
         "metadata": {"origem": "CLUBBAR", "tipo": titulo},
         "payment_methods": payment_methods,
         "expiration_date_from": datetime.now(
@@ -502,6 +503,22 @@ async def criar_pagamento_pix(
     return retorno
 
 
+def item_pagamento_cartao(
+    *, id_item: int, titulo: str, quantidade: int, valor_unitario: Decimal,
+    categoria: str, descricao: str | None = None,
+) -> dict[str, Any]:
+    titulo = " ".join(titulo.split())
+    descricao = " ".join((descricao or "").split())
+    return {
+        "id": str(id_item),
+        "title": titulo,
+        "description": descricao or titulo,
+        "category_id": categoria,
+        "quantity": quantidade,
+        "unit_price": float(valor_unitario),
+    }
+
+
 async def criar_pagamento_cartao(
     *, access_token: str, external_reference: str, titulo: str,
     valor: Decimal, valor_taxa_clubbar: Decimal, card_token: str,
@@ -512,6 +529,7 @@ async def criar_pagamento_cartao(
     customer_id_teste: str | None = None,
     loja_id: int | None = None, checkout_id: int | None = None,
     comprador: Cliente | None = None,
+    itens: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Cria cartão tokenizado no checkout transparente do Mercado Pago."""
     if not card_token or not payment_method_id:
@@ -519,26 +537,32 @@ async def criar_pagamento_cartao(
     dados: dict[str, Any] = {
         "transaction_amount": float(valor), "token": card_token,
         "description": descricao_venda_mercado_pago(nome_loja or "Clubbar"),
+        "statement_descriptor": DESCRITOR_FATURA,
         "installments": max(1, int(installments or 1)),
         "payment_method_id": payment_method_id,
         "external_reference": external_reference,
         "payer": {"email": (payer_email or "").strip().lower()},
     }
-    if issuer_id:
-        dados["issuer_id"] = issuer_id
+    if (issuer_id or "").strip():
+        dados["issuer_id"] = issuer_id.strip()
+    informacoes_adicionais = {}
+    if itens:
+        informacoes_adicionais["items"] = itens
     if customer_id_teste:
         dados["payer"].update({"type": "customer", "id": customer_id_teste})
     if comprador is not None:
         dados["payer"].update(dados_basicos(comprador, payer_document))
         contato = dados_contato(comprador, orders=False)
         if contato:
-            dados["additional_info"] = {"payer": contato}
+            informacoes_adicionais["payer"] = contato
     elif payer_document:
         numero = "".join(c for c in payer_document if c.isdigit())
         if numero:
             dados["payer"]["identification"] = {
                 "type": "CPF" if len(numero) == 11 else "CNPJ", "number": numero,
             }
+    if informacoes_adicionais:
+        dados["additional_info"] = informacoes_adicionais
     if valor_taxa_clubbar > 0:
         dados["application_fee"] = float(valor_taxa_clubbar)
     if PUBLIC_API_BASE_URL:

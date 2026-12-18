@@ -49,6 +49,20 @@ async def requisitar(method: str, path: str, token: str, **kwargs):
     return response.json() if response.content else None
 
 
+def resumir_cartao(cartao: dict) -> dict:
+    metodo = cartao.get('payment_method')
+    emissor = cartao.get('issuer')
+    emissor_id = str(emissor.get('id') or '').strip() if isinstance(emissor, dict) else ''
+    resumo = {
+        'id': str(cartao['id']),
+        'final': str(cartao.get('last_four_digits') or ''),
+        'bandeira': metodo.get('id') if isinstance(metodo, dict) else None,
+    }
+    if re.fullmatch(r'[1-9][0-9]*', emissor_id):
+        resumo['issuer_id'] = emissor_id
+    return resumo
+
+
 @router.get('/lojas/{loja_id}')
 async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     cliente, token, conta = await contexto(loja_id, usuario, db)
@@ -60,9 +74,7 @@ async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: 
             raise HTTPException(502, 'Resposta inválida do Mercado Pago.')
         for card in result:
             if isinstance(card, dict) and card.get('id'):
-                metodo = card.get('payment_method') or {}
-                cards.append({'id': str(card['id']), 'final': str(card.get('last_four_digits') or ''),
-                              'bandeira': metodo.get('id') if isinstance(metodo, dict) else None})
+                cards.append(resumir_cartao(card))
     return {'customer_id': vinculo.customer_id if vinculo else None, 'cards': cards, 'public_key': conta.public_key}
 
 
@@ -83,10 +95,7 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
     result = await requisitar('POST', f'/v1/customers/{vinculo.customer_id}/cards', token, json={'token': payload.token})
     if not isinstance(result, dict) or not result.get('id'):
         raise HTTPException(502, 'Resposta de cartão inválida.')
-    metodo = result.get('payment_method') or {}
-    return {'customer_id': vinculo.customer_id, 'id': str(result['id']),
-            'final': str(result.get('last_four_digits') or ''),
-            'bandeira': metodo.get('id') if isinstance(metodo, dict) else None}
+    return {'customer_id': vinculo.customer_id, **resumir_cartao(result)}
 
 
 @router.delete('/lojas/{loja_id}/{cartao_id}', status_code=204)

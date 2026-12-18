@@ -15,6 +15,7 @@ from app.schemas.reserva_ingresso import PagamentoReservaIn
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.cliente import Cliente
+from app.models.evento import Evento
 
 
 def test_prazo_restante_e_calculado_pelo_servidor(monkeypatch):
@@ -121,11 +122,14 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     monkeypatch.setattr(cliente_mercadopago_service, 'buscar_vinculo', MagicMock(return_value=SimpleNamespace(customer_id='cliente-loja')))
     reserva = SimpleNamespace(cliente_id=3, loja_id=1, vrtotal=Decimal('7.99'),
                               vrunitario=Decimal('5.00'), vrtaxa=Decimal('2.99'), qtreservada=1,
+                              evento_id=4, lotepreco_id=6, nmbeneficiosnapshot='Inteira',
                               dtexpiracao=datetime.now() + timedelta(minutes=5))
     cliente = SimpleNamespace(nmcliente='Cliente Teste', emailcliente='cliente@example.com', nrcpfcliente='12345678909')
     conta = SimpleNamespace(lojamercadopago_id=6)
     db = MagicMock()
     loja_query, cliente_query, checkout_query = MagicMock(), MagicMock(), MagicMock()
+    evento_query = MagicMock()
+    evento_query.filter_by.return_value.scalar.return_value = 'Evento de teste'
     class CheckoutFalso:
         reserva_ingresso_id = MagicMock()
         checkout_mercadopago_id = MagicMock()
@@ -145,7 +149,10 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
         salvo.append(item)
 
     def query(model):
-        return {Loja: loja_query, Cliente: cliente_query, CheckoutFalso: checkout_query}[model]
+        return {
+            Loja: loja_query, Cliente: cliente_query, CheckoutFalso: checkout_query,
+            Evento.nmtituloevento: evento_query,
+        }[model]
 
     db.add.side_effect = adicionar
     db.query.side_effect = query
@@ -166,7 +173,7 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     monkeypatch.setattr(router, 'criar_pagamento_pix_mercado_pago', pix)
     monkeypatch.setattr(router, 'criar_pagamento_cartao_mercado_pago', cartao)
     valor = Decimal('8.09') if nova_cotacao else Decimal('7.99')
-    payload = PagamentoReservaIn(cliente_id=3, card_token='token-ficticio', payment_method_id='master', payer_email='cliente@example.com', valor_total_confirmado=valor if nova_cotacao else None, usar_cartao_global=cartao_salvo in ('global', 'global_ausente'), usar_cartao_salvo=cartao_salvo == 'loja')
+    payload = PagamentoReservaIn(cliente_id=3, card_token='token-ficticio', payment_method_id='master', issuer_id='123', payer_email='cliente@example.com', valor_total_confirmado=valor if nova_cotacao else None, usar_cartao_global=cartao_salvo in ('global', 'global_ausente'), usar_cartao_salvo=cartao_salvo == 'loja')
     if cartao_salvo == 'global_ausente':
         with pytest.raises(HTTPException) as erro:
             asyncio.run(router.gerar_checkout_reserva_mercado_pago(2, payload, metodo, db, {}))
@@ -178,6 +185,11 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     criador = pix if metodo == 'PIX' else cartao
     if metodo != 'PIX':
         assert criador.await_args.kwargs['comprador'] is cliente
+        assert criador.await_args.kwargs['issuer_id'] == '123'
+        assert criador.await_args.kwargs['itens'] == [{
+            'id': '6', 'title': 'Evento de teste', 'description': 'Inteira',
+            'category_id': 'tickets', 'quantity': 1, 'unit_price': 5.0,
+        }]
     criador.assert_awaited_once()
     assert criador.await_args.kwargs['nome_loja'] == 'Forró do X'
     assert criador.await_args.kwargs['valor'] == valor

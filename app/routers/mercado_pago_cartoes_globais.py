@@ -11,7 +11,7 @@ from app.models.cliente import Cliente
 from app.models.cliente_mercadopago_global import ClienteMercadoPagoGlobal
 from app.services.mercado_pago_cartao_global import buscar, credencial_central
 from app.services.mercado_pago_service import obter_token_loja
-from app.routers.mercado_pago_cartoes import requisitar
+from app.routers.mercado_pago_cartoes import requisitar, resumir_cartao
 
 router = APIRouter(prefix='/pagamentos/mercado-pago/cartoes-globais', tags=['Cartões Clubbar'])
 
@@ -45,9 +45,7 @@ async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: 
             raise HTTPException(502, 'Resposta inválida do Mercado Pago.')
         for item in resultado:
             if isinstance(item, dict) and item.get('id'):
-                metodo = item.get('payment_method') or {}
-                cards.append({'id': str(item['id']), 'final': str(item.get('last_four_digits') or ''),
-                              'bandeira': metodo.get('id') if isinstance(metodo, dict) else None})
+                cards.append(resumir_cartao(item))
     return {'customer_id': vinculo.customer_id if vinculo else None, 'cards': cards, 'public_key': public_key}
 
 
@@ -83,10 +81,7 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
     result = await requisitar('POST', f'/v1/customers/{vinculo.customer_id}/cards', token, json={'token': payload.token})
     if not isinstance(result, dict) or not result.get('id'):
         raise HTTPException(502, 'Resposta de cartão inválida.')
-    metodo = result.get('payment_method') or {}
-    return {'customer_id': vinculo.customer_id, 'id': str(result['id']),
-            'final': str(result.get('last_four_digits') or ''),
-            'bandeira': metodo.get('id') if isinstance(metodo, dict) else None}
+    return {'customer_id': vinculo.customer_id, **resumir_cartao(result)}
 
 
 @router.delete('/lojas/{loja_id}/{cartao_id}', status_code=204)

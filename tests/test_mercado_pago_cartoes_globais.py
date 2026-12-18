@@ -19,15 +19,20 @@ def test_listagem_sem_vinculo_nao_consulta_cartoes(monkeypatch):
     consulta.assert_not_awaited()
 
 
-def test_listagem_retorna_somente_dados_mascarados(monkeypatch):
+@pytest.mark.parametrize('emissor', [None, {'id': 123, 'name': 'Banco'}])
+def test_listagem_retorna_somente_metadados_do_cartao(monkeypatch, emissor):
     cliente = SimpleNamespace(cliente_id=42)
     monkeypatch.setattr(rota, 'contexto', AsyncMock(return_value=(cliente, 'token', 'central', 'public-key')))
     monkeypatch.setattr(rota, 'buscar', lambda *args: SimpleNamespace(customer_id='customer'))
     consulta = AsyncMock(return_value=[{'id': 'card', 'last_four_digits': '1234',
-                                       'payment_method': {'id': 'visa'}, 'card_number': 'nao-retornar'}])
+                                       'payment_method': {'id': 'visa'}, 'card_number': 'nao-retornar',
+                                       'issuer': emissor}])
     monkeypatch.setattr(rota, 'requisitar', consulta)
     resultado = asyncio.run(rota.listar(7, {'sub': '42'}, None))
-    assert resultado['cards'] == [{'id': 'card', 'final': '1234', 'bandeira': 'visa'}]
+    esperado = {'id': 'card', 'final': '1234', 'bandeira': 'visa'}
+    if emissor:
+        esperado['issuer_id'] = '123'
+    assert resultado['cards'] == [esperado]
 
 
 def test_nao_exclui_cartao_sem_vinculo(monkeypatch):

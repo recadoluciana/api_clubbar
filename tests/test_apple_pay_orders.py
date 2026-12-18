@@ -15,9 +15,12 @@ from sqlalchemy.schema import CreateTable
 
 from tests.test_cashback_mercado_pago import db
 from app.core.cliente_auth import exigir_cliente_autenticado
+from app.models.cardapio import Cardapio, CardapioItem, CardapioVersao, CardapioVersaoCategoria
+from app.models.categoria import Categoria
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
+from app.models.evento import Evento
 from app.models.loja import Loja
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.pagvenda import PagVenda
@@ -353,14 +356,32 @@ def test_compra_incompativel_falha_sem_cobrar(db, piloto, monkeypatch, caso):
 
 
 @pytest.mark.parametrize("loja", [1, 2])
-def test_cartao_comum_permanece_em_payments(db, piloto, loja):
+def test_cartao_comum_permanece_em_payments(db, piloto, loja, monkeypatch):
+    for modelo in (Evento, Cardapio, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem):
+        db.execute(CreateTable(modelo.__table__, include_foreign_key_constraints=[]))
+    db.add(Categoria(categoria_id=15, organizacao_id=1, nmcategoria="Bebidas sem álcool"))
+    db.add(CardapioVersaoCategoria(cardapioversaocategoria_id=16, cardapioversao_id=9, categoria_id=15))
+    db.add(CardapioItem(cardapioitem_id=21, cardapioversao_id=9, cardapioversaocategoria_id=16,
+                       produto_id=71, vrpreco=5))
+    db.commit()
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
+        "produto_id": 71, "cardapioitem_id": 21, "qtitcarrinho": 2, "vrprecoprod": 5,
+        "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
+    }]})
     piloto.payload.loja_id = loja
+    piloto.payload.issuer_id = "123"
     piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
     asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
     assert piloto.post.await_args.args[0].endswith("/v1/payments")
     assert piloto.post.await_args.kwargs["json"].get("application_fee") == (0.50 if loja == 1 else None)
     dados = piloto.post.await_args.kwargs["json"]
     assert "items" not in dados
+    assert dados["additional_info"]["items"] == [{
+        "id": "71", "title": "Água com gás", "description": "Garrafa de 500 ml",
+        "category_id": "bebidas-sem-álcool", "quantity": 2, "unit_price": 5.0,
+    }]
+    assert dados["statement_descriptor"] == "CLUBBAR"
+    assert dados["issuer_id"] == "123"
     assert dados["payer"]["first_name"] == "Júlia"
     assert dados["payer"]["last_name"] == "de Araújo Silva"
 
@@ -409,6 +430,9 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
     assert pagador["first_name"] == "Júlia"
     assert pagador["last_name"] == "de Araújo Silva"
     contato = pagador if usar_orders else dados.get("additional_info", {}).get("payer", {})
+    if not usar_orders:
+        assert dados["additional_info"]["items"][0]["title"] == "Água com gás"
+        assert "issuer_id" not in dados
     if cadastro_completo:
         assert contato["phone"] == {"area_code": "11", "number": "999990000"}
         esperado = {"zip_code": "01000000", "street_name": "Rua de Cobrança"}
