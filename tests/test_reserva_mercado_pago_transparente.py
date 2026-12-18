@@ -179,6 +179,9 @@ def test_reserva_cria_pagamento_direto_com_comissao(monkeypatch, metodo, nova_co
     criador.assert_awaited_once()
     assert criador.await_args.kwargs['nome_loja'] == 'Forró do X'
     assert criador.await_args.kwargs['valor'] == valor
+    if metodo != 'PIX':
+        assert criador.await_args.kwargs['loja_id'] == reserva.loja_id
+        assert criador.await_args.kwargs['checkout_id'] == 7
     if cartao_salvo != 'nenhum':
         assert criador.await_args.kwargs['customer_id_teste'] == f'cliente-{cartao_salvo}'
         if cartao_salvo == 'global':

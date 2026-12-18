@@ -1060,6 +1060,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
 
         if metodo in {'CREDIT_CARD', 'CREDITO'} and payload.card_token:
             pagamento_cartao = await criar_pagamento_cartao_mercado_pago(
+                loja_id=payload.loja_id, checkout_id=checkout.checkout_mercadopago_id,
                 access_token=token, external_reference=referencia, titulo='PRODUTOS', nome_loja=loja.nmloja,
                 valor=valor_cobrado, valor_taxa_clubbar=Decimal(str(valor_taxa_clubbar)),
                 card_token=payload.card_token, payment_method_id=payload.payment_method_id or '',
@@ -1099,7 +1100,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         raise
     except Exception as erro:
         db.rollback()
-        print('[MERCADO_PAGO][ERRO]', type(erro).__name__ if usar_orders else repr(erro))
+        print('[MERCADO_PAGO][ERRO]', type(erro).__name__ if metodo != 'PIX' else repr(erro))
         raise HTTPException(500, 'Não foi possível criar o checkout Mercado Pago.') from erro
 
 

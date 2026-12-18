@@ -67,3 +67,75 @@ def test_pagamento_nao_encontrado_preserva_comportamento(monkeypatch, caplog):
     _mock_http(monkeypatch, httpx.Response(404))
     assert asyncio.run(service.buscar_pagamento_por_id(access_token='segredo', payment_id='123')) is None
     assert not caplog.records
+
+
+@pytest.mark.parametrize('dispositivo, salvo, status, detalhe', [
+    ('DISPOSITIVO_SIGILOSO_123', True, 'rejected', 'cc_rejected_high_risk'),
+    (None, True, 'approved', 'accredited'),
+    ('   ', False, 'in_process', 'pending_contingency'),
+    ('DISPOSITIVO_SIGILOSO_123', False, 'rejected', 'DISPOSITIVO_SIGILOSO_123'),
+])
+def test_diagnostico_corresponde_ao_cabecalho_real_sem_expor_dados(
+    monkeypatch, caplog, dispositivo, salvo, status, detalhe,
+):
+    requisicoes = []
+
+    def responder(request):
+        requisicoes.append(request)
+        return httpx.Response(201, json={
+            'id': 123, 'status': status, 'status_detail': detalhe,
+            'card': {'last_four_digits': '4321'}, 'payer': {'email': 'privado@example.org'},
+        })
+
+    cliente = httpx.AsyncClient(transport=httpx.MockTransport(responder))
+    monkeypatch.setattr(service.httpx, 'AsyncClient', lambda **kwargs: cliente)
+    with caplog.at_level(logging.INFO):
+        retorno = asyncio.run(service.criar_pagamento_cartao(
+            access_token='credencial-privada', external_reference='referencia-privada',
+            titulo='PRODUTOS', valor=Decimal('6'), valor_taxa_clubbar=Decimal('0.12'),
+            card_token='token-privado', payment_method_id='visa', device_id=dispositivo,
+            chave_idempotencia='chave-privada', payer_document='12345678909',
+            customer_id_teste='cliente-privado' if salvo else None, loja_id=7, checkout_id=42,
+        ))
+    assert retorno['status'] == status and retorno['status_detail'] == detalhe
+    assert len(requisicoes) == 1
+    cabecalho = requisicoes[0].headers.get('X-meli-session-id')
+    assert cabecalho == ((dispositivo or '').strip() or None)
+    linhas = [m for m in caplog.messages if 'MP_CARTAO' in m]
+    assert len(linhas) == 1
+    assert 'loja_id=7 checkout_id=42' in linhas[0]
+    assert 'cartao_salvo=' + ('sim' if salvo else 'nao') in linhas[0]
+    assert 'cabecalho_dispositivo=' + ('presente' if cabecalho else 'ausente') in linhas[0]
+    assert f'http=201 status={status}' in linhas[0]
+    assert 'status_detail=' + (detalhe if detalhe != dispositivo else 'indisponivel') in linhas[0]
+    for sigilo in ('DISPOSITIVO_SIGILOSO', 'privado', 'privada', '12345678909', '4321'):
+        assert sigilo not in caplog.text
+
+
+@pytest.mark.parametrize('falha', ['timeout', 'http', 'json'])
+def test_diagnostico_de_falha_sem_identificador_ou_corpo_da_resposta(monkeypatch, caplog, falha):
+    segredo = 'DISPOSITIVO_SIGILOSO_123'
+
+    def responder(request):
+        if falha == 'timeout':
+            raise httpx.ReadTimeout(segredo)
+        if falha == 'json':
+            return httpx.Response(200, text=segredo)
+        return httpx.Response(400, json={'message': segredo, 'cause': [{'code': segredo}]},
+                              headers={'x-request-id': segredo})
+
+    cliente = httpx.AsyncClient(transport=httpx.MockTransport(responder))
+    monkeypatch.setattr(service.httpx, 'AsyncClient', lambda **kwargs: cliente)
+    erro = {'timeout': httpx.ReadTimeout, 'http': HTTPException, 'json': ValueError}[falha]
+    with caplog.at_level(logging.INFO), pytest.raises(erro):
+        asyncio.run(service.criar_pagamento_cartao(
+            access_token='token', external_reference='ref', titulo='PRODUTOS',
+            valor=Decimal('6'), valor_taxa_clubbar=Decimal('0.12'),
+            card_token='cartao', payment_method_id='visa', device_id=segredo,
+            chave_idempotencia='chave', customer_id_teste='cliente', loja_id=7, checkout_id=42,
+        ))
+    assert segredo not in caplog.text
+    assert caplog.text.count('MP_CARTAO') == 1
+    assert 'cabecalho_dispositivo=presente' in caplog.text
+    assert {'timeout': 'status=sem_resposta', 'http': 'http=400 status=erro_http',
+            'json': 'http=200 status=sem_status'}[falha] in caplog.text

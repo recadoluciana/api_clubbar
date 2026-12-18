@@ -884,6 +884,7 @@ async def gerar_checkout_reserva_mercado_pago(
             )
         else:
             pagamento = await criar_pagamento_cartao_mercado_pago(
+                loja_id=reserva.loja_id, checkout_id=checkout_criado_id,
                 **comum, card_token=payload.card_token, payment_method_id=payload.payment_method_id,
                 installments=payload.parcelas, issuer_id=payload.issuer_id,
                 payer_email=payload.payer_email or cliente.emailcliente,
@@ -935,7 +936,7 @@ async def gerar_checkout_reserva_mercado_pago(
         raise
     except Exception as erro:
         db.rollback()
-        print('[MERCADO_PAGO RESERVA][ERRO]', repr(erro))
+        print('[MERCADO_PAGO RESERVA][ERRO]', type(erro).__name__ if metodo != 'PIX' else repr(erro))
         raise HTTPException(500, 'Não foi possível criar o pagamento Mercado Pago.') from erro
 
 

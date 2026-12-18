@@ -5,6 +5,43 @@ import re
 import httpx
 
 logger = logging.getLogger(__name__)
+# O Uvicorn já envia INFO para o Railway. Não habilite o log HTTP completo.
+logger_cartao = logging.getLogger("uvicorn.error.mercado_pago")
+
+_STATUS_CARTAO = {
+    "approved", "authorized", "rejected", "pending", "in_process", "in_mediation",
+    "cancelled", "canceled", "refunded", "charged_back",
+}
+_DETALHES_CARTAO = {
+    "accredited", "pending_capture", "pending_review_manual", "pending_contingency",
+    "cc_rejected_high_risk", "cc_rejected_blacklist", "cc_rejected_other_reason",
+    "cc_rejected_bad_filled_card_number", "cc_rejected_bad_filled_date",
+    "cc_rejected_bad_filled_other", "cc_rejected_bad_filled_security_code",
+    "cc_rejected_call_for_authorize", "cc_rejected_card_disabled",
+    "cc_rejected_duplicated_payment", "cc_rejected_insufficient_amount",
+    "cc_rejected_invalid_installments", "cc_rejected_max_attempts",
+}
+
+
+def registrar_diagnostico_cartao(
+    *, loja_id: int | None, checkout_id: int | None, salvo: bool,
+    cabecalho_dispositivo: bool, http: int | None, status: object, detalhe: object,
+) -> None:
+    """Apenas a presença do cabeçalho e códigos conhecidos, sem valores livres."""
+    if http is None:
+        resultado = "sem_resposta"
+    elif isinstance(status, str) and status in _STATUS_CARTAO:
+        resultado = status
+    else:
+        resultado = "erro_http" if http >= 400 else "sem_status"
+    codigo = detalhe if isinstance(detalhe, str) and detalhe in _DETALHES_CARTAO else "indisponivel"
+    logger_cartao.info(
+        "MP_CARTAO loja_id=%s checkout_id=%s cartao_salvo=%s cabecalho_dispositivo=%s "
+        "http=%s status=%s status_detail=%s",
+        loja_id, checkout_id, "sim" if salvo else "nao",
+        "presente" if cabecalho_dispositivo else "ausente",
+        http if http is not None else "indisponivel", resultado, codigo,
+    )
 
 
 def _codigo(valor: object) -> str | None:
@@ -45,6 +82,15 @@ def registrar_erro_mercado_pago(operacao: str, resposta: httpx.Response) -> None
                     if valor and valor not in codigos:
                         codigos.append(valor)
     request_id = _codigo(resposta.headers.get('x-request-id'))
+    # Uma mensagem de erro pode repetir o valor de um cabeçalho inválido.
+    try:
+        dispositivo = resposta.request.headers.get("X-meli-session-id")
+    except RuntimeError:  # Resposta sem requisição associada.
+        dispositivo = None
+    if dispositivo:
+        codigos = [codigo for codigo in codigos if dispositivo not in codigo]
+        if request_id and dispositivo in request_id:
+            request_id = None
     logger.warning(
         'Mercado Pago erro operacao=%s http=%s codigos=%s request_id=%s',
         operacao, resposta.status_code, codigos, request_id or 'indisponivel',
