@@ -136,9 +136,12 @@ def piloto_sem_split(db, piloto, monkeypatch):
     return piloto
 
 
+@pytest.mark.parametrize("ambiente", ["production", "development"])
 @pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (9, "2.00"), (11, "0.00"), (12, "3.00")])
-def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id, comissao):
+def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id, comissao, ambiente, monkeypatch):
     p = piloto_sem_split
+    monkeypatch.setattr(pagamentos, "APP_ENV", ambiente)
+    db.query(LojaMercadoPago).one().ambiente = ambiente
     p.loja.loja_id = loja_id
     p.loja.vrtaxaprod = Decimal(comissao)
     p.payload.loja_id = loja_id
@@ -168,7 +171,7 @@ def test_piloto_sem_split_so_para_login_autorizado(db, piloto_sem_split, loja_id
     assert p.loja.vrtaxaprod == Decimal(comissao)
 
 
-@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outro_login_sem_comissao", "desenvolvimento"])
+@pytest.mark.parametrize("caso", ["desligado", "outro_login", "outro_login_sem_comissao", "ambiente_invalido"])
 def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_split, monkeypatch, caso):
     p = piloto_sem_split
     if caso == "desligado":
@@ -178,7 +181,7 @@ def test_piloto_sem_split_recusa_fora_do_escopo_antes_de_cobrar(db, piloto_sem_s
         if caso == "outro_login_sem_comissao":
             p.loja.vrtaxaprod = 0
     else:
-        monkeypatch.setattr(pagamentos, "APP_ENV", "development")
+        monkeypatch.setattr(pagamentos, "APP_ENV", "test")
     db.commit()
     with pytest.raises(HTTPException) as exc:
         asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
@@ -307,11 +310,11 @@ def test_total_dos_itens_divergente_bloqueia_antes_de_cobrar(db, piloto, monkeyp
     piloto.post.assert_not_awaited()
 
 
-@pytest.mark.parametrize("caso", ["dev", "outra_loja", "outro_provedor", "total", "recalculado", "salvo", "pix",
+@pytest.mark.parametrize("caso", ["ambiente_invalido", "outra_loja", "outro_provedor", "total", "recalculado", "salvo", "pix",
                                   "parcelas", "sem_total", "loja_inativa", "outro_titular"])
 def test_compra_incompativel_falha_sem_cobrar(db, piloto, monkeypatch, caso):
-    if caso == "dev":
-        monkeypatch.setattr(pagamentos, "APP_ENV", "development")
+    if caso == "ambiente_invalido":
+        monkeypatch.setattr(pagamentos, "APP_ENV", "test")
     elif caso == "outra_loja":
         db.get(Loja, 1).vrtaxaprod = 0
         db.commit()
