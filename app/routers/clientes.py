@@ -1,3 +1,4 @@
+import hmac
 import secrets
 import unicodedata
 
@@ -5,11 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import select
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.models.carrinho import Carrinho
 from app.models.cliente import Cliente
+from app.models.cliente_email_confirmacao import ClienteEmailConfirmacao
 from app.models.clienteasaas import ClienteAsaas
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
@@ -20,9 +23,93 @@ from app.schemas.cliente import (
     ExcluirContaClienteRequest,
 )
 from app.core.security import get_usuario_logado, verificar_senha, hash_senha
+from app.core.config import JWT_SECRET
+from app.core.cliente_auth import exigir_cliente_autenticado
+from app.services.email_service import enviar_confirmacao_email_cliente
 from app.services.exclusao_cliente_service import remover_dados_historicos
 
 router = APIRouter(prefix="/clientes", tags=["Clientes"])
+_VALIDADE_CONFIRMACAO = timedelta(minutes=10)
+_INTERVALO_REENVIO = timedelta(minutes=1)
+_TENTATIVAS_CONFIRMACAO = 5
+
+
+class ConfirmarEmailRequest(BaseModel):
+    codigo: str = Field(min_length=8, max_length=8, pattern=r'^[0-9]{8}$')
+
+
+def _cliente_para_confirmar_email(usuario: dict, db: Session) -> Cliente:
+    try:
+        cliente_id = int(usuario['sub'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(403, 'Cliente inválido.') from exc
+    exigir_cliente_autenticado(usuario, cliente_id)
+    cliente = db.scalar(
+        select(Cliente).where(
+            Cliente.cliente_id == cliente_id, Cliente.sitcliente == 'ATIVO',
+        ).with_for_update()
+    )
+    if cliente is None:
+        raise HTTPException(403, 'Cliente indisponível.')
+    return cliente
+
+
+def _hash_codigo_email(cliente: Cliente, codigo: str) -> str:
+    dados = f'confirmar-email:{cliente.cliente_id}:{cliente.emailcliente}:{codigo}'
+    return hmac.digest(JWT_SECRET.encode(), dados.encode(), 'sha256').hex()
+
+
+@router.post('/me/confirmacao-email')
+def solicitar_confirmacao_email(
+    usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    cliente = _cliente_para_confirmar_email(usuario, db)
+    if cliente.emailconf == 'S':
+        return {'confirmado': True}
+
+    agora = datetime.now(timezone.utc).replace(tzinfo=None)
+    pedido = db.get(ClienteEmailConfirmacao, cliente.cliente_id, with_for_update=True)
+    if pedido and agora - pedido.enviado_em < _INTERVALO_REENVIO:
+        raise HTTPException(429, 'Aguarde um minuto antes de pedir outro código.')
+    if pedido is None:
+        pedido = ClienteEmailConfirmacao(cliente_id=cliente.cliente_id)
+        db.add(pedido)
+
+    codigo = f'{secrets.randbelow(100_000_000):08d}'
+    email = cliente.emailcliente
+    pedido.token_hash = _hash_codigo_email(cliente, codigo)
+    pedido.enviado_em = agora
+    pedido.tentativas = 0
+    db.commit()
+    enviar_confirmacao_email_cliente(email, codigo)
+    return {'confirmado': False}
+
+
+@router.post('/me/confirmacao-email/verificar')
+def verificar_confirmacao_email(
+    payload: ConfirmarEmailRequest,
+    usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    cliente = _cliente_para_confirmar_email(usuario, db)
+    if cliente.emailconf == 'S':
+        return {'confirmado': True}
+    pedido = db.get(ClienteEmailConfirmacao, cliente.cliente_id, with_for_update=True)
+    agora = datetime.now(timezone.utc).replace(tzinfo=None)
+    if (
+        pedido is None
+        or agora - pedido.enviado_em >= _VALIDADE_CONFIRMACAO
+        or pedido.tentativas >= _TENTATIVAS_CONFIRMACAO
+    ):
+        raise HTTPException(400, 'Solicite um novo código de confirmação.')
+    if not hmac.compare_digest(pedido.token_hash, _hash_codigo_email(cliente, payload.codigo)):
+        pedido.tentativas += 1
+        db.commit()
+        raise HTTPException(400, 'Código de confirmação incorreto.')
+
+    cliente.emailconf = 'S'
+    db.delete(pedido)
+    db.commit()
+    return {'confirmado': True}
 
 
 def _cpf_valido(cpf: str) -> bool:
@@ -112,6 +199,7 @@ def perfil_cliente(
         "cliente_id": cli.cliente_id,
         "nmcliente": cli.nmcliente,
         "emailcliente": cli.emailcliente,
+        "email_confirmado": cli.emailconf == "S",
         "nrtelcliente": cli.nrtelcliente,
         "nrcpfcliente": cli.nrcpfcliente,
         "endcliente": cli.endcliente,

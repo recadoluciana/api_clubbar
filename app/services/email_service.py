@@ -572,6 +572,17 @@ def enviar_produtos_confirmados(
     )
 
 
+def enviar_confirmacao_email_cliente(destinatario: str, codigo: str) -> None:
+    assunto = "Confirme seu e-mail no Clubbar"
+    html = template_email_clubbar(
+        titulo=assunto,
+        subtitulo="Use o código abaixo no aplicativo Clubbar.",
+        conteudo_html=f"<p>Seu código de confirmação é <strong>{escape(codigo)}</strong>.</p>"
+        "<p>Ele é válido por 10 minutos. Se você não solicitou o código, ignore este e-mail.</p>",
+    )
+    _enviar_email(destinatario, assunto, html)
+
+
 def enviar_codigo_acesso_portal(destinatario: str, codigo: str) -> None:
     html = template_email_clubbar(
         titulo="Código de acesso ao Clubbar",
