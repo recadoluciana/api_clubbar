@@ -22,7 +22,7 @@ BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
 
 
 def loja_elegivel(loja, ambiente: str, usuario: dict) -> bool:
-    if (ambiente not in {"production", "prod"} or loja.sitloja != "ATIVA"
+    if (ambiente not in {"production", "prod", "development"} or loja.sitloja != "ATIVA"
             or loja.provedor_pagamento != "MERCADO_PAGO"):
         return False
     # O piloto sem split usa a identidade autenticada, inclusive em lojas sem comissão.
