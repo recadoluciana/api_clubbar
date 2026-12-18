@@ -402,7 +402,7 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
     cliente.cidadecliente = "São Paulo"
     cliente.complcliente = "apto. 3"
     db.commit()
-    piloto.payload.payer_email = "outro@example.com"
+    piloto.payload.payer_email = "outro@example.com" if usar_orders else cliente.emailcliente
     piloto.payload.payer_document = "123.456.789-09"
     piloto.payload.device_id = "  sessao-ficticia-privada  "
     requisicoes = []
@@ -450,18 +450,46 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
         assert privado not in caplog.text
 
 
-@pytest.mark.parametrize("usar_orders", [False, True])
-def test_documento_de_outra_pessoa_nao_e_enviado_com_dados_do_comprador(db, piloto, usar_orders):
+def test_apple_pay_nao_usa_cpf_diferente_do_cadastro(db, piloto):
     piloto.payload.payer_document = "98765432100"
     with pytest.raises(HTTPException) as erro:
-        if usar_orders:
-            piloto.pagar()
-        else:
-            asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, piloto.usuario))
+        piloto.pagar()
     assert erro.value.status_code == 422
     assert "CPF informado" in erro.value.detail
     piloto.post.assert_not_awaited()
     assert db.query(CheckoutMercadoPago).count() == 0
+
+
+@pytest.mark.parametrize("salvo", [False, True])
+def test_pagamento_cartao_envia_dados_do_titular_sem_alterar_perfil(db, piloto, monkeypatch, salvo):
+    from app.services import mercado_pago_cartao_global as cofre
+    from app.services.mercado_pago_comprador import DadosCartao
+
+    dados_titular = DadosCartao(email="titular@example.com", cpf="98765432100")
+    cliente = db.query(Cliente).one()
+    perfil = (cliente.emailcliente, cliente.nrcpfcliente)
+    piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
+    if salvo:
+        piloto.payload.usar_cartao_global = True
+        piloto.payload.cartao_salvo_id = "cartao-salvo"
+        vinculo = SimpleNamespace(customer_id="cliente-no-cofre")
+        monkeypatch.setattr(cofre, "credencial_central", AsyncMock(return_value=("token", "central", "chave")))
+        monkeypatch.setattr(cofre, "buscar", Mock(return_value=vinculo))
+        buscar_dados = Mock(return_value=dados_titular)
+        monkeypatch.setattr(cofre, "dados_do_cartao", buscar_dados)
+    else:
+        piloto.payload.payer_email = dados_titular.email
+        piloto.payload.payer_document = dados_titular.cpf
+
+    asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, piloto.usuario))
+    pagador = piloto.post.await_args.kwargs["json"]["payer"]
+    assert pagador["email"] == dados_titular.email
+    assert pagador["identification"] == {"type": "CPF", "number": dados_titular.cpf}
+    assert "first_name" not in pagador
+    if salvo:
+        buscar_dados.assert_called_once_with(db, vinculo, "cartao-salvo")
+        assert pagador["id"] == vinculo.customer_id
+    assert (cliente.emailcliente, cliente.nrcpfcliente) == perfil
 
 
 def test_apple_pay_omite_cabecalho_invalido_sem_registrar_o_valor(db, piloto, caplog):

@@ -88,7 +88,7 @@ from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services import apple_pay_orders
-from app.services.mercado_pago_comprador import dados_basicos
+from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
     cancelar_pagamento_por_id as cancelar_pagamento_mercado_pago_por_id,
@@ -888,6 +888,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         raise HTTPException(422, 'Compras de produtos devem ser pagas em uma única parcela.')
     customer_teste = None
     email_teste = None
+    email_cartao = payload.payer_email
+    documento_cartao = payload.payer_document
     if payload.usar_cartao_salvo and payload.usar_cartao_salvo_teste:
         raise HTTPException(422, 'Seleção de cartão inválida.')
     if payload.usar_cartao_global and (payload.usar_cartao_salvo or payload.usar_cartao_salvo_teste or metodo not in {'CREDIT_CARD', 'CREDITO'}):
@@ -930,8 +932,10 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         ).first()
         if not cliente:
             raise HTTPException(404, 'Cliente não encontrado.')
-        if metodo != 'PIX' and not payload.usar_cartao_salvo_teste:
-            dados_basicos(cliente, payload.payer_document, cpf_obrigatorio=usar_orders)
+        if usar_orders:
+            dados_basicos(cliente, payload.payer_document, cpf_obrigatorio=True)
+        elif metodo != 'PIX' and not (payload.usar_cartao_salvo_teste or payload.usar_cartao_global):
+            dados_pagador_cartao(cliente, email_cartao, documento_cartao)
         carrinho_id = int(carrinho.get('carrinho_id') or 0)
         if not carrinho_id:
             raise HTTPException(400, 'Carrinho inválido')
@@ -981,12 +985,16 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         # método é criado. O webhook também ignora checkouts cancelados.
         token, conta_mp = await obter_token_mercado_pago_loja(db, payload.loja_id)
         if payload.usar_cartao_global:
-            from app.services.mercado_pago_cartao_global import buscar, credencial_central
+            from app.services.mercado_pago_cartao_global import buscar, credencial_central, dados_do_cartao
             _, conta_central_id, _ = await credencial_central()
             vinculo_global = buscar(db, payload.cliente_id, conta_central_id)
             if not vinculo_global:
                 raise HTTPException(404, 'Cartão Clubbar não encontrado.')
             customer_teste = vinculo_global.customer_id
+            dados = dados_do_cartao(db, vinculo_global, payload.cartao_salvo_id)
+            email_cartao = dados.email if dados else None
+            documento_cartao = dados.cpf if dados else None
+            dados_pagador_cartao(cliente, email_cartao, documento_cartao)
         if payload.usar_cartao_salvo:
             from app.services.cliente_mercadopago_service import buscar_vinculo
             conta_cartao = conta_mp
@@ -1108,8 +1116,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                 installments=payload.installments or 1, issuer_id=payload.issuer_id,
                 itens=itens_cartao,
                 comprador=None if payload.usar_cartao_salvo_teste else cliente,
-                payer_email=email_teste,
-                payer_document=payload.payer_document,
+                payer_email=email_teste if payload.usar_cartao_salvo_teste else email_cartao,
+                payer_document=documento_cartao,
                 device_id=payload.device_id, chave_idempotencia=payload.idempotency_key or str(uuid.uuid4()),
                 **({'customer_id_teste': customer_teste} if customer_teste else {}),
             )

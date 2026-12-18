@@ -5,10 +5,40 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from app.models.cliente import Cliente
 
 from app.routers import pagamentos
 from app.schemas.pagamentos import PagarNovoIn
 from app.services import mercado_pago_service
+
+
+@pytest.mark.parametrize('identificador_cofre', [None, 'cliente-no-cofre'])
+def test_pagador_do_cartao_pode_ser_diferente_do_perfil(identificador_cofre):
+    cliente = Cliente(
+        emailcliente='conta@example.com', nrcpfcliente='12345678909',
+        nmcliente='Cliente Clubbar', nrtelcliente='11912345678',
+    )
+    provider = AsyncMock()
+    provider.__aenter__.return_value = provider
+    provider.post.return_value = httpx.Response(201, json={'id': 42})
+    with patch.object(mercado_pago_service.httpx, 'AsyncClient', return_value=provider):
+        asyncio.run(mercado_pago_service.criar_pagamento_cartao(
+            access_token='token-loja', external_reference='teste', titulo='PRODUTOS',
+            valor=Decimal('10'), valor_taxa_clubbar=Decimal('0.20'),
+            card_token='token-cartao', payment_method_id='master',
+            chave_idempotencia='idempotencia', comprador=cliente,
+            payer_email='titular@example.com', payer_document='98765432100',
+            customer_id_teste=identificador_cofre,
+        ))
+    payload = provider.post.call_args.kwargs['json']
+    assert payload['payer']['email'] == 'titular@example.com'
+    assert payload['payer']['identification'] == {'type': 'CPF', 'number': '98765432100'}
+    assert payload['payer'].get('id') == identificador_cofre
+    assert 'first_name' not in payload['payer']
+    assert 'payer' not in payload.get('additional_info', {})
+    assert payload['application_fee'] == 0.20
+    assert cliente.emailcliente == 'conta@example.com'
+    assert cliente.nrcpfcliente == '12345678909'
 
 
 def test_cartao_salvo_mantem_comissao_e_credencial_da_loja():

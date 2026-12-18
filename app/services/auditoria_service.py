@@ -41,6 +41,7 @@ _termos_sensiveis = (
     "authorization",
     "qrcode",
     "payloadpix",
+    "dados_criptografados",
 )
 
 

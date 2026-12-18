@@ -28,7 +28,7 @@ from app.models.loja import Loja
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from sqlalchemy import or_, exists
 from app.services.mercado_pago_oauth_service import expira_em, renovar_tokens
-from app.services.mercado_pago_comprador import dados_basicos, dados_contato
+from app.services.mercado_pago_comprador import dados_contato, dados_pagador_cartao
 from app.services.mercado_pago_diagnostico import (
     cabecalho_sessao_dispositivo,
     registrar_diagnostico_cartao,
@@ -551,8 +551,9 @@ async def criar_pagamento_cartao(
     if customer_id_teste:
         dados["payer"].update({"type": "customer", "id": customer_id_teste})
     if comprador is not None:
-        dados["payer"].update(dados_basicos(comprador, payer_document))
-        contato = dados_contato(comprador, orders=False)
+        pagador, mesmo_pagador = dados_pagador_cartao(comprador, payer_email, payer_document)
+        dados["payer"].update(pagador)
+        contato = dados_contato(comprador, orders=False) if mesmo_pagador else {}
         if contato:
             informacoes_adicionais["payer"] = contato
     elif payer_document:

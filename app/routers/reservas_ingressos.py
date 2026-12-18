@@ -40,7 +40,7 @@ from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mp_por_id,
     obter_token_loja as obter_token_mercado_pago_loja,
 )
-from app.services.mercado_pago_comprador import dados_basicos
+from app.services.mercado_pago_comprador import dados_pagador_cartao
 from app.services.campanha_doacao_service import (
     obter_campanha_para_reserva,
     registrar_snapshot_doacao,
@@ -838,10 +838,13 @@ async def gerar_checkout_reserva_mercado_pago(
                             'valor_total': float(existente.valor), 'gateway': 'MERCADO_PAGO'}
             raise HTTPException(409, 'Já existe um pagamento para esta reserva. Confira o status antes de tentar novamente.')
         itens_cartao = []
+        email_cartao = payload.payer_email
+        documento_cartao = payload.payer_document
         if metodo in {'CREDIT_CARD', 'CREDITO'}:
             if not payload.card_token or not payload.payment_method_id:
                 raise HTTPException(422, 'Informe os dados tokenizados do cartão.')
-            dados_basicos(cliente, payload.payer_document)
+            if not payload.usar_cartao_global:
+                dados_pagador_cartao(cliente, email_cartao, documento_cartao)
             titulo_evento = db.query(Evento.nmtituloevento).filter_by(evento_id=reserva.evento_id).scalar()
             itens_cartao = [
                 item_pagamento_cartao(
@@ -864,12 +867,16 @@ async def gerar_checkout_reserva_mercado_pago(
         token, conta_mp = await obter_token_mercado_pago_loja(db, reserva.loja_id)
         customer_cartao = None
         if payload.usar_cartao_global:
-            from app.services.mercado_pago_cartao_global import buscar, credencial_central
+            from app.services.mercado_pago_cartao_global import buscar, credencial_central, dados_do_cartao
             _, conta_central_id, _ = await credencial_central()
             vinculo = buscar(db, reserva.cliente_id, conta_central_id)
             if not vinculo:
                 raise HTTPException(404, 'Cartão Clubbar não encontrado.')
             customer_cartao = vinculo.customer_id
+            dados = dados_do_cartao(db, vinculo, payload.cartao_salvo_id)
+            email_cartao = dados.email if dados else None
+            documento_cartao = dados.cpf if dados else None
+            dados_pagador_cartao(cliente, email_cartao, documento_cartao)
         elif payload.usar_cartao_salvo:
             from app.services.cliente_mercadopago_service import buscar_vinculo
             vinculo = buscar_vinculo(db, reserva.cliente_id, conta_mp.lojamercadopago_id)
@@ -906,7 +913,8 @@ async def gerar_checkout_reserva_mercado_pago(
                 **comum, card_token=payload.card_token, payment_method_id=payload.payment_method_id,
                 installments=payload.parcelas, issuer_id=payload.issuer_id,
                 itens=itens_cartao,
-                comprador=cliente, payer_document=payload.payer_document, device_id=payload.device_id,
+                comprador=cliente, payer_email=email_cartao,
+                payer_document=documento_cartao, device_id=payload.device_id,
                 **({'customer_id_teste': customer_cartao} if customer_cartao else {}),
             )
         if metodo == 'PIX' and pagamento.get('date_of_expiration'):

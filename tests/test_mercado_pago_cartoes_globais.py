@@ -4,8 +4,53 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from cryptography.fernet import Fernet
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from app.core import credential_crypto
+from app.models.cliente import Cliente
 from app.routers import mercado_pago_cartoes_globais as rota
+from app.services.mercado_pago_cartao_global import dados_do_cartao
+
+
+def test_guarda_dados_criptografados_apenas_no_cartao(monkeypatch):
+    engine = create_engine('sqlite://')
+    Cliente.__table__.create(engine)
+    rota.ClienteMercadoPagoGlobal.__table__.create(engine)
+    rota.MercadoPagoDadosCartao.__table__.create(engine)
+    monkeypatch.setattr(credential_crypto, 'ASAAS_CREDENTIAL_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    mercado_pago = AsyncMock(return_value={
+        'id': 'cartao-novo', 'last_four_digits': '1234', 'payment_method': {'id': 'visa'},
+    })
+    monkeypatch.setattr(rota, 'requisitar', mercado_pago)
+    with Session(engine) as db:
+        cliente = Cliente(cliente_id=42, nmcliente='Cliente de teste', emailcliente='conta@example.com',
+                          nrcpfcliente='12345678909', senhahashcli='hash', emailconf='S')
+        vinculo = rota.ClienteMercadoPagoGlobal(cliente_id=42, conta_mp_id='central', customer_id='customer')
+        db.add_all([cliente, vinculo])
+        db.commit()
+        monkeypatch.setattr(rota, 'contexto', AsyncMock(return_value=(cliente, 'token', 'central', 'public-key')))
+        dados = {'email': 'titular@example.com', 'cpf': '98765432100'}
+        resultado = asyncio.run(rota.salvar(
+            7, rota.CartaoIn(token='token-cartao', dados_cartao=dados), {'sub': '42'}, db,
+        ))
+        assert resultado['id'] == 'cartao-novo'
+        assert 'dados_cartao' not in resultado
+        mercado_pago.assert_awaited_once_with(
+            'POST', '/v1/customers/customer/cards', 'token', json={'token': 'token-cartao'},
+        )
+        registro = db.get(rota.MercadoPagoDadosCartao, (42, 'central', 'customer', 'cartao-novo'))
+        assert dados['email'] not in registro.dados_criptografados
+        assert dados['cpf'] not in registro.dados_criptografados
+        assert dados_do_cartao(db, vinculo, 'cartao-novo').model_dump() == dados
+        assert dados_do_cartao(db, vinculo, 'cartao-antigo') is None
+        assert cliente.emailcliente == 'conta@example.com'
+        assert cliente.nrcpfcliente == '12345678909'
+
+        asyncio.run(rota.excluir(7, 'cartao-novo', {'sub': '42'}, db))
+        assert dados_do_cartao(db, vinculo, 'cartao-novo') is None
+    engine.dispose()
 
 
 def test_listagem_sem_vinculo_nao_consulta_cartoes(monkeypatch):

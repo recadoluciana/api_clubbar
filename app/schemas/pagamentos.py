@@ -50,6 +50,7 @@ class PagarNovoIn(BaseModel):
     usar_cartao_salvo_teste: bool = False
     usar_cartao_salvo: bool = False
     usar_cartao_global: bool = False
+    cartao_salvo_id: Optional[str] = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,128}$')
     payer_email: Optional[str] = None
     payer_document: Optional[str] = None
     payer_document_type: Optional[str] = None
