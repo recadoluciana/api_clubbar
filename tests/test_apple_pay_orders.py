@@ -485,12 +485,17 @@ def test_apple_pay_nao_usa_cpf_diferente_do_cadastro(db, piloto):
 
 
 @pytest.mark.parametrize("salvo", [False, True])
-def test_pagamento_cartao_envia_dados_do_titular_sem_alterar_perfil(db, piloto, monkeypatch, salvo):
+@pytest.mark.parametrize("cpf_cadastrado", [None, "12345678909"])
+def test_pagamento_cartao_envia_dados_do_titular_sem_alterar_perfil(
+    db, piloto, monkeypatch, salvo, cpf_cadastrado,
+):
     from app.services import mercado_pago_cartao_global as cofre
     from app.services.mercado_pago_comprador import DadosCartao
 
     dados_titular = DadosCartao(email="titular@example.com", cpf="98765432100")
     cliente = db.query(Cliente).one()
+    cliente.nrcpfcliente = cpf_cadastrado
+    db.commit()
     perfil = (cliente.emailcliente, cliente.nrcpfcliente)
     piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
     if salvo:
