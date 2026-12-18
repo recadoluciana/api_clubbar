@@ -19,19 +19,15 @@ from app.services.rateio_reembolso import ratear_cashback_por_item
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
-LOJAS_PILOTO_SEM_SPLIT = frozenset({2, 8, 10})  # Forró do X, Copo a Copo e Oh! Madalena
 
 
 def loja_elegivel(loja, ambiente: str, usuario: dict) -> bool:
     if (ambiente not in {"production", "prod"} or loja.sitloja != "ATIVA"
             or loja.provedor_pagamento != "MERCADO_PAGO"):
         return False
-    if loja.vrtaxaprod == 0:
-        return True
-    # A exceção temporária depende do JWT validado, nunca de dados do carrinho.
+    # O piloto sem split usa a identidade autenticada, inclusive em lojas sem comissão.
     cliente = os.getenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "").strip()
-    return (loja.vrtaxaprod == 2 and loja.loja_id in LOJAS_PILOTO_SEM_SPLIT
-            and cliente.isdecimal() and usuario.get("role") == "cliente"
+    return (cliente.isdecimal() and usuario.get("role") == "cliente"
             and str(usuario.get("sub")) == cliente)
 
 
