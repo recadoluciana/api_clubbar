@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models.carrinho import Carrinho
 from app.models.cliente import Cliente
 from app.models.cliente_email_confirmacao import ClienteEmailConfirmacao
+from app.models.mercado_pago_dados_cartao import MercadoPagoDadosCartao
 from app.models.clienteasaas import ClienteAsaas
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
@@ -335,6 +336,8 @@ def excluir_minha_conta(
     db.query(ClienteAsaas).filter(
         ClienteAsaas.cliente_id == cliente_id,
     ).delete(synchronize_session=False)
+    db.query(MercadoPagoDadosCartao).filter_by(cliente_id=cliente_id).delete(synchronize_session=False)
+    db.query(ClienteEmailConfirmacao).filter_by(cliente_id=cliente_id).delete(synchronize_session=False)
 
     # Registros financeiros podem precisar ser mantidos por obrigação legal,
     # mas não devem conservar os dados de identificação da conta excluída.

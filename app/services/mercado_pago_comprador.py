@@ -2,6 +2,7 @@
 import re
 
 from fastapi import HTTPException
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
 
 from app.models.cliente import Cliente
 
@@ -12,6 +13,38 @@ def _texto(valor: str | None) -> str:
 
 def _digitos(valor: str | None) -> str:
     return re.sub(r"[^0-9]", "", valor or "")
+
+
+_email_cartao = TypeAdapter(EmailStr)
+
+
+class DadosCartao(BaseModel):
+    email: EmailStr = Field(max_length=160)
+    cpf: str = Field(min_length=11, max_length=11, pattern=r'^[0-9]{11}$')
+
+
+def dados_pagador_cartao(cliente: Cliente, email: str | None, documento: str | None) -> tuple[dict, bool]:
+    email_cliente = _texto(cliente.emailcliente).lower()
+    cpf_cliente = _digitos(cliente.nrcpfcliente)
+    email = _texto(email)
+    cpf = _digitos(documento)
+    if email:
+        try:
+            email = _email_cartao.validate_python(email).lower()
+        except ValidationError as exc:
+            raise HTTPException(422, 'Confira o e-mail informado para o cartão.') from exc
+    if cpf and len(cpf) != 11:
+        raise HTTPException(422, 'Informe o CPF do titular do cartão com 11 dígitos.')
+
+    mesmo_pagador = (not email or email == email_cliente) and (not cpf or cpf == cpf_cliente)
+    if mesmo_pagador:
+        return dados_basicos(cliente), True
+    pagador = {'email': email or email_cliente}
+    if not pagador['email']:
+        raise HTTPException(422, 'Informe o e-mail do titular do cartão.')
+    if cpf:
+        pagador['identification'] = {'type': 'CPF', 'number': cpf}
+    return pagador, False
 
 
 def dados_basicos(

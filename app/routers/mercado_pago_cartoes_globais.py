@@ -5,11 +5,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.cliente_auth import exigir_cliente_autenticado
+from app.core.credential_crypto import criptografar_credencial
 from app.core.security import get_usuario_logado
 from app.database import get_db
 from app.models.cliente import Cliente
 from app.models.cliente_mercadopago_global import ClienteMercadoPagoGlobal
+from app.models.mercado_pago_dados_cartao import MercadoPagoDadosCartao
 from app.services.mercado_pago_cartao_global import buscar, credencial_central
+from app.services.mercado_pago_comprador import DadosCartao
 from app.services.mercado_pago_service import obter_token_loja
 from app.routers.mercado_pago_cartoes import requisitar, resumir_cartao
 
@@ -18,6 +21,7 @@ router = APIRouter(prefix='/pagamentos/mercado-pago/cartoes-globais', tags=['Car
 
 class CartaoIn(BaseModel):
     token: str = Field(min_length=1, max_length=512)
+    dados_cartao: DadosCartao | None = None
 
 
 async def contexto(loja_id, usuario, db):
@@ -78,9 +82,20 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
         vinculo = ClienteMercadoPagoGlobal(cliente_id=cliente.cliente_id, conta_mp_id=conta_id, customer_id=customer_id)
         db.add(vinculo)
         db.commit()
+    dados_criptografados = (
+        criptografar_credencial(payload.dados_cartao.model_dump_json())
+        if payload.dados_cartao else None
+    )
     result = await requisitar('POST', f'/v1/customers/{vinculo.customer_id}/cards', token, json={'token': payload.token})
     if not isinstance(result, dict) or not result.get('id'):
         raise HTTPException(502, 'Resposta de cartão inválida.')
+    if dados_criptografados is not None:
+        db.merge(MercadoPagoDadosCartao(
+            cliente_id=cliente.cliente_id, conta_mp_id=conta_id,
+            customer_id=vinculo.customer_id, cartao_id=str(result['id']),
+            dados_criptografados=dados_criptografados,
+        ))
+        db.commit()
     return {'customer_id': vinculo.customer_id, **resumir_cartao(result)}
 
 
@@ -91,3 +106,7 @@ async def excluir(loja_id: int, cartao_id: str, usuario: dict = Depends(get_usua
     if not vinculo or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cartao_id):
         raise HTTPException(404, 'Cartão não encontrado.')
     await requisitar('DELETE', f'/v1/customers/{vinculo.customer_id}/cards/{cartao_id}', token)
+    registro = db.get(MercadoPagoDadosCartao, (cliente.cliente_id, conta_id, vinculo.customer_id, cartao_id))
+    if registro is not None:
+        db.delete(registro)
+        db.commit()

@@ -19,6 +19,7 @@ from app.models.lojamercadopago import LojaMercadoPago
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.clienteidentidadesocial import ClienteIdentidadeSocial
 from app.models.cliente_email_confirmacao import ClienteEmailConfirmacao
+from app.models.mercado_pago_dados_cartao import MercadoPagoDadosCartao
 from app.models.politicacompra import PoliticaCompra
 from app.models.compra_evento import CompraEvento, CompraEventoItem
 from app.middleware.auditoria import AuditoriaMiddleware
@@ -1562,6 +1563,11 @@ def garantir_tabela_identidade_social_cliente() -> None:
 @app.on_event("startup")
 def garantir_tabela_confirmacao_email_cliente() -> None:
     ClienteEmailConfirmacao.__table__.create(bind=engine, checkfirst=True)
+
+
+@app.on_event("startup")
+def garantir_tabela_dados_cartao() -> None:
+    MercadoPagoDadosCartao.__table__.create(bind=engine, checkfirst=True)
 
 
 @app.on_event("startup")

@@ -3,7 +3,10 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import MERCADO_PAGO_API_BASE_URL, MERCADO_PAGO_CLIENT_ID, MERCADO_PAGO_CLIENT_SECRET, MERCADO_PAGO_PUBLIC_KEY
+from app.core.credential_crypto import descriptografar_credencial
 from app.models.cliente_mercadopago_global import ClienteMercadoPagoGlobal
+from app.models.mercado_pago_dados_cartao import MercadoPagoDadosCartao
+from app.services.mercado_pago_comprador import DadosCartao
 
 
 async def credencial_central():
@@ -27,3 +30,12 @@ async def credencial_central():
 
 def buscar(db, cliente_id, conta_mp_id):
     return db.query(ClienteMercadoPagoGlobal).filter_by(cliente_id=cliente_id, conta_mp_id=conta_mp_id).first()
+
+
+def dados_do_cartao(db, vinculo, cartao_id: str | None) -> DadosCartao | None:
+    if not cartao_id:
+        return None
+    registro = db.get(MercadoPagoDadosCartao, (vinculo.cliente_id, vinculo.conta_mp_id, vinculo.customer_id, cartao_id))
+    if registro is None:
+        return None
+    return DadosCartao.model_validate_json(descriptografar_credencial(registro.dados_criptografados))
