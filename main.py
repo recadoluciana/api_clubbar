@@ -92,6 +92,7 @@ from app.routers import campanhas_promocionais
 from app.routers import lembretes_fichas
 from app.models.campanha_promocional import CampanhaPromocional
 from app.routers import dispositivos_promocao
+from app.routers import stripe_connect_piloto
 from app.models.envio_campanha_promocional import EnvioCampanhaPromocional
 from app.models.dispositivo_promocao import DispositivoPromocao
 
@@ -247,6 +248,7 @@ from app.services import narracao_evento_worker
 app.add_event_handler('startup', narracao_evento_worker.iniciar)
 app.add_event_handler('shutdown', narracao_evento_worker.encerrar)
 app.include_router(dispositivos_promocao.router)
+app.include_router(stripe_connect_piloto.router)
 
 
 @app.on_event("startup")
