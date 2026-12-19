@@ -9,7 +9,7 @@ from typing import Any, Dict
 from contextlib import nullcontext
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -87,7 +87,7 @@ from app.services.cashback_service import reservar_uso, vincular_uso_ao_checkout
 from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
-from app.services import apple_pay_orders
+from app.services import apple_pay_orders, stripe_apple_pay_piloto
 from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
@@ -826,7 +826,19 @@ async def consultar_provedor_pagamento_loja(
         'apple_pay_produtos': bool(
             mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
+        'stripe_apple_pay_piloto': stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
     }
+
+
+@router.post('/lojas/{loja_id}/apple-pay/stripe-piloto')
+def iniciar_stripe_apple_pay_piloto(
+    loja_id: int,
+    resposta: Response,
+    usuario: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    resposta.headers['Cache-Control'] = 'no-store'
+    return {'url': stripe_apple_pay_piloto.criar_link(db, usuario, loja_id)}
 
 
 @router.post('/pagar-mercado-pago')
