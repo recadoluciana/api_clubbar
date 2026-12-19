@@ -1,8 +1,12 @@
+import asyncio
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import HTTPException
 from jose import jwt
 from sqlalchemy.orm import Session
@@ -44,8 +48,26 @@ def _cliente_autorizado(db: Session, usuario: dict) -> int | None:
     return cliente_id if isinstance(email, str) and email.strip().lower() == EMAIL_CLIENTE else None
 
 
-def disponivel(db: Session, usuario: dict, loja_id: int) -> bool:
-    return _configuracao(loja_id) is not None and _cliente_autorizado(db, usuario) is not None
+@lru_cache(maxsize=8)
+def _prontidao(url: str, janela: int) -> bool:
+    try:
+        resposta = httpx.get(f'{url}/preflight', timeout=3.0, follow_redirects=False)
+    except httpx.HTTPError:
+        return False
+    return resposta.status_code == 204
+
+
+def _checkout_pronto(url: str) -> bool:
+    return _prontidao(url, int(time.monotonic() // 20))
+
+
+async def disponivel(db: Session, usuario: dict, loja_id: int) -> bool:
+    config = _configuracao(loja_id)
+    return (
+        config is not None
+        and _cliente_autorizado(db, usuario) is not None
+        and await asyncio.to_thread(_checkout_pronto, config[0])
+    )
 
 
 def criar_link(db: Session, usuario: dict, loja_id: int) -> str:
@@ -58,6 +80,8 @@ def criar_link(db: Session, usuario: dict, loja_id: int) -> str:
         raise HTTPException(404, 'Piloto Apple Pay via Stripe indisponível.')
 
     url, chave = config
+    if not _checkout_pronto(url):
+        raise HTTPException(409, 'O piloto aguarda a liberação da conta na Stripe.')
     agora = datetime.now(timezone.utc)
     token = jwt.encode({
         'sub': str(cliente_id), 'aud': DESTINATARIO, 'iss': EMISSOR,
