@@ -16,6 +16,10 @@ class ClientePerfilUpdate(BaseModel):
     idcidadeibge: Optional[int] = None
 
 
+class ClienteCpfInicial(BaseModel):
+    nrcpfcliente: str = Field(pattern=r'^[0-9]{11}$')
+
+
 class ClienteEnderecoCobrancaUpdate(BaseModel):
     endcliente: str = Field(min_length=2, max_length=150)
     nrendcliente: str = Field(min_length=1, max_length=20)
