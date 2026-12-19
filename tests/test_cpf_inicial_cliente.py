@@ -68,3 +68,40 @@ def test_restringe_preenchimento_ao_cliente_autenticado(perfil_cliente):
     assert client.put(_ROTA, json={'nrcpfcliente': '52998224725'}).status_code == 403
     usuario['role'] = 'cliente'
     assert client.get('/clientes/me').json()['nrcpfcliente'] is None
+
+
+@pytest.mark.parametrize('cpf_vazio', [None, '', '   '])
+def test_perfil_pode_apagar_cpf_cadastrado(perfil_cliente, cpf_vazio):
+    client, _ = perfil_cliente
+    cpf_cliente = {'nrcpfcliente': '52998224725'}
+    assert client.put(_ROTA, json=cpf_cliente).status_code == 200
+
+    resposta = client.put('/clientes/me', json={
+        'nmcliente': 'Cliente Teste',
+        'nrcpfcliente': cpf_vazio,
+    })
+    assert resposta.status_code == 200
+    assert resposta.json()['nrcpfcliente'] is None
+    assert client.get('/clientes/me').json()['nrcpfcliente'] is None
+    assert client.put(_ROTA, json=cpf_cliente).json() == cpf_cliente
+
+
+@pytest.mark.parametrize(('cpf', 'status'), [('123', 422), ('111.444.777-35', 400)])
+def test_perfil_rejeita_cpf_invalido_ou_duplicado(perfil_cliente, cpf, status):
+    client, _ = perfil_cliente
+    resposta = client.put('/clientes/me', json={'nmcliente': 'Cliente Teste', 'nrcpfcliente': cpf})
+    assert resposta.status_code == status
+    assert client.get('/clientes/me').json()['nrcpfcliente'] is None
+
+
+def test_perfil_preserva_cpf_quando_o_campo_nao_e_enviado(perfil_cliente):
+    client, _ = perfil_cliente
+    resposta = client.put('/clientes/me', json={
+        'nmcliente': 'Cliente Teste',
+        'nrcpfcliente': '529.982.247-25',
+    })
+    assert resposta.status_code == 200
+
+    resposta = client.put('/clientes/me', json={'nmcliente': 'Cliente Atualizado'})
+    assert resposta.status_code == 200
+    assert resposta.json()['nrcpfcliente'] == '52998224725'

@@ -253,34 +253,36 @@ def atualizar_perfil_cliente(
 
     cliente_id = int(sub)
 
-    cli = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).first()
+    cli = db.query(Cliente).filter(Cliente.cliente_id == cliente_id).with_for_update().first()
     if not cli:
         raise HTTPException(status_code=404, detail="Cliente não cadastrado")
 
     if cli.sitcliente != "ATIVO":
         raise HTTPException(status_code=403, detail="Cliente inativo")
 
-    cpf = ''.join(filter(str.isdigit, payload.nrcpfcliente or ''))
     telefone = ''.join(filter(str.isdigit, payload.nrtelcliente or '')) or None
     cep = ''.join(filter(str.isdigit, payload.cepcliente or '')) or None
 
-    if not _cpf_valido(cpf):
-        raise HTTPException(status_code=422, detail="Informe um CPF válido.")
+    if "nrcpfcliente" in payload.model_fields_set:
+        cpf_informado = (payload.nrcpfcliente or '').strip()
+        cpf = ''.join(digito for digito in cpf_informado if digito in '0123456789')
 
-    outro = db.query(Cliente).filter(
-        Cliente.nrcpfcliente == cpf,
-        Cliente.cliente_id != cliente_id
-    ).first()
+        if cpf_informado and not _cpf_valido(cpf):
+            raise HTTPException(status_code=422, detail="Informe um CPF válido.")
 
-    if outro:
-        raise HTTPException(
-            status_code=400,
-            detail="Já existe outro cliente cadastrado com este CPF.",
-        )
+        if cpf and db.query(Cliente).filter(
+            Cliente.nrcpfcliente == cpf,
+            Cliente.cliente_id != cliente_id,
+        ).first():
+            raise HTTPException(
+                status_code=400,
+                detail="Já existe outro cliente cadastrado com este CPF.",
+            )
+
+        cli.nrcpfcliente = cpf or None
 
     cli.nmcliente = payload.nmcliente.strip()
     cli.nrtelcliente = telefone
-    cli.nrcpfcliente = cpf
     cli.endcliente = payload.endcliente.strip() if payload.endcliente else None
     cli.nrendcliente = payload.nrendcliente.strip() if payload.nrendcliente else None
     cli.complcliente = payload.complcliente.strip() if payload.complcliente else None
