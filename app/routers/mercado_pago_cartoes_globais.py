@@ -59,8 +59,6 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
     db.query(Cliente).filter_by(cliente_id=cliente.cliente_id).with_for_update().one()
     vinculo = buscar(db, cliente.cliente_id, conta_id)
     if not vinculo:
-        if cliente.emailconf != 'S':
-            raise HTTPException(409, 'Confirme seu e-mail antes de salvar um cartão.')
         busca = await requisitar('GET', '/v1/customers/search', token, params={'email': cliente.emailcliente})
         resultados = busca.get('results') if isinstance(busca, dict) else None
         if not isinstance(resultados, list):
@@ -70,6 +68,8 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
         if len(encontrados) > 1:
             raise HTTPException(409, 'Não foi possível identificar um único cadastro de cartão.')
         if encontrados:
+            if cliente.emailconf != 'S':
+                raise HTTPException(409, 'Confirme seu e-mail antes de salvar um cartão.')
             customer_id = str(encontrados[0]['id'])
             outro = db.query(ClienteMercadoPagoGlobal).filter_by(conta_mp_id=conta_id, customer_id=customer_id).first()
             if outro and outro.cliente_id != cliente.cliente_id:
