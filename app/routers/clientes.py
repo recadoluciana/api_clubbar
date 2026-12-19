@@ -19,6 +19,7 @@ from app.models.venda import Venda
 from app.models.itvenda import ItVenda
 from app.schemas.cliente import (
     AlterarSenhaClienteRequest,
+    ClienteCpfInicial,
     ClienteEnderecoCobrancaUpdate,
     ClientePerfilUpdate,
     ExcluirContaClienteRequest,
@@ -39,7 +40,7 @@ class ConfirmarEmailRequest(BaseModel):
     codigo: str = Field(min_length=8, max_length=8, pattern=r'^[0-9]{8}$')
 
 
-def _cliente_para_confirmar_email(usuario: dict, db: Session) -> Cliente:
+def _cliente_ativo_para_atualizar(usuario: dict, db: Session) -> Cliente:
     try:
         cliente_id = int(usuario['sub'])
     except (KeyError, TypeError, ValueError) as exc:
@@ -64,7 +65,7 @@ def _hash_codigo_email(cliente: Cliente, codigo: str) -> str:
 def solicitar_confirmacao_email(
     usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
-    cliente = _cliente_para_confirmar_email(usuario, db)
+    cliente = _cliente_ativo_para_atualizar(usuario, db)
     if cliente.emailconf == 'S':
         return {'confirmado': True}
 
@@ -91,7 +92,7 @@ def verificar_confirmacao_email(
     payload: ConfirmarEmailRequest,
     usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
-    cliente = _cliente_para_confirmar_email(usuario, db)
+    cliente = _cliente_ativo_para_atualizar(usuario, db)
     if cliente.emailconf == 'S':
         return {'confirmado': True}
     pedido = db.get(ClienteEmailConfirmacao, cliente.cliente_id, with_for_update=True)
@@ -212,6 +213,30 @@ def perfil_cliente(
         "ufcliente": cli.ufcliente,
         "idcidadeibge": cli.idcidadeibge,
     }
+
+
+@router.put('/me/cpf')
+def preencher_cpf_cliente(
+    payload: ClienteCpfInicial,
+    usuario: dict = Depends(get_usuario_logado),
+    db: Session = Depends(get_db),
+):
+    cpf = payload.nrcpfcliente
+    if not _cpf_valido(cpf):
+        raise HTTPException(422, 'Informe um CPF válido.')
+
+    cliente = _cliente_ativo_para_atualizar(usuario, db)
+    cpf_atual = (cliente.nrcpfcliente or '').strip()
+    if cpf_atual:
+        return {'nrcpfcliente': cpf_atual}
+
+    cliente.nrcpfcliente = cpf
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, 'Já existe outro cliente cadastrado com este CPF.') from exc
+    return {'nrcpfcliente': cpf}
 
 
 @router.put("/me")
