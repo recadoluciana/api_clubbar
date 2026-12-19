@@ -826,7 +826,7 @@ async def consultar_provedor_pagamento_loja(
         'apple_pay_produtos': bool(
             mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
-        'stripe_apple_pay_piloto': stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
+        'stripe_apple_pay_piloto': await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
     }
 
 
