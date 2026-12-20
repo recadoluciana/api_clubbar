@@ -6,10 +6,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jose import JWTError, jwt
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,6 +24,7 @@ from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.stripe_connect import CheckoutStripe, LojaStripe
+from app.models.venda import Venda
 from app.routers.stripe_connect import HEADERS
 from app.services import stripe_connect as stripe, stripe_venda
 from app.services.carrinho_service import get_carrinho
@@ -246,6 +248,13 @@ async def _criar_intent(cfg, checkout):
                                 dados=dados, chave=f'{chave}-v2')
 
 
+def _situacao_checkout(cfg, checkout):
+    if checkout.status == 'PAGO' and checkout.venda_id:
+        retorno = urlencode({'pagamento': 'stripe_apple_pay', 'referencia': checkout.referencia})
+        return {'status': 'PAGO', 'url_sucesso': f'{cfg.destino_cliente}/?{retorno}'}
+    return {'status': 'CANCELADO' if checkout.status == 'CANCELADO' else 'PENDENTE'}
+
+
 @router.post('/intent', include_in_schema=False)
 async def preparar_intent(request: Request, response: Response, db: Session = Depends(get_db)):
     cfg = _configurar()
@@ -254,7 +263,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
     response.headers.update(HEADERS)
     resultado = {'voltar': cfg.destino_cliente}
     if checkout.status == 'PAGO':
-        return {**resultado, 'status': 'PAGO'}
+        return {**resultado, **_situacao_checkout(cfg, checkout)}
     if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
         raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
     try:
@@ -380,9 +389,33 @@ async def _processar(db, cfg, checkout):
 
 @router.get('/situacao', include_in_schema=False)
 def consultar_situacao(request: Request, response: Response, db: Session = Depends(get_db)):
-    checkout = _checkout_por_ticket(db, _configurar(), request)
+    cfg = _configurar()
+    checkout = _checkout_por_ticket(db, cfg, request)
     response.headers.update(HEADERS)
-    return {'status': checkout.status if checkout.status in {'PAGO', 'CANCELADO'} else 'PENDENTE'}
+    return _situacao_checkout(cfg, checkout)
+
+
+@router.get('/retorno-cliente', include_in_schema=False)
+def consultar_retorno_cliente(
+    response: Response, referencia: str = Query(pattern=r'^[a-f0-9]{32}$'),
+    db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado),
+):
+    from app.routers.pagamentos import _valor_cashback_gerado
+
+    cfg = _configurar()
+    checkout = db.get(CheckoutStripe, referencia)
+    if not checkout or checkout.producao != cfg.producao:
+        raise HTTPException(404, 'Tentativa de pagamento indisponível.')
+    exigir_cliente_autenticado(usuario, checkout.cliente_id)
+    if checkout.status != 'PAGO' or not checkout.venda_id:
+        raise HTTPException(409, 'O pagamento ainda não está disponível na Carteira.')
+    venda = db.get(Venda, checkout.venda_id)
+    if (not venda or venda.sitvenda != 'PAGA' or venda.cliente_id != checkout.cliente_id
+            or venda.loja_id != checkout.loja_id):
+        raise HTTPException(409, 'O pagamento ainda não está disponível na Carteira.')
+    response.headers.update(HEADERS)
+    return {'status': 'PAGO', 'loja_id': checkout.loja_id,
+            'cashback_gerado': _valor_cashback_gerado(db, venda.venda_id)}
 
 
 @router.post('/confirmar', include_in_schema=False)
@@ -391,7 +424,8 @@ async def confirmar(request: Request, response: Response, db: Session = Depends(
     checkout = _checkout_por_ticket(db, cfg, request)
     response.headers.update(HEADERS)
     try:
-        return await _processar(db, cfg, checkout)
+        resultado = await _processar(db, cfg, checkout)
+        return _situacao_checkout(cfg, checkout) if resultado['status'] == 'PAGO' else resultado
     except (httpx.HTTPError, ValueError) as exc:
         raise stripe.erro_stripe() from exc
 

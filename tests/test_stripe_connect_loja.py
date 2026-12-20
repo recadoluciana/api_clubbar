@@ -123,8 +123,9 @@ def test_confirmacao_repete_sem_capturar_ou_gerar_nova_venda(monkeypatch):
 
 
 def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(monkeypatch):
-    cfg = SimpleNamespace(origem='https://api.exemplo.com', segredo='exemplo' * 6, producao=False)
-    checkout = SimpleNamespace(referencia='compra1', producao=False, status='ABERTO')
+    cfg = SimpleNamespace(origem='https://api.exemplo.com', destino_cliente='https://app.exemplo.com',
+                          segredo='exemplo' * 6, producao=False)
+    checkout = SimpleNamespace(referencia='compra1', producao=False, status='ABERTO', venda_id=None)
     db = Mock()
     db.get.return_value = checkout
     api_stripe = AsyncMock()
@@ -144,9 +145,13 @@ def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(m
     for estado, esperado in [('ABERTO', 'PENDENTE'), ('CAPTURANDO', 'PENDENTE'),
                              ('PAGO', 'PAGO'), ('CANCELADO', 'CANCELADO')]:
         checkout.status = estado
+        checkout.venda_id = 15 if estado == 'PAGO' else None
         resposta = cliente.get(rota, headers=headers)
         assert resposta.status_code == 200
-        assert resposta.json() == {'status': esperado}
+        dados = {'status': esperado}
+        if estado == 'PAGO':
+            dados['url_sucesso'] = 'https://app.exemplo.com/?pagamento=stripe_apple_pay&referencia=compra1'
+        assert resposta.json() == dados
         assert resposta.headers['cache-control'] == 'no-store'
 
     checkout.producao = True
@@ -154,6 +159,41 @@ def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(m
     api_stripe.assert_not_awaited()
     processar.assert_not_awaited()
     db.refresh.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_retorno_do_client_exige_a_venda_paga_na_conta_do_comprador(monkeypatch):
+    referencia = 'cafe' * 8
+    checkout = SimpleNamespace(producao=False, cliente_id=9, loja_id=2, status='ABERTO', venda_id=15)
+    venda = SimpleNamespace(venda_id=15, cliente_id=9, loja_id=2, sitvenda='PENDENTE')
+    usuario = {'role': 'cliente', 'sub': '42'}
+    db = Mock()
+    db.get.side_effect = lambda modelo, _: checkout if modelo is stripe_apple_pay.CheckoutStripe else venda
+    gateway = AsyncMock()
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: SimpleNamespace(producao=False))
+    monkeypatch.setattr(stripe_connect, 'api', gateway)
+    monkeypatch.setattr('app.routers.pagamentos._valor_cashback_gerado', lambda _db, _venda: 0.75)
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    app.dependency_overrides[stripe_apple_pay.get_db] = lambda: db
+    app.dependency_overrides[stripe_apple_pay.get_usuario_logado] = lambda: usuario
+    cliente = TestClient(app)
+    rota = f'{stripe_apple_pay.PREFIXO}/retorno-cliente'
+
+    assert cliente.get(rota, params={'referencia': 'sem-referencia'}).status_code == 422
+    assert cliente.get(rota, params={'referencia': referencia}).status_code == 403
+    usuario['sub'] = '9'
+    assert cliente.get(rota, params={'referencia': referencia}).status_code == 409
+    checkout.status = 'PAGO'
+    assert cliente.get(rota, params={'referencia': referencia}).status_code == 409
+    venda.sitvenda = 'PAGA'
+    resposta = cliente.get(rota, params={'referencia': referencia})
+    assert resposta.status_code == 200
+    assert resposta.headers['cache-control'] == 'no-store'
+    assert resposta.json() == {'status': 'PAGO', 'loja_id': 2, 'cashback_gerado': 0.75}
+    checkout.producao = True
+    assert cliente.get(rota, params={'referencia': referencia}).status_code == 404
+    gateway.assert_not_awaited()
     db.commit.assert_not_called()
 
 
