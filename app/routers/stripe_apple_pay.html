@@ -30,38 +30,68 @@
     const chaveSessao = 'clubbar-apple-pay-stripe';
     const status = document.getElementById('status');
     const verificar = document.getElementById('verificar');
+    const elementoApplePay = document.getElementById('apple-pay');
+    let acompanhando = false;
+    let encerrado = false;
     if (fragmento) {
       history.replaceState(null, '', location.pathname);
       sessionStorage.setItem(chaveSessao, fragmento);
     }
     const ticket = fragmento || sessionStorage.getItem(chaveSessao);
 
-    async function chamar(acao) {
-      const resposta = await fetch(acao, {method: 'POST', headers: {Authorization: `Bearer ${ticket}`}});
+    async function chamar(acao, {method = 'POST', signal} = {}) {
+      const resposta = await fetch(acao, {method, signal, headers: {Authorization: `Bearer ${ticket}`}});
       const dados = await resposta.json();
       if (!resposta.ok) throw new Error(dados.detail || 'Não foi possível consultar o pagamento.');
       return dados;
     }
 
-    async function confirmar() {
-      verificar.hidden = true;
-      status.textContent = 'Confirmando pagamento…';
-      try {
-        const {status: situacao, mensagem} = await chamar('confirmar');
-        if (situacao === 'PAGO') {
-          status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
-          sessionStorage.removeItem(chaveSessao);
-          return;
-        }
-        if (situacao === 'CANCELADO') {
-          status.textContent = mensagem || 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
-          return;
-        }
-        status.textContent = 'Pagamento em processamento. Você pode conferir a confirmação nesta página.';
-      } catch (erro) {
-        status.textContent = erro.message;
+    function mostrarResultado(dados) {
+      if (encerrado) return true;
+      if (dados?.status === 'PAGO') {
+        status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
+        sessionStorage.removeItem(chaveSessao);
+      } else if (dados?.status === 'CANCELADO') {
+        status.textContent = dados.mensagem || 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
+      } else {
+        return false;
       }
-      verificar.hidden = false;
+      encerrado = true;
+      elementoApplePay.hidden = true;
+      verificar.hidden = true;
+      return true;
+    }
+
+    async function consultarSituacao() {
+      const controller = new AbortController();
+      const prazo = setTimeout(() => controller.abort(), 4000);
+      try {
+        return await chamar('situacao', {method: 'GET', signal: controller.signal});
+      } catch (_) {
+        return null;
+      } finally {
+        clearTimeout(prazo);
+      }
+    }
+
+    async function acompanhar(processar = false) {
+      if (acompanhando || encerrado) return;
+      acompanhando = true;
+      verificar.hidden = true;
+      status.textContent = processar ? 'Confirmando pagamento…' : 'Consultando pagamento…';
+      if (processar) chamar('confirmar').then(mostrarResultado).catch(() => {});
+      try {
+        const intervalos = processar ? [0, 1500, 2500, 4000, 6000, 8000, 10000, 12000, 14000] : [0];
+        for (const intervalo of intervalos) {
+          await new Promise(resolve => setTimeout(resolve, intervalo));
+          if (encerrado || mostrarResultado(await consultarSituacao())) return;
+          status.textContent = 'Aguardando a confirmação do pagamento. Você já pode voltar ao Clubbar e conferir a Carteira.';
+        }
+        status.textContent = 'Pagamento ainda sem confirmação. Confira a Carteira do Clubbar ou verifique novamente.';
+        verificar.hidden = false;
+      } finally {
+        acompanhando = false;
+      }
     }
 
     async function iniciar() {
@@ -71,16 +101,12 @@
       }
       const config = await chamar('intent');
       document.getElementById('voltar').href = config.voltar;
-      if (config.status === 'PAGO') {
-        status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
-        sessionStorage.removeItem(chaveSessao);
-        return;
-      }
+      if (mostrarResultado(config)) return;
       const valor = document.getElementById('valor');
       valor.textContent = Number(config.valor).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
       valor.hidden = false;
       if (['requires_capture', 'succeeded', 'processing'].includes(config.status)) {
-        await confirmar();
+        await acompanhar(true);
         return;
       }
       if (!config.client_secret || !window.ApplePaySession?.canMakePayments()) {
@@ -117,12 +143,12 @@
           return;
         }
         express.unmount();
-        await confirmar();
+        await acompanhar(true);
       });
       express.mount('#apple-pay');
     }
 
-    verificar.addEventListener('click', confirmar);
+    verificar.addEventListener('click', () => acompanhar());
     window.addEventListener('DOMContentLoaded', () => {
       iniciar().catch(erro => { status.textContent = erro.message; });
     });

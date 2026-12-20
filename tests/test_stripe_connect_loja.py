@@ -122,6 +122,41 @@ def test_confirmacao_repete_sem_capturar_ou_gerar_nova_venda(monkeypatch):
     assert checkout.venda_id == 3
 
 
+def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(monkeypatch):
+    cfg = SimpleNamespace(origem='https://api.exemplo.com', segredo='exemplo' * 6, producao=False)
+    checkout = SimpleNamespace(referencia='compra1', producao=False, status='ABERTO')
+    db = Mock()
+    db.get.return_value = checkout
+    api_stripe = AsyncMock()
+    processar = AsyncMock()
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_connect, 'api', api_stripe)
+    monkeypatch.setattr(stripe_apple_pay, '_processar', processar)
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    app.dependency_overrides[stripe_apple_pay.get_db] = lambda: db
+    cliente = TestClient(app, base_url=cfg.origem)
+    rota = f'{stripe_apple_pay.PREFIXO}/situacao'
+    headers = {'Authorization': f'Bearer {stripe_apple_pay._ticket(cfg, checkout)}'}
+
+    assert cliente.get(rota).status_code == 403
+    db.get.assert_not_called()
+    for estado, esperado in [('ABERTO', 'PENDENTE'), ('CAPTURANDO', 'PENDENTE'),
+                             ('PAGO', 'PAGO'), ('CANCELADO', 'CANCELADO')]:
+        checkout.status = estado
+        resposta = cliente.get(rota, headers=headers)
+        assert resposta.status_code == 200
+        assert resposta.json() == {'status': esperado}
+        assert resposta.headers['cache-control'] == 'no-store'
+
+    checkout.producao = True
+    assert cliente.get(rota, headers=headers).status_code == 404
+    api_stripe.assert_not_awaited()
+    processar.assert_not_awaited()
+    db.refresh.assert_not_called()
+    db.commit.assert_not_called()
+
+
 def test_webhook_exige_assinatura_do_conteudo_integral():
     body, segredo = b'{"livemode":false}', 'whsec_ficticio'
     timestamp = str(int(time.time()))

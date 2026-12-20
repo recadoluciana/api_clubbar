@@ -378,6 +378,13 @@ async def _processar(db, cfg, checkout):
     return {'status': 'PAGO'}
 
 
+@router.get('/situacao', include_in_schema=False)
+def consultar_situacao(request: Request, response: Response, db: Session = Depends(get_db)):
+    checkout = _checkout_por_ticket(db, _configurar(), request)
+    response.headers.update(HEADERS)
+    return {'status': checkout.status if checkout.status in {'PAGO', 'CANCELADO'} else 'PENDENTE'}
+
+
 @router.post('/confirmar', include_in_schema=False)
 async def confirmar(request: Request, response: Response, db: Session = Depends(get_db)):
     cfg = _configurar()
