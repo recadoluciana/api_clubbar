@@ -142,6 +142,26 @@ def checkout_sem_split(db, piloto, monkeypatch):
     return piloto
 
 
+def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout_sem_split, monkeypatch):
+    p = checkout_sem_split
+    monkeypatch.setattr(pagamentos.stripe_apple_pay, 'disponivel', lambda _, loja, __: loja.loja_id == 2)
+    piloto_antigo = AsyncMock(return_value=True)
+    monkeypatch.setattr(pagamentos.stripe_apple_pay_piloto, 'disponivel', piloto_antigo)
+
+    config = asyncio.run(pagamentos.consultar_provedor_pagamento_loja(2, p.usuario, db))
+    assert config['stripe_apple_pay'] is True
+    assert config['apple_pay_produtos'] is False
+    assert config['stripe_apple_pay_piloto'] is False
+    assert config['provedor_pagamento'] == 'MERCADO_PAGO'
+    assert config['mercado_pago_pronto'] is True
+    piloto_antigo.assert_not_awaited()
+
+    with pytest.raises(HTTPException, match='Abra Apple Pay via Stripe') as erro:
+        p.pagar()
+    assert erro.value.status_code == 409
+    p.post.assert_not_awaited()
+
+
 @pytest.mark.parametrize("ambiente", ["production", "development"])
 @pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (9, "2.00"), (11, "0.00"), (12, "3.00")])
 def test_apple_pay_sem_split_para_clientes_de_lojas_elegiveis(

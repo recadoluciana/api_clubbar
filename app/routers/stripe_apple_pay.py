@@ -66,8 +66,10 @@ def _conta_loja(db, cfg, loja):
 
 def disponivel(db, loja, usuario):
     cfg = stripe.config()
-    return bool(usuario.get('role') == 'cliente' and loja and cfg and cfg.pagamentos
-                and stripe.loja_no_escopo(loja.loja_id) and stripe.cliente_no_escopo(usuario.get('sub'))
+    cliente_id = str(usuario.get('sub', ''))
+    return bool(usuario.get('role') == 'cliente' and cliente_id.isdecimal() and int(cliente_id) > 0
+                and loja and cfg and cfg.pagamentos
+                and stripe.loja_no_escopo(loja.loja_id) and stripe.cliente_no_escopo(cliente_id)
                 and _conta_loja(db, cfg, loja))
 
 

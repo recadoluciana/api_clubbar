@@ -116,3 +116,17 @@ def test_piloto_aparece_so_na_loja_e_para_o_cliente_configurados(monkeypatch):
     assert stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=2), {'role': 'cliente', 'sub': '10'})
     assert not stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=3), {'role': 'cliente', 'sub': '10'})
     assert not stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=2), {'role': 'cliente', 'sub': '11'})
+
+
+def test_piloto_por_loja_disponivel_a_todos_os_clientes_logados(monkeypatch):
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
+    monkeypatch.delenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', raising=False)
+    monkeypatch.setattr(stripe_connect, 'config', lambda: SimpleNamespace(pagamentos=True))
+    monkeypatch.setattr(stripe_apple_pay, '_conta_loja', lambda *args: object())
+    loja = SimpleNamespace(loja_id=2)
+
+    for cliente_id in ('26', '11'):
+        assert stripe_apple_pay.disponivel(Mock(), loja, {'role': 'cliente', 'sub': cliente_id})
+    assert not stripe_apple_pay.disponivel(Mock(), loja, {'role': 'cliente'})
+    assert not stripe_apple_pay.disponivel(Mock(), loja, {'role': 'usuario', 'sub': '11'})
+    assert not stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=3), {'role': 'cliente', 'sub': '11'})
