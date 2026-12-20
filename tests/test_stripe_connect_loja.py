@@ -63,6 +63,33 @@ def test_api_registra_codigo_e_id_stripe_sem_registrar_mensagem(monkeypatch, cap
     assert 'pi_exemplo' not in caplog.text
 
 
+@pytest.mark.parametrize(('http_status', 'erro', 'tenta_novamente'), [
+    (400, {'type': 'idempotency_error'}, True),
+    (400, {'type': 'invalid_request_error', 'code': 'idempotency_error'}, True),
+    (409, {'type': 'idempotency_error', 'code': 'idempotency_key_in_use'}, False),
+    (400, {'type': 'invalid_request_error', 'code': 'parameter_unknown'}, False),
+])
+def test_chave_nova_so_para_conflito_com_parametros_antigos(monkeypatch, http_status, erro, tenta_novamente):
+    checkout = SimpleNamespace(referencia='compra1', conta='acct_exemplo', valor=Decimal('10'),
+                               vrtaxaclubbar=Decimal('0.20'))
+    request = httpx.Request('POST', 'https://api.stripe.com/v1/payment_intents')
+    falha = httpx.HTTPStatusError('Stripe rejeitou a chamada', request=request,
+        response=httpx.Response(http_status, request=request, json={'error': erro}))
+    criar = AsyncMock(side_effect=[falha, {'id': 'pi_exemplo', 'status': 'requires_payment_method'}])
+    monkeypatch.setattr(stripe_connect, 'api', criar)
+
+    if tenta_novamente:
+        assert asyncio.run(stripe_apple_pay._criar_intent(Mock(), checkout))['id'] == 'pi_exemplo'
+        assert [c.kwargs['chave'] for c in criar.await_args_list] == [
+            'clubbar-compra1-criar', 'clubbar-compra1-criar-v2',
+        ]
+        assert criar.await_args_list[0].kwargs['dados'] == criar.await_args_list[1].kwargs['dados']
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            asyncio.run(stripe_apple_pay._criar_intent(Mock(), checkout))
+        criar.assert_awaited_once()
+
+
 @pytest.mark.parametrize('carteira', ['google_pay', None])
 def test_captura_recusa_autorizacao_de_outro_meio(carteira):
     checkout = SimpleNamespace(referencia='compra1', producao=False, intent_id='pi_exemplo',
