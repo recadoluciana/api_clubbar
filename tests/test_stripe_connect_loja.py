@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
@@ -34,6 +35,9 @@ def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centav
     assert criar.call_args.kwargs['conta'] == checkout.conta
     assert criar.call_args.kwargs['dados']['amount'] == 1000
     assert criar.call_args.kwargs['dados']['capture_method'] == 'manual'
+    assert criar.call_args.kwargs['dados']['allowed_payment_method_types[]'] == 'card'
+    assert 'payment_method_types[]' not in criar.call_args.kwargs['dados']
+    assert criar.call_args.kwargs['chave'] == 'clubbar-compra1-criar'
     assert criar.call_args.kwargs['dados'].get('application_fee_amount', 0) == centavos
 
 
@@ -42,6 +46,21 @@ def _intent(checkout, status, *, comissao=20, carteira='apple_pay'):
             'application_fee_amount': comissao, 'metadata': {'clubbar_checkout': checkout.referencia},
             'status': status, 'amount_capturable': 1000, 'amount_received': 1000,
             'latest_charge': {'payment_method_details': {'card': {'wallet': {'type': carteira}}}}}
+
+
+def test_api_registra_codigo_e_id_stripe_sem_registrar_mensagem(monkeypatch, caplog):
+    transporte = httpx.MockTransport(lambda _: httpx.Response(400, headers={'request-id': 'req_exemplo'},
+        json={'error': {'code': 'parameter_unknown', 'message': 'tok_segredo_do_cliente'}}))
+    cliente_http = httpx.AsyncClient
+    monkeypatch.setattr(stripe_connect.httpx, 'AsyncClient', lambda **kwargs: cliente_http(transport=transporte, **kwargs))
+    cfg = SimpleNamespace(chave_api='rk_test_exemplo')
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(stripe_connect.api(cfg, 'POST', '/v1/payment_intents/pi_exemplo/capture'))
+
+    assert 'Stripe POST /v1/payment_intents HTTP 400 codigo=parameter_unknown request_id=req_exemplo' in caplog.text
+    assert 'tok_segredo_do_cliente' not in caplog.text
+    assert 'pi_exemplo' not in caplog.text
 
 
 @pytest.mark.parametrize('carteira', ['google_pay', None])
