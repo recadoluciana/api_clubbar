@@ -1,6 +1,8 @@
 """Diagnóstico de respostas HTTP sem registrar dados do pagador ou credenciais."""
+import json
 import logging
 import re
+from http import HTTPStatus
 
 import httpx
 
@@ -26,35 +28,89 @@ def registrar_diagnostico_apple_pay(
     )
 
 
+_MOTIVOS_APPLE_PAY_422 = re.compile(
+    r"\b(?:unprocessable_content|unprocessable_entity|invalid_card_token|card_token_not_found|"
+    r"card_token_used|expired_card_token|invalid_payment_method|pseudotoken_payment_method_gone|"
+    r"invalid_payer|unauthorized_payer_token|invalid_customer_id|invalid_email_for_sandbox|"
+    r"invalid_total_amount|invalid_installments|unsupported_properties|required_properties|"
+    r"property_value|property_type|bad_filled_card_data|processing_error|high_risk|rejected_by_issuer)\b"
+)
+_CAMPOS_APPLE_PAY_422 = re.compile(
+    r"\b(?:payer\.(?:email|first_name|last_name|identification(?:\.(?:number|type))?|"
+    r"phone(?:\.(?:area_code|number))?|address(?:\.(?:zip_code|street_name|street_number|city|state))?)|"
+    r"payment_method\.(?:id|token|type|installments)|total_amount|external_reference|currency_id)\b"
+)
+_MENSAGENS_APPLE_PAY_422 = re.compile(
+    r"\b(?:the following transactions failed|payer token does not have profile information associated|"
+    r"unprocessable content|unprocessable entity|payment method unavailable|invalid card token|"
+    r"card token not found|card token already used|expired card token|invalid payment method|"
+    r"invalid payer|invalid installments|invalid total amount)\b"
+)
+_STATUS_APPLE_PAY_422 = {status.value for status in HTTPStatus} | {
+    "failed", "rejected", "canceled", "cancelled", "expired", "processed", "processing", "pending",
+}
+
+
+def _texto_apple_pay_422(valor: object, *padroes: re.Pattern) -> str | None:
+    if valor is None:
+        return None
+    texto = str(valor)[:4000].lower()
+    trechos = sorted({trecho for padrao in padroes for trecho in padrao.findall(texto)})
+    return ", ".join(trechos) if trechos else "[omitido]"
+
+
+def _causas_apple_pay_422(resposta: dict) -> list[dict]:
+    causas = []
+    # Há respostas que usam errors/details em vez de cause.
+    for chave in ("cause", "causes", "errors", "details"):
+        valor = resposta.get(chave)
+        if valor is not None:
+            causas.extend(valor[:20] if isinstance(valor, list) else [valor])
+    resultado = []
+    for causa in causas[:20]:
+        dados = causa if isinstance(causa, dict) else {"message": causa}
+        resultado.append({
+            "code": _texto_apple_pay_422(dados.get("code"), _MOTIVOS_APPLE_PAY_422),
+            "message": _texto_apple_pay_422(
+                dados.get("message") or dados.get("description"),
+                _MENSAGENS_APPLE_PAY_422, _MOTIVOS_APPLE_PAY_422,
+            ),
+            "fields": sorted(set(_CAMPOS_APPLE_PAY_422.findall(str(dados)[:4000].lower()))),
+        })
+    return resultado
+
+
 def registrar_detalhe_apple_pay_422(
     *, checkout_id: int, resposta: dict, payment_method_id: str | None, request_id: str | None,
 ) -> None:
-    """Relaciona a falha de Apple Pay com o registro do provedor sem expor o conteúdo."""
+    """Registra apenas trechos conhecidos, pois a resposta pode ecoar dados sensíveis."""
     bandeira = payment_method_id if payment_method_id in {"visa", "master"} else "desconhecida"
     id_requisicao = request_id if request_id and re.fullmatch(
         r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id,
     ) else "indisponivel"
+    status = resposta.get("status")
+    if isinstance(status, str) and re.fullmatch(r"[1-5][0-9]{2}", status):
+        status = int(status)
+    if not isinstance(status, (int, str)) or status not in _STATUS_APPLE_PAY_422:
+        status = "[omitido]" if status is not None else None
+    resposta_segura = {
+        "message": _texto_apple_pay_422(resposta.get("message"), _MENSAGENS_APPLE_PAY_422, _MOTIVOS_APPLE_PAY_422),
+        "error": _texto_apple_pay_422(resposta.get("error"), _MOTIVOS_APPLE_PAY_422),
+        "status": status,
+        "cause": _causas_apple_pay_422(resposta),
+    }
     detalhes = " ".join(
         str(resposta.get(chave) or "")[:4000]
         for chave in (
             "error", "code", "status_detail", "message", "detail", "details", "errors", "cause", "causes", "data",
         )
     ).lower()
-    motivos = sorted(set(re.findall(
-        r"\b(?:invalid_card_token|card_token_not_found|card_token_used|expired_card_token|"
-        r"invalid_payment_method|pseudotoken_payment_method_gone|invalid_payer|unauthorized_payer_token|"
-        r"invalid_customer_id|invalid_email_for_sandbox|invalid_total_amount|invalid_installments|"
-        r"unprocessable_entity|unsupported_properties|required_properties|property_value|property_type)\b",
-        detalhes,
-    )))
-    campos = sorted(set(re.findall(
-        r"\b(?:payer\.(?:email|identification(?:\.(?:number|type))?|phone|address)|"
-        r"payment_method\.(?:id|token|type|installments)|total_amount|external_reference)\b",
-        detalhes,
-    )))
+    motivos = sorted(set(_MOTIVOS_APPLE_PAY_422.findall(detalhes)))
+    campos = sorted(set(_CAMPOS_APPLE_PAY_422.findall(detalhes)))
     logger_cartao.warning(
-        "MP_APPLE_PAY_422 checkout_id=%s bandeira=%s request_id=%s motivos=%s campos=%s",
+        "MP_APPLE_PAY_422 checkout_id=%s bandeira=%s request_id=%s motivos=%s campos=%s resposta=%s",
         checkout_id, bandeira, id_requisicao, motivos, campos,
+        json.dumps(resposta_segura, ensure_ascii=False, separators=(",", ":")),
     )
 
 
