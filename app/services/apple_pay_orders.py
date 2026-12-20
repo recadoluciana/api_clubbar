@@ -141,6 +141,8 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
         if resposta.status_code == 422:
             registrar_detalhe_apple_pay_422(
                 checkout_id=checkout.checkout_mercadopago_id, resposta=body,
+                payment_method_id=payload.payment_method_id,
+                request_id=resposta.headers.get("x-request-id"),
             )
         erros = body.get("errors")
         for erro in (erros[:20] if isinstance(erros, list) else []):
