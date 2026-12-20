@@ -41,6 +41,10 @@ class Config:
     def dominio(self) -> str:
         return urlsplit(self.origem).hostname
 
+    @property
+    def dominio_cliente(self) -> str:
+        return urlsplit(self.destino_cliente).hostname
+
 
 def _origem(valor):
     url = urlsplit(valor)
@@ -133,6 +137,31 @@ def dominio_pronto(dados, cfg, *, nome=None):
     return bool(dados.get('domain_name') == (nome or cfg.dominio) and dados.get('enabled')
                 and dados.get('livemode') is cfg.producao
                 and (dados.get('apple_pay') or {}).get('status') == 'active')
+
+
+async def buscar_dominio_pagamento(cfg, conta, nome):
+    resposta = await api(cfg, 'GET', '/v1/payment_method_domains', conta=conta,
+                         params={'domain_name': nome})
+    dominios = resposta.get('data') if isinstance(resposta, dict) else None
+    if not isinstance(dominios, list):
+        raise ValueError('A Stripe não retornou a lista de domínios.')
+    return next((dominio for dominio in dominios if dominio.get('domain_name') == nome), None)
+
+
+async def registrar_dominio_pagamento(cfg, conta, nome):
+    dominio = await buscar_dominio_pagamento(cfg, conta, nome)
+    if dominio is None:
+        dominio = await api(cfg, 'POST', '/v1/payment_method_domains', conta=conta,
+                            dados={'domain_name': nome}, chave=f'clubbar-dominio-{nome}')
+    if dominio.get('domain_name') != nome or dominio.get('livemode') is not cfg.producao or not dominio.get('id'):
+        raise ValueError('O domínio Stripe retornado não corresponde à configuração da loja.')
+    if not dominio.get('enabled'):
+        raise HTTPException(409, 'O domínio está desativado na Stripe. Confira as configurações da conta.')
+    if not dominio_pronto(dominio, cfg, nome=nome):
+        dominio = await api(cfg, 'POST', f"/v1/payment_method_domains/{dominio['id']}/validate", conta=conta)
+    if not dominio_pronto(dominio, cfg, nome=nome):
+        raise HTTPException(409, 'A Stripe ainda não validou o domínio do Apple Pay.')
+    return dominio
 
 
 def loja_no_escopo(loja_id):

@@ -328,6 +328,119 @@ def test_oauth_preserva_loja_e_titular_na_mesma_sessao(monkeypatch):
     assert (claims['loja'], claims['titular'], claims['sub']) == (2, 15, '3')
 
 
+@pytest.mark.parametrize('ja_cadastrado', [False, True])
+def test_cadastro_do_dominio_usa_a_conta_conectada_sem_recriar(monkeypatch, ja_cadastrado):
+    conta = 'acct_exemplo123'
+    nome = 'app.clubbar.com.br'
+    cfg = SimpleNamespace(producao=True)
+    registrado = {'id': 'pmd_cliente', 'domain_name': nome, 'enabled': True, 'livemode': True,
+                  'apple_pay': {'status': 'active'}}
+    respostas = [{'data': [registrado] if ja_cadastrado else []}]
+    if not ja_cadastrado:
+        respostas.append({**registrado, 'apple_pay': {'status': 'inactive'}})
+        respostas.append(registrado)
+    api = AsyncMock(side_effect=respostas)
+    monkeypatch.setattr(stripe_connect, 'api', api)
+
+    assert asyncio.run(stripe_connect.registrar_dominio_pagamento(cfg, conta, nome)) == registrado
+    assert api.await_args_list[0].kwargs == {'conta': conta, 'params': {'domain_name': nome}}
+    if ja_cadastrado:
+        api.assert_awaited_once()
+    else:
+        assert api.await_args_list[1].args[1:] == ('POST', '/v1/payment_method_domains')
+        assert api.await_args_list[1].kwargs == {'conta': conta, 'dados': {'domain_name': nome},
+                                                'chave': f'clubbar-dominio-{nome}'}
+        assert api.await_args_list[2].args[1:] == ('POST', '/v1/payment_method_domains/pmd_cliente/validate')
+        assert api.await_args_list[2].kwargs == {'conta': conta}
+
+
+def test_cadastro_automatico_respeita_dominio_desativado(monkeypatch):
+    nome = 'app.clubbar.com.br'
+    cfg = SimpleNamespace(producao=True)
+    api = AsyncMock(return_value={'data': [{'id': 'pmd_cliente', 'livemode': True,
+                                          'domain_name': nome, 'enabled': False}]})
+    monkeypatch.setattr(stripe_connect, 'api', api)
+
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(stripe_connect.registrar_dominio_pagamento(cfg, 'acct_exemplo123', nome))
+    assert erro.value.status_code == 409
+    api.assert_awaited_once()
+
+
+@pytest.mark.parametrize('stripe_tem_falha_transitoria', [False, True])
+def test_oauth_cadastra_dominio_do_checkout_depois_de_salvar_o_vinculo(monkeypatch, stripe_tem_falha_transitoria):
+    cfg = SimpleNamespace(origem='https://api.exemplo.com', dominio_cliente='app.clubbar.com.br',
+                          segredo='exemplo' * 6, chave_oauth='rk_live_exemplo', producao=True)
+    conta = 'acct_exemplo123'
+    loja = SimpleNamespace(loja_id=50, titularfinanceiro_id=15)
+    db = Mock()
+    db.get.return_value = SimpleNamespace(organizacao_id=1, loja_id=50, dscargo='ADMIN')
+    cliente_stripe = httpx.AsyncClient
+    transporte = httpx.MockTransport(lambda req: httpx.Response(200, json={
+        'stripe_user_id': conta, 'livemode': True, 'scope': 'read_write',
+    }))
+    monkeypatch.setattr(onboarding.httpx, 'AsyncClient', lambda **kwargs: cliente_stripe(transport=transporte))
+    monkeypatch.setattr(onboarding, '_configurar', lambda: cfg)
+    monkeypatch.setattr(onboarding, '_loja_gerenciada', lambda *args, **kwargs: loja)
+    monkeypatch.setattr(stripe_connect, 'vinculo', Mock(return_value=None))
+    monkeypatch.setattr(stripe_connect, 'titular_ativo', Mock(return_value=True))
+    monkeypatch.setattr(stripe_connect, 'conta_stripe', AsyncMock(return_value={'country': 'BR', 'type': 'standard'}))
+    cadastro = AsyncMock()
+
+    async def registrar(*args):
+        db.commit.assert_called_once()
+        if stripe_tem_falha_transitoria and cadastro.await_count == 1:
+            raise httpx.ReadTimeout('falha transitória simulada')
+
+    cadastro.side_effect = registrar
+    monkeypatch.setattr(stripe_connect, 'registrar_dominio_pagamento', cadastro)
+    app = FastAPI()
+    app.include_router(onboarding.router)
+    app.dependency_overrides[onboarding.get_db] = lambda: db
+    cliente = TestClient(app, base_url=cfg.origem)
+    state = onboarding._estado(cfg, {'tipo': 'oauth', 'loja': 50, 'titular': 15, 'sub': '3'})
+    cliente.cookies.set(onboarding.COOKIE, state)
+
+    resposta = cliente.get('/stripe-connect/lojas/callback', params={'state': state, 'code': 'autorizacao_simulada'})
+
+    assert resposta.status_code == 200
+    assert 'Conta Stripe vinculada' in resposta.text
+    assert cadastro.await_count == (2 if stripe_tem_falha_transitoria else 1)
+    assert all(chamada.args == (cfg, conta, cfg.dominio_cliente) for chamada in cadastro.await_args_list)
+    vinculo = db.merge.call_args.args[0]
+    assert vinculo.conectada and vinculo.conta == conta and vinculo.dominio_id is None
+
+
+def test_sincronizar_dominio_de_outra_loja_nao_habilita_apple_pay(monkeypatch):
+    cfg = SimpleNamespace(producao=True, pagamentos=True, dominio_cliente='app.clubbar.com.br')
+    loja = SimpleNamespace(loja_id=50, vrtaxaprod=Decimal('2'))
+    vinculo = SimpleNamespace(conta='acct_exemplo123', dominio_id='pmd_api')
+    db = Mock()
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
+    monkeypatch.setattr(onboarding, '_loja_gerenciada', lambda *args: loja)
+    monkeypatch.setattr(stripe_connect, 'config', lambda: cfg)
+    monkeypatch.setattr(stripe_connect, 'titular_ativo', lambda *args: True)
+    monkeypatch.setattr(stripe_connect, 'vinculo', lambda *args: vinculo)
+    monkeypatch.setattr(stripe_connect, 'conta_stripe', AsyncMock())
+    monkeypatch.setattr(stripe_connect, 'conta_pronta', lambda _: True)
+    monkeypatch.setattr(stripe_connect, 'buscar_dominio_pagamento', AsyncMock(return_value={
+        'id': 'pmd_cliente', 'domain_name': cfg.dominio_cliente, 'enabled': True,
+        'livemode': True, 'apple_pay': {'status': 'active'},
+    }))
+    registrar = AsyncMock()
+    monkeypatch.setattr(stripe_connect, 'registrar_dominio_pagamento', registrar)
+
+    assert asyncio.run(onboarding.sincronizar_dominio_checkout(50, db, {})) == {
+        'dominio_checkout': cfg.dominio_cliente, 'dominio_checkout_situacao': 'ATIVO',
+    }
+    situacao = asyncio.run(onboarding.consultar(50, db, {}))
+    assert situacao['dominio_checkout_situacao'] == 'ATIVO'
+    assert not situacao['apple_pay'] and not situacao['pode_ativar']
+    assert vinculo.dominio_id == 'pmd_api'
+    db.commit.assert_not_called()
+    registrar.assert_awaited_once_with(cfg, vinculo.conta, cfg.dominio_cliente)
+
+
 def test_piloto_aparece_so_na_loja_e_para_o_cliente_configurados(monkeypatch):
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '10')
