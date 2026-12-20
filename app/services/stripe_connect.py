@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from app.models.carrinho import Carrinho
 from app.models.stripe_connect import LojaStripe, CheckoutStripe
 from app.models.titularfinanceiro import TitularFinanceiro
 
+logger = logging.getLogger(__name__)
 
 VERSAO = '2026-12-16.endive'
 CONTA = re.compile(r'acct_[A-Za-z0-9]{8,59}')
@@ -76,6 +78,21 @@ async def api(cfg: Config, metodo: str, caminho: str, *, conta=None, dados=None,
             metodo, f'https://api.stripe.com{caminho}', auth=(cfg.chave_api, ''),
             headers=headers, data=dados, params=params,
         )
+        if resposta.is_error:
+            try:
+                corpo = resposta.json()
+            except ValueError:
+                corpo = {}
+            erro = corpo.get('error') if isinstance(corpo, dict) else None
+            codigo = (erro.get('code') or erro.get('type')) if isinstance(erro, dict) else None
+            if (not isinstance(codigo, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', codigo)
+                    or codigo.startswith(('sk_', 'rk_', 'pk_', 'whsec_', 'pi_', 'tok_', 'pm_', 'acct_', 'cs_', 'ca_'))):
+                codigo = 'indisponivel'
+            request_id = resposta.headers.get('request-id', '')
+            if not re.fullmatch(r'req_[A-Za-z0-9]{4,64}', request_id):
+                request_id = 'indisponivel'
+            logger.warning('Stripe %s %s HTTP %s codigo=%s request_id=%s',
+                           metodo, '/'.join(caminho.split('/')[:3]), resposta.status_code, codigo, request_id)
         resposta.raise_for_status()
         return resposta.json()
 

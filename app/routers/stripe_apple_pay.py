@@ -239,7 +239,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
             intent = await _consultar_intent(cfg, checkout)
         else:
             dados = {'amount': _centavos(checkout.valor), 'currency': 'brl', 'capture_method': 'manual',
-                     'payment_method_types[]': 'card', 'metadata[clubbar_checkout]': checkout.referencia,
+                     'allowed_payment_method_types[]': 'card', 'metadata[clubbar_checkout]': checkout.referencia,
                      'description': 'Compra Clubbar · Apple Pay'}
             if checkout.vrtaxaclubbar:
                 dados['application_fee_amount'] = _centavos(checkout.vrtaxaclubbar)
