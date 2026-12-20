@@ -93,6 +93,8 @@ from app.routers import lembretes_fichas
 from app.models.campanha_promocional import CampanhaPromocional
 from app.routers import dispositivos_promocao
 from app.routers import stripe_connect_piloto
+from app.routers import stripe_apple_pay, stripe_connect
+from app.models.stripe_connect import CheckoutStripe, LojaStripe
 from app.models.envio_campanha_promocional import EnvioCampanhaPromocional
 from app.models.dispositivo_promocao import DispositivoPromocao
 
@@ -249,6 +251,8 @@ app.add_event_handler('startup', narracao_evento_worker.iniciar)
 app.add_event_handler('shutdown', narracao_evento_worker.encerrar)
 app.include_router(dispositivos_promocao.router)
 app.include_router(stripe_connect_piloto.router)
+app.include_router(stripe_connect.router)
+app.include_router(stripe_apple_pay.router)
 
 
 @app.on_event("startup")
@@ -1594,6 +1598,12 @@ def garantir_campos_atracao() -> None:
         ):
             if coluna not in atuais:
                 conexao.execute(text(f"ALTER TABLE atracao ADD COLUMN `{coluna}` {definicao}"))
+
+
+@app.on_event('startup')
+def criar_tabelas_stripe_connect():
+    LojaStripe.__table__.create(bind=engine, checkfirst=True)
+    CheckoutStripe.__table__.create(bind=engine, checkfirst=True)
 
 
 _startup_handlers_originais = list(app.router.on_startup)

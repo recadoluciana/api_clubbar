@@ -22,6 +22,7 @@ from app.models.beneficio_produto import BeneficioProdutoResgate, BeneficioProdu
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
+from app.services.stripe_connect import garantir_sem_captura_stripe
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 
@@ -51,6 +52,7 @@ def revisar_precos(carrinho_id: int, payload: RevisarPrecosIn,
         cliente_id=payload.cliente_id, sitcarrinho='ABERTO').with_for_update().first())
     if not carrinho:
         raise HTTPException(404, 'Carrinho não encontrado.')
+    garantir_sem_captura_stripe(db, carrinho_id)
     pendentes = revalidar_precos_carrinho(db, carrinho)
     enviados = {int(x.itcarrinho_id): Decimal(str(x.preco_atual)).quantize(Decimal('0.01')) for x in payload.itens}
     atuais = {x['itcarrinho_id']: Decimal(str(x['preco_atual'])).quantize(Decimal('0.01')) for x in pendentes}
@@ -66,6 +68,7 @@ def revisar_precos(carrinho_id: int, payload: RevisarPrecosIn,
 
 def _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id):
     db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().first()
+    garantir_sem_captura_stripe(db, carrinho_id)
     pendente = db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho_id, situacao="RESERVADA").with_for_update().first()
     if pendente:
         raise HTTPException(409, "Há um pagamento pendente. Aguarde sua confirmação ou cancelamento para alterar o carrinho.")

@@ -198,6 +198,7 @@ async def criar_venda_paga_por_carrinho_gateway(
         carrinho_db.cliente_id,
         carrinho_db.loja_id,
         carrinho_db.usuario_id,
+        **({'commit_revisao': False} if gateway == 'STRIPE' else {}),
     )
 
     if not carrinho:
@@ -232,7 +233,21 @@ async def criar_venda_paga_por_carrinho_gateway(
     fator_taxa = (valor_pago / valor_carrinho) if valor_carrinho else Decimal("1")
     # O carrinho reflete a taxa atual da loja. A confirmação, inclusive por
     # webhook após o fim do piloto, deve respeitar a isenção do checkout.
-    if (gateway == "MERCADO_PAGO"
+    if gateway == 'STRIPE':
+        from app.services.stripe_connect import comissao
+
+        acumulado = Decimal('0')
+        rateado = Decimal('0')
+        unidades = []
+        for item in itens_recalculados:
+            for _ in range(item['qtitcarrinho']):
+                acumulado += Decimal(str(item['vrunitario']))
+                taxa = comissao(acumulado, checkout_origem.percentual)
+                unidades.append({**item, 'qtitcarrinho': 1, 'qt_prod': 1,
+                                 'pctaxaitvenda': checkout_origem.percentual, 'vrtaxaitvenda': taxa - rateado})
+                rateado = taxa
+        itens_recalculados = unidades
+    elif (gateway == "MERCADO_PAGO"
             and getattr(checkout_origem, "metodo_solicitado", None) == apple_pay_orders.METODO
             and checkout_origem.vrtaxaclubbar == 0):
         for item in itens_recalculados:
