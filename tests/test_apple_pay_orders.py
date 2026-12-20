@@ -567,16 +567,21 @@ def test_recusa_sem_identificador_e_definitiva(db, piloto):
     piloto.venda.assert_not_awaited()
 
 
-@pytest.mark.parametrize("metodo, bandeira", [("visa", "visa"), ("dado-inesperado", "desconhecida")])
-def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog, metodo, bandeira):
+@pytest.mark.parametrize("metodo, bandeira, chave_causa", [
+    ("visa", "visa", "cause"), ("dado-inesperado", "desconhecida", "details"),
+])
+def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog, metodo, bandeira, chave_causa):
     piloto.payload.payment_method_id = metodo
     request_id = "ea28afa8-4071-453a-95f6-c14fc12345f2"
     piloto.post.return_value = httpx.Response(422, json={
         "error": "unprocessable_content",
-        "details": [{
+        "message": "The following transactions failed: cartão 4111111111111111",
+        "status": 422,
+        "code": "4111111111111111",
+        chave_causa: [{
             "code": "invalid_card_token",
             "field": "transactions.payments[0].payment_method.token",
-            "message": "token-ficticio teste@example.com 12345678909",
+            "message": "Invalid card token: token-ficticio teste@example.com 12345678909",
         }],
     }, headers={"x-request-id": request_id})
 
@@ -594,8 +599,42 @@ def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog,
     assert f"request_id={request_id}" in diagnostico
     assert "invalid_card_token" in diagnostico
     assert "payment_method.token" in diagnostico
+    assert json.loads(diagnostico.split(" resposta=", 1)[1]) == {
+        "message": "the following transactions failed",
+        "error": "unprocessable_content",
+        "status": 422,
+        "cause": [{
+            "code": "invalid_card_token",
+            "message": "invalid card token",
+            "fields": ["payment_method.token"],
+        }],
+    }
     assert not any(valor in caplog.text for valor in (
-        "token-ficticio", "teste@example.com", "12345678909", "dado-inesperado",
+        "token-ficticio", "teste@example.com", "12345678909", "dado-inesperado", "4111111111111111",
+    ))
+
+
+def test_order_422_omite_texto_livre_e_request_id_que_repete_token(db, piloto, caplog):
+    token = "0642dd7e-844e-43e8-a5a7-974cb5a0443b"
+    piloto.payload.card_token = token
+    piloto.post.return_value = httpx.Response(422, json={
+        "error": "SEGREDO_RETornado",
+        "message": "NOME_SOBRENOME",
+        "status": "123.456.789-09",
+        "cause": {"code": "987", "description": token, "field": "payer.phone.number"},
+    }, headers={"x-request-id": token})
+
+    assert piloto.pagar()["status"] == "REJECTED"
+    diagnostico = next(mensagem for mensagem in caplog.messages if "MP_APPLE_PAY_422" in mensagem)
+    assert "request_id=indisponivel" in diagnostico
+    assert json.loads(diagnostico.split(" resposta=", 1)[1]) == {
+        "message": "[omitido]",
+        "error": "[omitido]",
+        "status": "[omitido]",
+        "cause": [{"code": "[omitido]", "message": "[omitido]", "fields": ["payer.phone.number"]}],
+    }
+    assert not any(valor in caplog.text for valor in (
+        token, "SEGREDO_RETornado", "NOME_SOBRENOME", "123.456.789-09", "987",
     ))
 
 

@@ -137,13 +137,17 @@ async def criar(*, access_token: str, checkout, cliente, payload, itens: list[di
         )
     body = _json(resposta)
     if not resposta.is_success:
-        registrar_erro_mercado_pago("apple_pay_orders", resposta)
         if resposta.status_code == 422:
+            request_id = resposta.headers.get("x-request-id")
+            if request_id in {access_token, payload.card_token.strip(), headers.get("X-meli-session-id")}:
+                request_id = None
             registrar_detalhe_apple_pay_422(
                 checkout_id=checkout.checkout_mercadopago_id, resposta=body,
                 payment_method_id=payload.payment_method_id,
-                request_id=resposta.headers.get("x-request-id"),
+                request_id=request_id,
             )
+        else:
+            registrar_erro_mercado_pago("apple_pay_orders", resposta)
         erros = body.get("errors")
         for erro in (erros[:20] if isinstance(erros, list) else []):
             if isinstance(erro, dict) and erro.get("code") in (
