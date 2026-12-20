@@ -118,6 +118,16 @@ def dominio_pronto(dados, cfg):
                 and (dados.get('apple_pay') or {}).get('status') == 'active')
 
 
+def loja_no_escopo(loja_id):
+    loja_piloto = os.getenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '').strip()
+    return not loja_piloto or loja_piloto == str(loja_id)
+
+
+def cliente_no_escopo(cliente_id):
+    cliente_piloto = os.getenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '').strip()
+    return not cliente_piloto or cliente_piloto == str(cliente_id)
+
+
 def vinculo(db, loja, cfg):
     return db.query(LojaStripe).filter_by(
         loja_id=loja.loja_id, titularfinanceiro_id=loja.titularfinanceiro_id,

@@ -66,7 +66,9 @@ def _conta_loja(db, cfg, loja):
 
 def disponivel(db, loja, usuario):
     cfg = stripe.config()
-    return bool(usuario.get('role') == 'cliente' and cfg and cfg.pagamentos and _conta_loja(db, cfg, loja))
+    return bool(usuario.get('role') == 'cliente' and loja and cfg and cfg.pagamentos
+                and stripe.loja_no_escopo(loja.loja_id) and stripe.cliente_no_escopo(usuario.get('sub'))
+                and _conta_loja(db, cfg, loja))
 
 
 def _carrinho_travado(db, referencia):
@@ -121,6 +123,8 @@ def _checkout_por_ticket(db, cfg, request):
 async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     cfg = _configurar()
+    if not stripe.loja_no_escopo(payload.loja_id) or not stripe.cliente_no_escopo(payload.cliente_id):
+        raise HTTPException(404, 'Apple Pay via Stripe indisponível para esta compra.')
     loja = db.get(Loja, payload.loja_id)
     conta = _conta_loja(db, cfg, loja)
     if not conta:
