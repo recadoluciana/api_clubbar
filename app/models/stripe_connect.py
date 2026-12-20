@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Numeric, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Numeric, String, Text
 
 from app.database import Base
 
@@ -29,6 +29,8 @@ class CheckoutStripe(Base):
     expira_em = Column(DateTime, nullable=False)
     itens_hash = Column(String(64), nullable=False)
     valor = Column(Numeric(10, 2), nullable=False)
+    vrcashbackusado = Column(Numeric(10, 2), nullable=False, server_default='0')
+    dadosentrega = Column(Text, nullable=True)
     percentual = Column(Numeric(10, 2), nullable=False)
     vrtaxaclubbar = Column(Numeric(10, 2), nullable=False)
     venda_id = Column(BigInteger, ForeignKey('venda.venda_id'), nullable=True)

@@ -47,14 +47,14 @@
       verificar.hidden = true;
       status.textContent = 'Confirmando pagamento…';
       try {
-        const {status: situacao} = await chamar('confirmar');
+        const {status: situacao, mensagem} = await chamar('confirmar');
         if (situacao === 'PAGO') {
           status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
           sessionStorage.removeItem(chaveSessao);
           return;
         }
         if (situacao === 'CANCELADO') {
-          status.textContent = 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
+          status.textContent = mensagem || 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
           return;
         }
         status.textContent = 'Pagamento em processamento. Você pode conferir a confirmação nesta página.';
