@@ -88,6 +88,7 @@ from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services import apple_pay_orders, stripe_apple_pay_piloto
+from app.services.stripe_connect import garantir_sem_captura_stripe
 from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
@@ -799,6 +800,8 @@ async def consultar_provedor_pagamento_loja(
     db: Session = Depends(get_db),
 ):
     """Informa ao Client qual checkout deve abrir, sem revelar credenciais."""
+    from app.routers.stripe_apple_pay import disponivel as stripe_disponivel
+
     loja = db.query(Loja).filter(Loja.loja_id == loja_id, Loja.sitloja == 'ATIVA').first()
     if not loja:
         raise HTTPException(404, 'Estabelecimento não encontrado ou indisponível.')
@@ -827,6 +830,7 @@ async def consultar_provedor_pagamento_loja(
             mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
         'stripe_apple_pay_piloto': await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
+        'stripe_apple_pay': stripe_disponivel(db, loja, usuario),
     }
 
 
@@ -972,6 +976,9 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         # Serializa as tentativas do mesmo carrinho. Um Pix anterior pode
         # continuar pagável no provedor mesmo se cancelado apenas no Clubbar.
         carrinho_db = db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().one()
+        garantir_sem_captura_stripe(db, carrinho_id)
+        if carrinho_db.sitcarrinho == 'FECHADO':
+            raise HTTPException(409, 'Carrinho indisponível para pagamento.')
         if usar_orders and (carrinho_db.sitcarrinho != 'ABERTO' or carrinho_db.loja_id != payload.loja_id
                             or carrinho_db.cliente_id != payload.cliente_id):
             raise HTTPException(409, 'Carrinho indisponível para o Apple Pay.')
@@ -1422,6 +1429,7 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
             db, cliente_id=payload.cliente_id, loja_id=payload.loja_id,
             api_key=api_key_loja,
         )
+        garantir_sem_captura_stripe(db, carrinho_id, bloquear_carrinho=True)
         checkout_previo = _reservar_checkout_asaas_compre_ganhe(
             db, itens=itens_recalculados, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
             loja_id=payload.loja_id, referencia=external_reference, valor=valor_cobrado,
@@ -1576,6 +1584,7 @@ async def criar_pedido_entrega(
         }
 
     try:
+        garantir_sem_captura_stripe(db, carrinho_id, bloquear_carrinho=True)
         itens_recalculados, total = _recalcular_itens_carrinho(
             db,
             carrinho.get('itens') or [],
@@ -1754,6 +1763,7 @@ async def pagar_asaas(
         if valor_cashback > 0:
             items_asaas = [{"externalReference": f"CARRINHO-{carrinho_id}", "name": "Compra Clubbar", "description": "Produtos com desconto de cashback", "quantity": 1, "value": valor_cobrado}]
 
+        garantir_sem_captura_stripe(db, carrinho_id, bloquear_carrinho=True)
         checkout_previo = _reservar_checkout_asaas_compre_ganhe(
             db, itens=itens_recalculados, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
             loja_id=payload.loja_id, referencia=external_reference, valor=valor_cobrado,

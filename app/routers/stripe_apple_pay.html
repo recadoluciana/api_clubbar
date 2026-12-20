@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Apple Pay · Clubbar</title>
+  <style>
+    body { margin: 0; background: #f5f5f5; color: #221d17; font: 16px system-ui, sans-serif; }
+    main { max-width: 420px; margin: 48px auto; padding: 24px; background: white; border-radius: 16px; }
+    h1 { font-size: 24px; margin-top: 0; }
+    #valor { font-weight: 650; font-size: 20px; }
+    #apple-pay { margin: 16px 0; }
+    a, button { display: inline-block; padding: 8px 0; color: #5b4100; }
+    button { border: 0; background: none; font: inherit; text-decoration: underline; cursor: pointer; }
+    [hidden] { display: none; }
+  </style>
+  <script src="https://js.stripe.com/v3/" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Apple Pay</h1>
+    <p id="valor" hidden></p>
+    <p id="status" role="status">Preparando pagamento…</p>
+    <div id="apple-pay"></div>
+    <button id="verificar" hidden>Verificar pagamento</button>
+    <p><a id="voltar" href="https://app.clubbar.com.br">Voltar ao Clubbar</a></p>
+  </main>
+  <script nonce="NONCE_DO_SCRIPT">
+    const fragmento = location.hash.slice(1);
+    const chaveSessao = 'clubbar-apple-pay-stripe';
+    const status = document.getElementById('status');
+    const verificar = document.getElementById('verificar');
+    if (fragmento) {
+      history.replaceState(null, '', location.pathname);
+      sessionStorage.setItem(chaveSessao, fragmento);
+    }
+    const ticket = fragmento || sessionStorage.getItem(chaveSessao);
+
+    async function chamar(acao) {
+      const resposta = await fetch(acao, {method: 'POST', headers: {Authorization: `Bearer ${ticket}`}});
+      const dados = await resposta.json();
+      if (!resposta.ok) throw new Error(dados.detail || 'Não foi possível consultar o pagamento.');
+      return dados;
+    }
+
+    async function confirmar() {
+      verificar.hidden = true;
+      status.textContent = 'Confirmando pagamento…';
+      try {
+        const {status: situacao} = await chamar('confirmar');
+        if (situacao === 'PAGO') {
+          status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
+          sessionStorage.removeItem(chaveSessao);
+          return;
+        }
+        if (situacao === 'CANCELADO') {
+          status.textContent = 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
+          return;
+        }
+        status.textContent = 'Pagamento em processamento. Você pode conferir a confirmação nesta página.';
+      } catch (erro) {
+        status.textContent = erro.message;
+      }
+      verificar.hidden = false;
+    }
+
+    async function iniciar() {
+      if (!ticket) {
+        status.textContent = 'Abra o Apple Pay pelo checkout do Clubbar.';
+        return;
+      }
+      const config = await chamar('intent');
+      document.getElementById('voltar').href = config.voltar;
+      if (config.status === 'PAGO') {
+        status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
+        sessionStorage.removeItem(chaveSessao);
+        return;
+      }
+      const valor = document.getElementById('valor');
+      valor.textContent = Number(config.valor).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
+      valor.hidden = false;
+      if (['requires_capture', 'succeeded', 'processing'].includes(config.status)) {
+        await confirmar();
+        return;
+      }
+      if (!config.client_secret || !window.ApplePaySession?.canMakePayments()) {
+        status.textContent = 'Abra a compra em um dispositivo com Apple Pay configurado.';
+        return;
+      }
+      const stripe = Stripe(config.chave_publica, {stripeAccount: config.conta, locale: 'pt-BR'});
+      const elements = stripe.elements({clientSecret: config.client_secret});
+      const express = elements.create('expressCheckout', {paymentMethods: {
+        applePay: 'auto', googlePay: 'never', link: 'never', paypal: 'never', amazonPay: 'never', klarna: 'never',
+      }});
+      express.on('ready', ({availablePaymentMethods}) => {
+        status.textContent = availablePaymentMethods?.applePay
+          ? 'Toque em Apple Pay para confirmar a compra.' : 'O Apple Pay está indisponível neste navegador.';
+      });
+      let autorizando = false;
+      express.on('confirm', async event => {
+        if (autorizando || event.expressPaymentType !== 'apple_pay') {
+          event.paymentFailed();
+          return;
+        }
+        autorizando = true;
+        try {
+          const envio = await elements.submit();
+          if (envio.error) throw new Error();
+          const resultado = await stripe.confirmPayment({elements, redirect: 'if_required',
+            confirmParams: {return_url: new URL('retorno', location.href).href}});
+          if (resultado.error) throw new Error();
+        } catch (_) {
+          event.paymentFailed();
+          status.textContent = 'A Stripe não confirmou a autorização. Verifique o pagamento antes de tentar novamente.';
+          verificar.hidden = false;
+          autorizando = false;
+          return;
+        }
+        express.unmount();
+        await confirmar();
+      });
+      express.mount('#apple-pay');
+    }
+
+    verificar.addEventListener('click', confirmar);
+    window.addEventListener('DOMContentLoaded', () => {
+      iniciar().catch(erro => { status.textContent = erro.message; });
+    });
+  </script>
+</body>
+</html>

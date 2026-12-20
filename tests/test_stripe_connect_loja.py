@@ -1,0 +1,108 @@
+import asyncio
+import hashlib
+import hmac
+import time
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.testclient import TestClient
+
+from app.routers import stripe_apple_pay, stripe_connect as onboarding
+from app.services import stripe_connect, venda_gateway_service
+
+
+@pytest.mark.parametrize(('percentual', 'centavos'), [('2', 20), ('3.75', 38), ('0', 0)])
+def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centavos):
+    cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com', producao=False)
+    valor = Decimal('10.00')
+    checkout = SimpleNamespace(referencia='compra1', conta='acct_exemplo', producao=False,
+        valor=valor, vrtaxaclubbar=stripe_connect.comissao(valor, Decimal(percentual)),
+        status='ABERTO', venda_id=None, intent_id=None, expira_em=stripe_apple_pay._agora().replace(year=2099))
+    dados = _intent(checkout, 'requires_payment_method', comissao=centavos)
+    criar = AsyncMock(return_value=dados)
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_checkout_por_ticket', lambda *args: checkout)
+    monkeypatch.setattr(stripe_connect, 'api', criar)
+
+    asyncio.run(stripe_apple_pay.preparar_intent(Mock(), Response(), Mock()))
+
+    assert criar.call_args.args == (cfg, 'POST', '/v1/payment_intents')
+    assert criar.call_args.kwargs['conta'] == checkout.conta
+    assert criar.call_args.kwargs['dados']['amount'] == 1000
+    assert criar.call_args.kwargs['dados']['capture_method'] == 'manual'
+    assert criar.call_args.kwargs['dados'].get('application_fee_amount', 0) == centavos
+
+
+def _intent(checkout, status, *, comissao=20, carteira='apple_pay'):
+    return {'id': 'pi_exemplo', 'currency': 'brl', 'livemode': False, 'capture_method': 'manual', 'amount': 1000,
+            'application_fee_amount': comissao, 'metadata': {'clubbar_checkout': checkout.referencia},
+            'status': status, 'amount_capturable': 1000, 'amount_received': 1000,
+            'latest_charge': {'payment_method_details': {'card': {'wallet': {'type': carteira}}}}}
+
+
+@pytest.mark.parametrize('carteira', ['google_pay', None])
+def test_captura_recusa_autorizacao_de_outro_meio(carteira):
+    checkout = SimpleNamespace(referencia='compra1', producao=False, intent_id='pi_exemplo',
+                               vrtaxaclubbar=Decimal('0.20'), valor=Decimal('10'))
+    with pytest.raises(HTTPException) as erro:
+        stripe_apple_pay._validar_captura(_intent(checkout, 'requires_capture', carteira=carteira), checkout)
+    assert erro.value.status_code == 409
+
+
+def test_confirmacao_repete_sem_capturar_ou_gerar_nova_venda(monkeypatch):
+    checkout = SimpleNamespace(referencia='compra1', producao=False, conta='acct_exemplo', intent_id='pi_exemplo',
+                               vrtaxaclubbar=Decimal('0.20'), valor=Decimal('10'), carrinho_id=1,
+                               venda_id=None, status='CAPTURANDO')
+    consultar = AsyncMock(side_effect=[_intent(checkout, 'requires_capture'), _intent(checkout, 'succeeded')])
+    capturar = AsyncMock()
+    vender = AsyncMock(return_value={'venda_id': 3})
+    monkeypatch.setattr(stripe_apple_pay, '_consultar_intent', consultar)
+    monkeypatch.setattr(stripe_apple_pay, '_carrinho_travado', Mock())
+    monkeypatch.setattr(stripe_connect, 'api', capturar)
+    monkeypatch.setattr(venda_gateway_service, 'criar_venda_paga_por_carrinho_gateway', vender)
+    monkeypatch.setattr('app.routers.pagamentos._enviar_confirmacao_produtos_sem_bloquear', Mock())
+    db, cfg = Mock(), Mock()
+
+    assert asyncio.run(stripe_apple_pay._processar(db, cfg, checkout)) == {'status': 'PAGO'}
+    assert asyncio.run(stripe_apple_pay._processar(db, cfg, checkout)) == {'status': 'PAGO'}
+    capturar.assert_awaited_once()
+    vender.assert_awaited_once()
+    assert capturar.call_args.kwargs['dados'] == {'amount_to_capture': 1000, 'application_fee_amount': 20}
+    assert capturar.call_args.kwargs['conta'] == checkout.conta
+    assert checkout.venda_id == 3
+
+
+def test_webhook_exige_assinatura_do_conteudo_integral():
+    body, segredo = b'{"livemode":false}', 'whsec_ficticio'
+    timestamp = str(int(time.time()))
+    hash_stripe = hmac.new(segredo.encode(), timestamp.encode() + b'.' + body, hashlib.sha256).hexdigest()
+    assinatura = f't={timestamp},v1={hash_stripe}'
+    assert stripe_apple_pay._evento_webhook(body, assinatura, segredo) == {'livemode': False}
+    with pytest.raises(HTTPException) as erro:
+        stripe_apple_pay._evento_webhook(b'{"livemode":true}', assinatura, segredo)
+    assert erro.value.status_code == 400
+
+
+def test_oauth_preserva_loja_e_titular_na_mesma_sessao(monkeypatch):
+    cfg = SimpleNamespace(origem='https://api.exemplo.com', client_id='ca_exemplo', segredo='exemplo' * 6)
+    monkeypatch.setattr(onboarding, '_configurar', lambda: cfg)
+    app = FastAPI()
+    app.include_router(onboarding.router)
+    cliente = TestClient(app, base_url=cfg.origem)
+    ticket = onboarding._estado(cfg, {'tipo': 'inicio', 'loja': 2, 'titular': 15, 'sub': '3'})
+    rota = '/stripe-connect/lojas/autorizar'
+
+    assert cliente.post(rota, content=ticket, headers={'Origin': 'https://exemplo.org'}).status_code == 403
+    sessao = cliente.post(rota, content=ticket, headers={'Origin': cfg.origem})
+    assert sessao.status_code == 200
+    url = urlsplit(sessao.json()['url'])
+    assert (url.scheme, url.netloc) == ('https', 'connect.stripe.com')
+    params = parse_qs(url.query)
+    state = params['state'][0]
+    assert cliente.cookies.get(onboarding.COOKIE) == state
+    claims = onboarding._ler_estado(cfg, state, 'oauth')
+    assert (claims['loja'], claims['titular'], claims['sub']) == (2, 15, '3')

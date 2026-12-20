@@ -1,0 +1,144 @@
+import os
+import re
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import HTTPException
+
+from app.core.config import APP_ENV
+from app.models.carrinho import Carrinho
+from app.models.stripe_connect import LojaStripe, CheckoutStripe
+from app.models.titularfinanceiro import TitularFinanceiro
+
+
+VERSAO = '2026-12-16.endive'
+CONTA = re.compile(r'acct_[A-Za-z0-9]{8,59}')
+PREFIXO = '/stripe-connect/lojas'
+
+
+@dataclass(frozen=True)
+class Config:
+    origem: str
+    destino_cliente: str
+    client_id: str
+    chave_oauth: str
+    chave_api: str
+    chave_publica: str
+    segredo: str
+    webhook: str
+    producao: bool
+
+    @property
+    def pagamentos(self) -> bool:
+        modo = 'live' if self.producao else 'test'
+        return self.chave_publica.startswith(f'pk_{modo}_') and self.webhook.startswith('whsec_')
+
+    @property
+    def dominio(self) -> str:
+        return urlsplit(self.origem).hostname
+
+
+def _origem(valor):
+    url = urlsplit(valor)
+    if url.scheme != 'https' or not url.hostname or url.username or url.path or url.query or url.fragment:
+        return ''
+    return valor
+
+
+def config() -> Config | None:
+    producao = APP_ENV in {'production', 'prod'}
+    modo = 'live' if producao else 'test'
+    origem = _origem(os.getenv('STRIPE_CONNECT_BASE_URL', '').strip().rstrip('/'))
+    destino = _origem(os.getenv('STRIPE_CONNECT_CLIENT_URL', '').strip().rstrip('/'))
+    client_id = os.getenv('STRIPE_CONNECT_CLIENT_ID', '').strip()
+    oauth = os.getenv('STRIPE_CONNECT_OAUTH_KEY', '').strip()
+    api = os.getenv('STRIPE_CONNECT_API_KEY', '').strip()
+    segredo = os.getenv('STRIPE_CONNECT_SIGNING_SECRET', '').strip()
+    if (not origem or not destino or not re.fullmatch(r'ca_[A-Za-z0-9]{12,100}', client_id)
+            or not all(k.startswith((f'rk_{modo}_', f'sk_{modo}_')) for k in (oauth, api))
+            or len(segredo) < 32):
+        return None
+    return Config(origem, destino, client_id, oauth, api,
+                  os.getenv('STRIPE_CONNECT_PUBLIC_KEY', '').strip(), segredo,
+                  os.getenv('STRIPE_CONNECT_WEBHOOK_SECRET', '').strip(), producao)
+
+
+async def api(cfg: Config, metodo: str, caminho: str, *, conta=None, dados=None, params=None, chave=None):
+    headers = {'Stripe-Version': VERSAO}
+    if conta:
+        headers['Stripe-Account'] = conta
+    if chave:
+        headers['Idempotency-Key'] = chave
+    async with httpx.AsyncClient(timeout=12) as client:
+        resposta = await client.request(
+            metodo, f'https://api.stripe.com{caminho}', auth=(cfg.chave_api, ''),
+            headers=headers, data=dados, params=params,
+        )
+        resposta.raise_for_status()
+        return resposta.json()
+
+
+def erro_stripe():
+    # Nunca encaminha dados da requisição ou do provedor ao navegador.
+    return HTTPException(502, 'Não foi possível consultar a Stripe. Tente novamente.')
+
+
+async def conta_stripe(cfg: Config, conta: str):
+    return await api(cfg, 'GET', f'/v1/accounts/{conta}')
+
+
+def titular_ativo(db, loja):
+    if not loja.titularfinanceiro_id:
+        return False
+    return db.query(TitularFinanceiro.titularfinanceiro_id).filter_by(
+        titularfinanceiro_id=loja.titularfinanceiro_id,
+        organizacao_id=loja.organizacao_id, sittitular='ATIVO',
+    ).first() is not None
+
+
+def conta_paga_tarifas(dados):
+    pagador = ((dados.get('controller') or {}).get('fees') or {}).get('payer')
+    # Contas Standard antigas podem omitir controller.
+    return pagador == 'account' or (pagador is None and dados.get('type') == 'standard')
+
+
+def conta_pronta(dados):
+    return bool(
+        dados.get('country') == 'BR' and conta_paga_tarifas(dados)
+        and dados.get('charges_enabled') and dados.get('payouts_enabled')
+        and (dados.get('capabilities') or {}).get('card_payments') == 'active'
+    )
+
+
+def dominio_pronto(dados, cfg):
+    return bool(dados.get('domain_name') == cfg.dominio and dados.get('enabled')
+                and dados.get('livemode') is cfg.producao
+                and (dados.get('apple_pay') or {}).get('status') == 'active')
+
+
+def vinculo(db, loja, cfg):
+    return db.query(LojaStripe).filter_by(
+        loja_id=loja.loja_id, titularfinanceiro_id=loja.titularfinanceiro_id,
+        conectada=True, producao=cfg.producao,
+    ).first()
+
+
+def comissao(valor: Decimal, percentual: Decimal) -> Decimal:
+    if not percentual.is_finite() or not Decimal('0') <= percentual <= Decimal('100'):
+        raise HTTPException(422, 'Taxa de produtos do estabelecimento inválida.')
+    return (valor * percentual / 100).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
+def garantir_sem_captura_stripe(db, carrinho_id, *, bloquear_carrinho=False):
+    if not os.getenv('STRIPE_CONNECT_SIGNING_SECRET', '').strip():
+        return
+    if bloquear_carrinho:
+        carrinho = db.query(Carrinho).filter_by(carrinho_id=carrinho_id).populate_existing().with_for_update().first()
+        if not carrinho or carrinho.sitcarrinho != 'ABERTO':
+            raise HTTPException(409, 'Carrinho indisponível para pagamento.')
+    if db.query(CheckoutStripe.referencia).filter_by(
+        carrinho_id=carrinho_id, status='CAPTURANDO',
+    ).with_for_update().first():
+        raise HTTPException(409, 'Há um pagamento Apple Pay em confirmação. Confira sua carteira antes de tentar novamente.')

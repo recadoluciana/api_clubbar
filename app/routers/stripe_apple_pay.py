@@ -1,0 +1,360 @@
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+from jose import JWTError, jwt
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.cliente_auth import exigir_cliente_autenticado
+from app.core.security import get_usuario_logado
+from app.database import get_db
+from app.models.carrinho import Carrinho
+from app.models.checkout_asaas import CheckoutAsaas
+from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.loja import Loja
+from app.models.stripe_connect import CheckoutStripe, LojaStripe
+from app.routers.stripe_connect import HEADERS
+from app.services import stripe_connect as stripe
+from app.services.carrinho_service import get_carrinho
+from app.services.validade_evento_produto import validar_itens_evento_para_compra
+
+
+PREFIXO = '/pagamentos/apple-pay/stripe'
+router = APIRouter(prefix=PREFIXO, tags=['Apple Pay via Stripe'])
+EMISSOR = 'clubbar-stripe-apple-pay'
+SITUACOES_PENDENTES = ('CREATING', 'CREATING_PIX', 'ACTIVE', 'PENDING', 'IN_PROCESS', 'APPROVED', 'CONFIRMED', 'RECEIVED')
+
+
+class IniciarIn(BaseModel):
+    loja_id: int
+    cliente_id: int
+    valor_total_confirmado: Decimal = Field(gt=0, decimal_places=2, max_digits=10)
+
+
+def _agora():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _centavos(valor):
+    return int(valor * 100)
+
+
+def _configurar():
+    cfg = stripe.config()
+    if not cfg or not cfg.pagamentos:
+        raise HTTPException(503, 'Apple Pay via Stripe indisponível.')
+    return cfg
+
+
+def _conta_loja(db, cfg, loja):
+    if loja and loja.sitloja == 'ATIVA':
+        conta = stripe.vinculo(db, loja, cfg)
+        if conta and conta.dominio_id and stripe.titular_ativo(db, loja):
+            return conta
+    return None
+
+
+def disponivel(db, loja, usuario):
+    cfg = stripe.config()
+    return bool(usuario.get('role') == 'cliente' and cfg and cfg.pagamentos and _conta_loja(db, cfg, loja))
+
+
+def _carrinho_travado(db, referencia):
+    return db.query(Carrinho).filter_by(carrinho_id=referencia).populate_existing().with_for_update().first()
+
+
+def _verificar_pagamentos_pendentes(db, carrinho_id):
+    for modelo in (CheckoutMercadoPago, CheckoutAsaas):
+        if db.query(modelo).filter(modelo.carrinho_id == carrinho_id,
+                                   modelo.status.in_(SITUACOES_PENDENTES)).with_for_update().first():
+            raise HTTPException(409, 'Há um pagamento pendente. Confira sua carteira antes de tentar novamente.')
+
+
+def _resumo(db, loja, cliente_id):
+    from app.routers.pagamentos import _exigir_revisao_precos_campanha, _recalcular_itens_carrinho
+
+    carrinho = get_carrinho(db, cliente_id, loja.loja_id, commit_revisao=False)
+    _exigir_revisao_precos_campanha(carrinho)
+    itens, total = _recalcular_itens_carrinho(db, carrinho.get('itens') or [], loja.loja_id, loja.organizacao_id)
+    if not itens or total <= 0:
+        raise HTTPException(409, 'Carrinho indisponível.')
+    if any(any(item.get(campo) for campo in ('campanha_id', 'grupoitem_id', 'beneficio_resgate_id')) for item in itens):
+        raise HTTPException(409, 'Escolha um dos outros meios de pagamento para esta promoção.')
+    validar_itens_evento_para_compra(db, itens)
+    campos = ('itcarrinho_id', 'produto_id', 'cardapioitem_id', 'qtitcarrinho', 'vrprecoprod', 'dsobsitcar', 'obs')
+    snapshot = sorted(tuple(str(item.get(campo) or '') for campo in campos) for item in carrinho['itens'])
+    itens_hash = hashlib.sha256(json.dumps(snapshot).encode('utf-8')).hexdigest()
+    return carrinho['carrinho_id'], Decimal(str(total)), itens_hash
+
+
+def _ticket(cfg, checkout):
+    return jwt.encode({'iss': EMISSOR, 'aud': cfg.origem, 'sub': checkout.referencia,
+                       'exp': datetime.now(timezone.utc) + timedelta(hours=12)}, cfg.segredo, algorithm='HS256')
+
+
+def _checkout_por_ticket(db, cfg, request):
+    try:
+        esquema, token = request.headers.get('authorization', '').split(' ', 1)
+        if esquema != 'Bearer':
+            raise ValueError()
+        claims = jwt.decode(token, cfg.segredo, algorithms=['HS256'], issuer=EMISSOR,
+                            audience=cfg.origem, options={'require_exp': True})
+    except (ValueError, JWTError) as exc:
+        raise HTTPException(403, 'Reabra o Apple Pay pelo checkout do Clubbar.') from exc
+    checkout = db.get(CheckoutStripe, claims['sub'])
+    if not checkout or checkout.producao != cfg.producao:
+        raise HTTPException(404, 'Tentativa de pagamento indisponível.')
+    return checkout
+
+
+@router.post('/iniciar')
+async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
+    exigir_cliente_autenticado(usuario, payload.cliente_id)
+    cfg = _configurar()
+    loja = db.get(Loja, payload.loja_id)
+    conta = _conta_loja(db, cfg, loja)
+    if not conta:
+        raise HTTPException(409, 'Apple Pay via Stripe indisponível para este estabelecimento.')
+    try:
+        dados = await stripe.conta_stripe(cfg, conta.conta)
+        dominio = await stripe.api(cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise stripe.erro_stripe() from exc
+    if not stripe.conta_pronta(dados) or not stripe.dominio_pronto(dominio, cfg):
+        raise HTTPException(409, 'Apple Pay via Stripe indisponível para este estabelecimento.')
+    # Encerra as leituras de prontidão antes de bloquear o carrinho.
+    db.commit()
+    carrinho_id, total, snapshot = _resumo(db, loja, payload.cliente_id)
+    stripe.garantir_sem_captura_stripe(db, carrinho_id)
+    _verificar_pagamentos_pendentes(db, carrinho_id)
+    if total != payload.valor_total_confirmado:
+        raise HTTPException(409, 'O total da compra mudou. Revise o carrinho antes de pagar.')
+    percentual = Decimal(str(loja.vrtaxaprod or 0))
+    taxa = stripe.comissao(total, percentual)
+    if taxa >= total:
+        raise HTTPException(422, 'A comissão da loja precisa ser menor que o total da compra.')
+    checkout = CheckoutStripe(
+        referencia=uuid4().hex, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
+        loja_id=loja.loja_id, titularfinanceiro_id=conta.titularfinanceiro_id, conta=conta.conta,
+        producao=cfg.producao, status='ABERTO', expira_em=_agora() + timedelta(minutes=20),
+        itens_hash=snapshot, valor=total, percentual=percentual, vrtaxaclubbar=taxa,
+    )
+    db.add(checkout)
+    url = f'{cfg.origem}{PREFIXO}/checkout#{_ticket(cfg, checkout)}'
+    db.commit()
+    response.headers.update(HEADERS)
+    return {'url': url}
+
+
+@router.get('/checkout', include_in_schema=False)
+def pagina_checkout():
+    nonce = secrets.token_urlsafe(18)
+    pagina = Path(__file__).with_name('stripe_apple_pay.html').read_text(encoding='utf-8')
+    return HTMLResponse(pagina.replace('NONCE_DO_SCRIPT', nonce), headers={**HEADERS, 'Content-Security-Policy':
+        f"default-src 'none'; script-src 'nonce-{nonce}' https://js.stripe.com https://*.js.stripe.com; "
+        "style-src 'unsafe-inline'; frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; "
+        "connect-src 'self' https://api.stripe.com https://*.stripe.com; img-src https://*.stripe.com data:; "
+        "frame-ancestors 'none'; form-action 'none'; base-uri 'none'"})
+
+
+@router.get('/retorno', include_in_schema=False)
+def retorno(request: Request):
+    request.scope['query_string'] = b''
+    return RedirectResponse(f'{PREFIXO}/checkout', status_code=303, headers=HEADERS)
+
+
+async def _consultar_intent(cfg, checkout):
+    return await stripe.api(cfg, 'GET', f'/v1/payment_intents/{checkout.intent_id}', conta=checkout.conta,
+                            params={'expand[]': 'latest_charge'})
+
+
+def _dados_intent(dados, checkout):
+    if (dados.get('id') != checkout.intent_id or dados.get('currency') != 'brl'
+            or dados.get('livemode') is not checkout.producao or dados.get('capture_method') != 'manual'
+            or dados.get('amount') != _centavos(checkout.valor)
+            or (dados.get('application_fee_amount') or 0) != _centavos(checkout.vrtaxaclubbar)
+            or (dados.get('metadata') or {}).get('clubbar_checkout') != checkout.referencia):
+        raise HTTPException(409, 'A autorização da Stripe não corresponde a esta compra.')
+
+
+@router.post('/intent', include_in_schema=False)
+async def preparar_intent(request: Request, response: Response, db: Session = Depends(get_db)):
+    cfg = _configurar()
+    checkout = _checkout_por_ticket(db, cfg, request)
+    db.refresh(checkout, with_for_update=True)
+    response.headers.update(HEADERS)
+    resultado = {'voltar': cfg.destino_cliente}
+    if checkout.venda_id:
+        return {**resultado, 'status': 'PAGO'}
+    if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
+        raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
+    try:
+        if checkout.intent_id:
+            intent = await _consultar_intent(cfg, checkout)
+        else:
+            dados = {'amount': _centavos(checkout.valor), 'currency': 'brl', 'capture_method': 'manual',
+                     'payment_method_types[]': 'card', 'metadata[clubbar_checkout]': checkout.referencia,
+                     'description': 'Compra Clubbar · Apple Pay'}
+            if checkout.vrtaxaclubbar:
+                dados['application_fee_amount'] = _centavos(checkout.vrtaxaclubbar)
+            intent = await stripe.api(cfg, 'POST', '/v1/payment_intents', conta=checkout.conta,
+                                      dados=dados, chave=f'clubbar-{checkout.referencia}-criar')
+            checkout.intent_id = intent['id']
+        _dados_intent(intent, checkout)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise stripe.erro_stripe() from exc
+    db.commit()
+    return {**resultado, 'conta': checkout.conta, 'chave_publica': cfg.chave_publica,
+            'status': intent['status'], 'valor': str(checkout.valor),
+            'client_secret': intent.get('client_secret') if intent['status'] in {'requires_payment_method', 'requires_confirmation'} else None}
+
+
+def _validar_captura(dados, checkout):
+    _dados_intent(dados, checkout)
+    carteira = (((dados.get('latest_charge') or {}).get('payment_method_details') or {}).get('card') or {}).get('wallet') or {}
+    if carteira.get('type') != 'apple_pay':
+        raise HTTPException(409, 'Esta autorização não foi feita com o Apple Pay.')
+
+
+async def _validar_autorizacao(db, cfg, checkout, carrinho, intent):
+    _validar_captura(intent, checkout)
+    if (not carrinho or carrinho.sitcarrinho != 'ABERTO' or carrinho.cliente_id != checkout.cliente_id
+            or carrinho.loja_id != checkout.loja_id or checkout.expira_em < _agora()
+            or intent.get('amount_capturable') != _centavos(checkout.valor)):
+        raise HTTPException(409, 'A tentativa expirou ou o carrinho foi alterado.')
+    stripe.garantir_sem_captura_stripe(db, checkout.carrinho_id)
+    _verificar_pagamentos_pendentes(db, checkout.carrinho_id)
+    loja = db.get(Loja, checkout.loja_id)
+    vinculo = _conta_loja(db, cfg, loja)
+    if not vinculo or vinculo.conta != checkout.conta or vinculo.titularfinanceiro_id != checkout.titularfinanceiro_id:
+        raise HTTPException(409, 'Os recebimentos da loja mudaram. Reabra o checkout.')
+    if _resumo(db, loja, checkout.cliente_id) != (checkout.carrinho_id, checkout.valor, checkout.itens_hash):
+        raise HTTPException(409, 'O carrinho mudou. Volte ao Clubbar para revisar a compra.')
+    if not stripe.conta_pronta(await stripe.conta_stripe(cfg, checkout.conta)):
+        raise HTTPException(409, 'A Stripe ainda precisa liberar esta conta.')
+
+
+async def _processar(db, cfg, checkout):
+    from app.routers.pagamentos import _enviar_confirmacao_produtos_sem_bloquear
+    from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
+
+    if checkout.venda_id:
+        return {'status': 'PAGO'}
+    if not checkout.intent_id:
+        return {'status': 'PENDENTE'}
+    intent = await _consultar_intent(cfg, checkout)
+    carrinho = _carrinho_travado(db, checkout.carrinho_id)
+    db.refresh(checkout, with_for_update=True)
+    if checkout.venda_id:
+        return {'status': 'PAGO'}
+    _dados_intent(intent, checkout)
+    if intent['status'] == 'canceled':
+        checkout.status = 'CANCELADO'
+        db.commit()
+        return {'status': 'CANCELADO'}
+    if intent['status'] not in {'requires_capture', 'succeeded'}:
+        return {'status': 'PENDENTE'}
+    if checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
+        try:
+            await _validar_autorizacao(db, cfg, checkout, carrinho, intent)
+        except HTTPException as exc:
+            if exc.status_code >= 500:
+                raise
+            cancelado = await stripe.api(cfg, 'POST', f'/v1/payment_intents/{checkout.intent_id}/cancel',
+                                        conta=checkout.conta, chave=f'clubbar-{checkout.referencia}-cancelar')
+            if cancelado.get('status') != 'canceled':
+                raise HTTPException(502, 'A Stripe ainda não confirmou o cancelamento.') from exc
+            checkout.status = 'CANCELADO'
+            db.commit()
+            return {'status': 'CANCELADO'}
+        checkout.status = 'CAPTURANDO'
+        # Uma resposta perdida na captura não libera o carrinho para uma segunda cobrança.
+        db.commit()
+    if checkout.status != 'CAPTURANDO':
+        raise HTTPException(409, 'Esta autorização requer conciliação.')
+    if intent['status'] == 'requires_capture':
+        _validar_captura(intent, checkout)
+        if intent.get('amount_capturable') != _centavos(checkout.valor):
+            raise HTTPException(409, 'Valor autorizado divergente do checkout.')
+        dados = {'amount_to_capture': _centavos(checkout.valor)}
+        if checkout.vrtaxaclubbar:
+            dados['application_fee_amount'] = _centavos(checkout.vrtaxaclubbar)
+        await stripe.api(cfg, 'POST', f'/v1/payment_intents/{checkout.intent_id}/capture', conta=checkout.conta,
+                         dados=dados, chave=f'clubbar-{checkout.referencia}-capturar')
+        intent = await _consultar_intent(cfg, checkout)
+    if intent['status'] != 'succeeded':
+        return {'status': 'PENDENTE'}
+    _validar_captura(intent, checkout)
+    if intent.get('amount_received') != _centavos(checkout.valor):
+        raise HTTPException(409, 'Valor recebido divergente do checkout.')
+    _carrinho_travado(db, checkout.carrinho_id)
+    db.refresh(checkout, with_for_update=True)
+    if checkout.venda_id:
+        return {'status': 'PAGO'}
+    resultado = await criar_venda_paga_por_carrinho_gateway(
+        db, carrinho_id=checkout.carrinho_id, gateway='STRIPE', metodo_pagamento='APPLE_PAY',
+        pagamento={'id': checkout.intent_id, 'value': checkout.valor, 'externalReference': checkout.referencia},
+        checkout_origem=checkout,
+    )
+    checkout.venda_id = resultado['venda_id']
+    checkout.status = 'PAGO'
+    db.commit()
+    _enviar_confirmacao_produtos_sem_bloquear(db, checkout.venda_id)
+    return {'status': 'PAGO'}
+
+
+@router.post('/confirmar', include_in_schema=False)
+async def confirmar(request: Request, response: Response, db: Session = Depends(get_db)):
+    cfg = _configurar()
+    checkout = _checkout_por_ticket(db, cfg, request)
+    response.headers.update(HEADERS)
+    try:
+        return await _processar(db, cfg, checkout)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise stripe.erro_stripe() from exc
+
+
+def _evento_webhook(body, assinatura, segredo):
+    try:
+        partes = [par.split('=', 1) for par in assinatura.split(',')]
+        timestamp = next(valor for chave, valor in partes if chave == 't')
+        esperado = hmac.new(segredo.encode(), timestamp.encode() + b'.' + body, hashlib.sha256).hexdigest()
+        if abs(time.time() - int(timestamp)) > 300 or not any(
+            chave == 'v1' and valor.isascii() and hmac.compare_digest(esperado, valor) for chave, valor in partes
+        ):
+            raise ValueError()
+        return json.loads(body)
+    except (ValueError, StopIteration) as exc:
+        raise HTTPException(400, 'Assinatura Stripe inválida.') from exc
+
+
+@router.post('/webhook', include_in_schema=False)
+async def webhook(request: Request, db: Session = Depends(get_db)):
+    cfg = _configurar()
+    evento = _evento_webhook(await request.body(), request.headers.get('stripe-signature', ''), cfg.webhook)
+    if evento.get('livemode') is not cfg.producao or not evento.get('account'):
+        return {'ok': True}
+    tipo = evento.get('type')
+    if tipo == 'account.application.deauthorized':
+        db.query(LojaStripe).filter_by(conta=evento['account'], producao=cfg.producao).update({'conectada': False})
+        db.commit()
+    elif tipo in {'payment_intent.amount_capturable_updated', 'payment_intent.succeeded', 'payment_intent.canceled'}:
+        intent = evento['data']['object']
+        checkout = db.query(CheckoutStripe).filter_by(conta=evento['account'], intent_id=intent['id'],
+                                                      producao=cfg.producao).first()
+        if checkout:
+            try:
+                await _processar(db, cfg, checkout)
+            except (httpx.HTTPError, ValueError) as exc:
+                raise stripe.erro_stripe() from exc
+    return {'ok': True}

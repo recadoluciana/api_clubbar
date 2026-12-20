@@ -212,6 +212,8 @@ def get_carrinho(
     cliente_id: int,
     loja_id: int,
     usuario_id: int | None = None,
+    *,
+    commit_revisao: bool = True,
 ) -> dict:
     # 1) acha carrinho ABERTO do cliente (trava o registro)
     carrinho_selec = (
@@ -229,7 +231,10 @@ def get_carrinho(
         raise HTTPException(status_code=404, detail="Carrinho não encontrado (ABERTO)")
 
     alteracoes_preco = revalidar_precos_carrinho(db, carrinho_selec)
-    db.commit()
+    if commit_revisao:
+        db.commit()
+    else:
+        db.flush()
 
     # 2) busca itens do carrinho
     itens_car = (
