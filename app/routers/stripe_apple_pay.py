@@ -223,6 +223,29 @@ def _dados_intent(dados, checkout):
         raise HTTPException(409, 'A autorização da Stripe não corresponde a esta compra.')
 
 
+async def _criar_intent(cfg, checkout):
+    dados = {'amount': _centavos(checkout.valor), 'currency': 'brl', 'capture_method': 'manual',
+             'allowed_payment_method_types[]': 'card', 'metadata[clubbar_checkout]': checkout.referencia,
+             'description': 'Compra Clubbar · Apple Pay'}
+    if checkout.vrtaxaclubbar:
+        dados['application_fee_amount'] = _centavos(checkout.vrtaxaclubbar)
+    chave = f'clubbar-{checkout.referencia}-criar'
+    try:
+        return await stripe.api(cfg, 'POST', '/v1/payment_intents', conta=checkout.conta, dados=dados, chave=chave)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 400:
+            raise
+        corpo = exc.response.json()
+        erro = corpo.get('error') if isinstance(corpo, dict) else None
+        if (not isinstance(erro, dict) or erro.get('code') == 'idempotency_key_in_use'
+                or 'idempotency_error' not in (erro.get('type'), erro.get('code'))):
+            raise
+        # A Stripe vinculou a chave anterior ao formato antigo. A nova chave
+        # também é fixa por checkout, inclusive se a resposta se perder.
+        return await stripe.api(cfg, 'POST', '/v1/payment_intents', conta=checkout.conta,
+                                dados=dados, chave=f'{chave}-v2')
+
+
 @router.post('/intent', include_in_schema=False)
 async def preparar_intent(request: Request, response: Response, db: Session = Depends(get_db)):
     cfg = _configurar()
@@ -238,13 +261,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
         if checkout.intent_id:
             intent = await _consultar_intent(cfg, checkout)
         else:
-            dados = {'amount': _centavos(checkout.valor), 'currency': 'brl', 'capture_method': 'manual',
-                     'allowed_payment_method_types[]': 'card', 'metadata[clubbar_checkout]': checkout.referencia,
-                     'description': 'Compra Clubbar · Apple Pay'}
-            if checkout.vrtaxaclubbar:
-                dados['application_fee_amount'] = _centavos(checkout.vrtaxaclubbar)
-            intent = await stripe.api(cfg, 'POST', '/v1/payment_intents', conta=checkout.conta,
-                                      dados=dados, chave=f'clubbar-{checkout.referencia}-criar')
+            intent = await _criar_intent(cfg, checkout)
             checkout.intent_id = intent['id']
         _dados_intent(intent, checkout)
     except (httpx.HTTPError, ValueError) as exc:
