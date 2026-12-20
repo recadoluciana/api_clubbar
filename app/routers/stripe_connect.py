@@ -1,9 +1,11 @@
+import asyncio
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
@@ -18,6 +20,7 @@ from app.services import stripe_connect as stripe
 
 
 router = APIRouter(prefix=stripe.PREFIXO, tags=['Stripe Connect'])
+logger = logging.getLogger(__name__)
 COOKIE = '__Host-clubbar-connect-loja'
 HEADERS = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff'}
 EMISSOR = 'clubbar-stripe-connect-lojas'
@@ -64,6 +67,35 @@ def _ler_estado(cfg, ticket, tipo):
     return claims
 
 
+async def _consultar_dominio_checkout(cfg, conta):
+    nome = cfg.dominio_cliente
+    try:
+        dominio = await stripe.buscar_dominio_pagamento(cfg, conta, nome)
+    except (httpx.HTTPError, ValueError):
+        return {'dominio_checkout': nome, 'dominio_checkout_situacao': 'INDISPONIVEL'}
+    if dominio is not None and not dominio.get('enabled'):
+        return {'dominio_checkout': nome, 'dominio_checkout_situacao': 'DESATIVADO'}
+    return {'dominio_checkout': nome, 'dominio_checkout_situacao':
+            'ATIVO' if dominio and stripe.dominio_pronto(dominio, cfg, nome=nome) else 'PENDENTE'}
+
+
+async def _registrar_dominio_checkout_apos_conexao(cfg, conta, loja_id):
+    for tentativa in range(2):
+        try:
+            await stripe.registrar_dominio_pagamento(cfg, conta, cfg.dominio_cliente)
+            return
+        except (httpx.HTTPError, HTTPException, ValueError) as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            transitorio = isinstance(exc, httpx.TransportError) or (
+                status is not None and (status in {409, 429} or status >= 500)
+            )
+            if tentativa == 0 and transitorio:
+                await asyncio.sleep(1)
+                continue
+            logger.warning('Cadastro do domínio do checkout Stripe pendente loja=%s', loja_id)
+            return
+
+
 @router.get('/{loja_id:int}')
 async def consultar(loja_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
     loja = _loja_gerenciada(db, usuario, loja_id)
@@ -78,11 +110,12 @@ async def consultar(loja_id: int, db: Session = Depends(get_db), usuario: dict =
             resultado['pronta'] = stripe.conta_pronta(await stripe.conta_stripe(cfg, conta.conta))
             if cfg.pagamentos and resultado['pronta']:
                 resultado['pode_ativar'] = stripe.loja_no_escopo(loja_id)
-                if conta.dominio_id:
+                if resultado['pode_ativar'] and conta.dominio_id:
                     dominio = await stripe.api(cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta)
                     resultado['apple_pay'] = stripe.dominio_pronto(dominio, cfg)
         except (httpx.HTTPError, ValueError) as exc:
             raise stripe.erro_stripe() from exc
+        resultado.update(await _consultar_dominio_checkout(cfg, conta.conta))
     return resultado
 
 
@@ -132,7 +165,7 @@ async def autorizar_navegador(request: Request):
 
 
 @router.get('/callback', include_in_schema=False)
-async def callback(request: Request, db: Session = Depends(get_db)):
+async def callback(request: Request, tarefas: BackgroundTasks, db: Session = Depends(get_db)):
     cfg = _configurar()
     state = request.query_params.get('state', '')
     codigo = request.query_params.get('code', '')
@@ -168,14 +201,33 @@ async def callback(request: Request, db: Session = Depends(get_db)):
             raise stripe.erro_stripe() from exc
         if dados.get('country') != 'BR' or not stripe.conta_paga_tarifas(dados):
             raise HTTPException(409, 'Selecione uma conta Stripe brasileira em que a tarifa seja cobrada do parceiro.')
-        db.merge(LojaStripe(loja_id=loja.loja_id, titularfinanceiro_id=loja.titularfinanceiro_id,
+        loja_id = loja.loja_id
+        db.merge(LojaStripe(loja_id=loja_id, titularfinanceiro_id=loja.titularfinanceiro_id,
                             conta=conta, producao=cfg.producao, conectada=True, dominio_id=None))
         db.commit()
-        mensagem = 'Conta Stripe vinculada. Volte à aba do Clubbar Partner e atualize a situação.'
+        tarefas.add_task(_registrar_dominio_checkout_apos_conexao, cfg, conta, loja_id)
+        mensagem = ('Conta Stripe vinculada. O cadastro do domínio do checkout foi iniciado. '
+                    'Volte à aba do Clubbar Partner e atualize a situação.')
     resposta = HTMLResponse(f'<!doctype html><html lang="pt-BR"><meta charset="utf-8">'
                             f'<title>Stripe Connect · Clubbar</title><p>{mensagem}</p></html>', headers=HEADERS)
     resposta.delete_cookie(COOKIE, secure=True, httponly=True, samesite='lax')
     return resposta
+
+
+@router.post('/{loja_id:int}/sincronizar-dominio-checkout')
+async def sincronizar_dominio_checkout(
+    loja_id: int, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado),
+):
+    cfg = _configurar()
+    loja = _loja_gerenciada(db, usuario, loja_id)
+    vinculo = stripe.vinculo(db, loja, cfg)
+    if not vinculo or not stripe.titular_ativo(db, loja):
+        raise HTTPException(409, 'Conecte a conta Stripe da loja antes de cadastrar o domínio.')
+    try:
+        await stripe.registrar_dominio_pagamento(cfg, vinculo.conta, cfg.dominio_cliente)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise stripe.erro_stripe() from exc
+    return {'dominio_checkout': cfg.dominio_cliente, 'dominio_checkout_situacao': 'ATIVO'}
 
 
 @router.post('/{loja_id:int}/ativar-apple-pay')
@@ -188,18 +240,7 @@ async def ativar_apple_pay(loja_id: int, db: Session = Depends(get_db), usuario:
     try:
         if not stripe.conta_pronta(await stripe.conta_stripe(cfg, vinculo.conta)):
             raise HTTPException(409, 'A Stripe ainda precisa liberar os pagamentos e repasses da loja.')
-        dominios = await stripe.api(cfg, 'GET', '/v1/payment_method_domains', conta=vinculo.conta,
-                                   params={'domain_name': cfg.dominio})
-        dominio = next((d for d in dominios['data'] if d['domain_name'] == cfg.dominio), None)
-        if not dominio:
-            dominio = await stripe.api(cfg, 'POST', '/v1/payment_method_domains', conta=vinculo.conta,
-                                       dados={'domain_name': cfg.dominio}, chave=f'clubbar-dominio-{cfg.dominio}')
-        if not dominio.get('enabled'):
-            raise HTTPException(409, 'O domínio está desativado na Stripe. Confira as configurações da conta.')
-        if not stripe.dominio_pronto(dominio, cfg):
-            dominio = await stripe.api(cfg, 'POST', f"/v1/payment_method_domains/{dominio['id']}/validate", conta=vinculo.conta)
-        if not stripe.dominio_pronto(dominio, cfg):
-            raise HTTPException(409, 'A Stripe ainda não validou o domínio do Apple Pay.')
+        dominio = await stripe.registrar_dominio_pagamento(cfg, vinculo.conta, cfg.dominio)
     except (httpx.HTTPError, ValueError) as exc:
         raise stripe.erro_stripe() from exc
     vinculo.dominio_id = dominio['id']
