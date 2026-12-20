@@ -91,6 +91,31 @@ def _autorizacao(checkout, estado):
             'status': estado, 'latest_charge': {'payment_method_details': {'card': {'wallet': {'type': 'apple_pay'}}}}}
 
 
+@pytest.mark.parametrize('estado', ['requires_capture', 'succeeded'])
+def test_conciliacao_apenas_libera_fichas_de_captura_existente(db, checkout_stripe, monkeypatch, estado):
+    cfg, checkout = checkout_stripe
+    intent = _autorizacao(checkout, estado)
+    intent['latest_charge'].update(captured=estado == 'succeeded', amount_refunded=0)
+    monkeypatch.setattr(stripe_apple_pay, '_consultar_intent', AsyncMock(return_value=intent))
+    gateway = AsyncMock()
+    monkeypatch.setattr(stripe_connect, 'api', gateway)
+
+    resultado = asyncio.run(stripe_apple_pay._processar(db, cfg, checkout, somente_capturado=True))
+
+    if estado == 'succeeded':
+        assert resultado == {'status': 'PAGO'}
+        assert db.query(Venda).one().sitvenda == 'PAGA'
+        assert db.query(ItVenda).count() == 2
+        assert asyncio.run(stripe_apple_pay._processar(db, cfg, checkout, somente_capturado=True)) == {'status': 'PAGO'}
+        assert db.query(Venda).count() == 1
+        assert db.query(ItVenda).count() == 2
+    else:
+        assert resultado == {'status': 'PENDENTE'}
+        assert db.query(Venda).count() == 0
+        assert db.query(ItVenda).count() == 0
+    gateway.assert_not_awaited()
+
+
 @pytest.mark.parametrize('captura_confirmada', [True, False])
 def test_stripe_valida_e_reserva_a_compra_antes_da_captura(db, checkout_stripe, monkeypatch, captura_confirmada):
     cfg, checkout = checkout_stripe

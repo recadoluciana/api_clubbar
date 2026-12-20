@@ -317,11 +317,17 @@ def _validar_captura(dados, checkout):
         raise HTTPException(409, 'Esta autorização não foi feita com o Apple Pay.')
 
 
-def _validar_autorizacao(db, cfg, checkout, carrinho, intent, conta_pronta):
+def _reservar_venda(db, cfg, checkout, carrinho, intent, conta_pronta, *, capturado=False):
     _validar_captura(intent, checkout)
+    if capturado:
+        charge = intent.get('latest_charge') or {}
+        if (charge.get('captured') is not True or charge.get('amount_refunded') != 0
+                or charge.get('refunded') or charge.get('disputed')):
+            raise HTTPException(409, 'A captura da Stripe requer conciliação manual.')
+    campo_valor = 'amount_received' if capturado else 'amount_capturable'
     if (not carrinho or carrinho.sitcarrinho != 'ABERTO' or carrinho.cliente_id != checkout.cliente_id
-            or carrinho.loja_id != checkout.loja_id or checkout.expira_em < _agora()
-            or intent.get('amount_capturable') != _centavos(checkout.valor)):
+            or carrinho.loja_id != checkout.loja_id or (not capturado and checkout.expira_em < _agora())
+            or intent.get(campo_valor) != _centavos(checkout.valor)):
         raise HTTPException(409, 'A tentativa expirou ou o carrinho foi alterado.')
     stripe.garantir_sem_captura_stripe(db, checkout.carrinho_id)
     _verificar_pagamentos_pendentes(db, checkout.carrinho_id)
@@ -332,7 +338,7 @@ def _validar_autorizacao(db, cfg, checkout, carrinho, intent, conta_pronta):
     carrinho_id, total, itens_hash, itens = _resumo(db, loja, checkout.cliente_id)
     if (carrinho_id, total - checkout.vrcashbackusado, itens_hash) != (checkout.carrinho_id, checkout.valor, checkout.itens_hash):
         raise HTTPException(409, 'O carrinho mudou. Volte ao Clubbar para revisar a compra.')
-    if not conta_pronta:
+    if not capturado and not conta_pronta:
         raise HTTPException(409, 'A Stripe ainda precisa liberar esta conta.')
     _validar_entrega(db, loja, json.loads(checkout.dadosentrega) if checkout.dadosentrega else None)
     # Toda a compra é validada e reservada antes da captura. Se uma regra da
@@ -348,7 +354,7 @@ def _enviar_confirmacao_stripe(venda_id):
         _enviar_confirmacao_produtos_sem_bloquear(db, venda_id)
 
 
-async def _processar(db, cfg, checkout):
+async def _processar(db, cfg, checkout, *, somente_capturado=False):
     from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
 
     if checkout.status == 'PAGO':
@@ -356,6 +362,8 @@ async def _processar(db, cfg, checkout):
     if not checkout.intent_id:
         return {'status': 'PENDENTE'}
     intent = await _consultar_intent(cfg, checkout)
+    if somente_capturado and intent['status'] != 'succeeded':
+        return {'status': 'PENDENTE'}
     conta_pronta = False
     if checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
         conta_pronta = stripe.conta_pronta(await stripe.conta_stripe(cfg, checkout.conta))
@@ -373,9 +381,12 @@ async def _processar(db, cfg, checkout):
     if intent['status'] not in {'requires_capture', 'succeeded'}:
         return {'status': 'PENDENTE'}
     mensagem_cancelamento = None
-    if checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
+    if checkout.status == 'ABERTO' and intent['status'] == 'succeeded':
+        _reservar_venda(db, cfg, checkout, carrinho, intent, conta_pronta, capturado=True)
+        checkout.status = 'CAPTURANDO'
+    elif checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
         try:
-            _validar_autorizacao(db, cfg, checkout, carrinho, intent, conta_pronta)
+            _reservar_venda(db, cfg, checkout, carrinho, intent, conta_pronta)
         except HTTPException as exc:
             if exc.status_code >= 500:
                 raise
