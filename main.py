@@ -1604,6 +1604,12 @@ def garantir_campos_atracao() -> None:
 def criar_tabelas_stripe_connect():
     LojaStripe.__table__.create(bind=engine, checkfirst=True)
     CheckoutStripe.__table__.create(bind=engine, checkfirst=True)
+    with engine.begin() as conexao:
+        colunas = {coluna['name'] for coluna in inspect(conexao).get_columns('checkout_stripe')}
+        if 'vrcashbackusado' not in colunas:
+            conexao.execute(text('ALTER TABLE checkout_stripe ADD COLUMN vrcashbackusado DECIMAL(10,2) NOT NULL DEFAULT 0'))
+        if 'dadosentrega' not in colunas:
+            conexao.execute(text('ALTER TABLE checkout_stripe ADD COLUMN dadosentrega TEXT NULL'))
 
 
 _startup_handlers_originais = list(app.router.on_startup)

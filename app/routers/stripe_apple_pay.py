@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jose import JWTError, jwt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.cliente_auth import exigir_cliente_autenticado
@@ -24,8 +24,9 @@ from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.stripe_connect import CheckoutStripe, LojaStripe
 from app.routers.stripe_connect import HEADERS
-from app.services import stripe_connect as stripe
+from app.services import stripe_connect as stripe, stripe_venda
 from app.services.carrinho_service import get_carrinho
+from app.services.localidade_entrega_service import resolver_localidade_entrega
 from app.services.validade_evento_produto import validar_itens_evento_para_compra
 
 
@@ -35,10 +36,25 @@ EMISSOR = 'clubbar-stripe-apple-pay'
 SITUACOES_PENDENTES = ('CREATING', 'CREATING_PIX', 'ACTIVE', 'PENDING', 'IN_PROCESS', 'APPROVED', 'CONFIRMED', 'RECEIVED')
 
 
+class EnderecoEntregaIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    cep: str = Field(pattern=r'^\d{5}-?\d{3}$')
+    endereco: str = Field(min_length=2, max_length=255)
+    numero: str = Field(min_length=1, max_length=20)
+    complemento: str | None = Field(default=None, max_length=120)
+    bairro: str = Field(min_length=1, max_length=120)
+    cidade: str = Field(min_length=2, max_length=120)
+    uf: str = Field(min_length=2, max_length=2)
+    observacao: str | None = Field(default=None, max_length=255)
+
+
 class IniciarIn(BaseModel):
     loja_id: int
     cliente_id: int
     valor_total_confirmado: Decimal = Field(gt=0, decimal_places=2, max_digits=10)
+    valor_cashback: Decimal = Field(default=Decimal('0'), ge=0, decimal_places=2, max_digits=10)
+    entrega: EnderecoEntregaIn | None = None
 
 
 def _agora():
@@ -92,13 +108,22 @@ def _resumo(db, loja, cliente_id):
     itens, total = _recalcular_itens_carrinho(db, carrinho.get('itens') or [], loja.loja_id, loja.organizacao_id)
     if not itens or total <= 0:
         raise HTTPException(409, 'Carrinho indisponível.')
-    if any(any(item.get(campo) for campo in ('campanha_id', 'grupoitem_id', 'beneficio_resgate_id')) for item in itens):
-        raise HTTPException(409, 'Escolha um dos outros meios de pagamento para esta promoção.')
     validar_itens_evento_para_compra(db, itens)
     campos = ('itcarrinho_id', 'produto_id', 'cardapioitem_id', 'qtitcarrinho', 'vrprecoprod', 'dsobsitcar', 'obs')
+    campos_beneficio = ('campanha_id', 'grupoitem_id', 'beneficio_resgate_id', 'produto_brinde_id')
+    if any(any(item.get(campo) is not None for campo in campos_beneficio) for item in itens):
+        campos += (*campos_beneficio, 'qtitenspacote', 'vrpacote')
     snapshot = sorted(tuple(str(item.get(campo) or '') for campo in campos) for item in carrinho['itens'])
     itens_hash = hashlib.sha256(json.dumps(snapshot).encode('utf-8')).hexdigest()
-    return carrinho['carrinho_id'], Decimal(str(total)), itens_hash
+    return carrinho['carrinho_id'], Decimal(str(total)), itens_hash, itens
+
+
+def _validar_entrega(db, loja, endereco):
+    if not endereco:
+        return
+    if loja.permiteentrega != 'S':
+        raise HTTPException(400, 'Este estabelecimento não aceita delivery.')
+    resolver_localidade_entrega(db, cidade_informada=endereco['cidade'], uf_informada=endereco['uf'], loja=loja)
 
 
 def _ticket(cfg, checkout):
@@ -121,7 +146,8 @@ def _checkout_por_ticket(db, cfg, request):
     return checkout
 
 
-@router.post('/iniciar')
+@router.post('/iniciar', include_in_schema=False)
+@router.post('/iniciar-compra')
 async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     cfg = _configurar()
@@ -140,20 +166,24 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
         raise HTTPException(409, 'Apple Pay via Stripe indisponível para este estabelecimento.')
     # Encerra as leituras de prontidão antes de bloquear o carrinho.
     db.commit()
-    carrinho_id, total, snapshot = _resumo(db, loja, payload.cliente_id)
+    carrinho_id, total, snapshot, _ = _resumo(db, loja, payload.cliente_id)
     stripe.garantir_sem_captura_stripe(db, carrinho_id)
     _verificar_pagamentos_pendentes(db, carrinho_id)
-    if total != payload.valor_total_confirmado:
+    endereco = payload.entrega.model_dump() if payload.entrega else None
+    _validar_entrega(db, loja, endereco)
+    valor_cobrado = total - payload.valor_cashback
+    if valor_cobrado <= 0 or valor_cobrado != payload.valor_total_confirmado:
         raise HTTPException(409, 'O total da compra mudou. Revise o carrinho antes de pagar.')
     percentual = Decimal(str(loja.vrtaxaprod or 0))
-    taxa = stripe.comissao(total, percentual)
-    if taxa >= total:
+    taxa = stripe.comissao(valor_cobrado, percentual)
+    if taxa >= valor_cobrado:
         raise HTTPException(422, 'A comissão da loja precisa ser menor que o total da compra.')
     checkout = CheckoutStripe(
         referencia=uuid4().hex, carrinho_id=carrinho_id, cliente_id=payload.cliente_id,
         loja_id=loja.loja_id, titularfinanceiro_id=conta.titularfinanceiro_id, conta=conta.conta,
         producao=cfg.producao, status='ABERTO', expira_em=_agora() + timedelta(minutes=20),
-        itens_hash=snapshot, valor=total, percentual=percentual, vrtaxaclubbar=taxa,
+        itens_hash=snapshot, valor=valor_cobrado, percentual=percentual, vrtaxaclubbar=taxa,
+        vrcashbackusado=payload.valor_cashback, dadosentrega=json.dumps(endereco) if endereco else None,
     )
     db.add(checkout)
     url = f'{cfg.origem}{PREFIXO}/checkout#{_ticket(cfg, checkout)}'
@@ -200,7 +230,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
     db.refresh(checkout, with_for_update=True)
     response.headers.update(HEADERS)
     resultado = {'voltar': cfg.destino_cliente}
-    if checkout.venda_id:
+    if checkout.status == 'PAGO':
         return {**resultado, 'status': 'PAGO'}
     if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
         raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
@@ -244,27 +274,35 @@ async def _validar_autorizacao(db, cfg, checkout, carrinho, intent):
     vinculo = _conta_loja(db, cfg, loja)
     if not vinculo or vinculo.conta != checkout.conta or vinculo.titularfinanceiro_id != checkout.titularfinanceiro_id:
         raise HTTPException(409, 'Os recebimentos da loja mudaram. Reabra o checkout.')
-    if _resumo(db, loja, checkout.cliente_id) != (checkout.carrinho_id, checkout.valor, checkout.itens_hash):
+    carrinho_id, total, itens_hash, itens = _resumo(db, loja, checkout.cliente_id)
+    if (carrinho_id, total - checkout.vrcashbackusado, itens_hash) != (checkout.carrinho_id, checkout.valor, checkout.itens_hash):
         raise HTTPException(409, 'O carrinho mudou. Volte ao Clubbar para revisar a compra.')
     if not stripe.conta_pronta(await stripe.conta_stripe(cfg, checkout.conta)):
         raise HTTPException(409, 'A Stripe ainda precisa liberar esta conta.')
+    _validar_entrega(db, loja, json.loads(checkout.dadosentrega) if checkout.dadosentrega else None)
+    # Toda a compra é validada e reservada antes da captura. Se uma regra da
+    # compra falhar, a transação interna não deixa fichas nem cashback pendentes.
+    with db.begin_nested():
+        stripe_venda.preparar_venda(db, checkout, loja, itens, total)
 
 
 async def _processar(db, cfg, checkout):
     from app.routers.pagamentos import _enviar_confirmacao_produtos_sem_bloquear
     from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
 
-    if checkout.venda_id:
+    if checkout.status == 'PAGO':
         return {'status': 'PAGO'}
     if not checkout.intent_id:
         return {'status': 'PENDENTE'}
     intent = await _consultar_intent(cfg, checkout)
     carrinho = _carrinho_travado(db, checkout.carrinho_id)
     db.refresh(checkout, with_for_update=True)
-    if checkout.venda_id:
+    if checkout.status == 'PAGO':
         return {'status': 'PAGO'}
     _dados_intent(intent, checkout)
     if intent['status'] == 'canceled':
+        if checkout.status == 'CAPTURANDO':
+            stripe_venda.cancelar_venda(db, checkout)
         checkout.status = 'CANCELADO'
         db.commit()
         return {'status': 'CANCELADO'}
@@ -282,7 +320,7 @@ async def _processar(db, cfg, checkout):
                 raise HTTPException(502, 'A Stripe ainda não confirmou o cancelamento.') from exc
             checkout.status = 'CANCELADO'
             db.commit()
-            return {'status': 'CANCELADO'}
+            return {'status': 'CANCELADO', 'mensagem': str(exc.detail)}
         checkout.status = 'CAPTURANDO'
         # Uma resposta perdida na captura não libera o carrinho para uma segunda cobrança.
         db.commit()
@@ -305,14 +343,18 @@ async def _processar(db, cfg, checkout):
         raise HTTPException(409, 'Valor recebido divergente do checkout.')
     _carrinho_travado(db, checkout.carrinho_id)
     db.refresh(checkout, with_for_update=True)
-    if checkout.venda_id:
+    if checkout.status == 'PAGO':
         return {'status': 'PAGO'}
-    resultado = await criar_venda_paga_por_carrinho_gateway(
-        db, carrinho_id=checkout.carrinho_id, gateway='STRIPE', metodo_pagamento='APPLE_PAY',
-        pagamento={'id': checkout.intent_id, 'value': checkout.valor, 'externalReference': checkout.referencia},
-        checkout_origem=checkout,
-    )
-    checkout.venda_id = resultado['venda_id']
+    if checkout.venda_id is not None:
+        stripe_venda.confirmar_venda(db, checkout)
+    else:
+        # Retoma capturas que já estavam em andamento antes do registro prévio da venda.
+        resultado = await criar_venda_paga_por_carrinho_gateway(
+            db, carrinho_id=checkout.carrinho_id, gateway='STRIPE', metodo_pagamento='APPLE_PAY',
+            pagamento={'id': checkout.intent_id, 'value': checkout.valor, 'externalReference': checkout.referencia},
+            checkout_origem=checkout,
+        )
+        checkout.venda_id = resultado['venda_id']
     checkout.status = 'PAGO'
     db.commit()
     _enviar_confirmacao_produtos_sem_bloquear(db, checkout.venda_id)

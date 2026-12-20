@@ -11,6 +11,7 @@ from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.itvenda import ItVenda
 from app.models.produto import Produto
+from app.models.stripe_connect import CheckoutStripe
 from app.models.cardapio import CardapioItem
 from app.models.venda import Venda
 from app.services.rateio_reembolso import mensagem_saldo_insuficiente
@@ -260,17 +261,21 @@ def devolver_cashback_usado_produto(
 
 
 def _chave_checkout(checkout):
+    if isinstance(checkout, CheckoutStripe):
+        if checkout.venda_id is None:
+            raise ValueError('A reserva Stripe precisa estar vinculada à venda.')
+        return CashbackMovimento.venda_uso_id, checkout.venda_id
     if isinstance(checkout, CheckoutMercadoPago):
         return CashbackMovimento.checkout_mercadopago_id, checkout.checkout_mercadopago_id
     return CashbackMovimento.checkout_asaas_id, checkout.checkout_asaas_id
 
 
 def vincular_uso_ao_checkout(db: Session, debitos: list[CashbackMovimento], checkout) -> None:
+    if not debitos:
+        return
+    coluna, identificador = _chave_checkout(checkout)
     for debito in debitos:
-        if isinstance(checkout, CheckoutMercadoPago):
-            debito.checkout_mercadopago_id = checkout.checkout_mercadopago_id
-        else:
-            debito.checkout_asaas_id = checkout.checkout_asaas_id
+        setattr(debito, coluna.key, identificador)
 
 
 def cancelar_uso_pendente(db: Session, checkout) -> None:
