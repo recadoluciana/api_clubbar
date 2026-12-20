@@ -831,6 +831,7 @@ async def consultar_provedor_pagamento_loja(
         ),
         'stripe_apple_pay_piloto': not apple_pay_stripe and await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
         'stripe_apple_pay': apple_pay_stripe,
+        'stripe_apple_pay_embutido': apple_pay_stripe and stripe_apple_pay.embutido_habilitado(loja_id),
     }
 
 

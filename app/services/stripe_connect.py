@@ -129,8 +129,8 @@ def conta_pronta(dados):
     )
 
 
-def dominio_pronto(dados, cfg):
-    return bool(dados.get('domain_name') == cfg.dominio and dados.get('enabled')
+def dominio_pronto(dados, cfg, *, nome=None):
+    return bool(dados.get('domain_name') == (nome or cfg.dominio) and dados.get('enabled')
                 and dados.get('livemode') is cfg.producao
                 and (dados.get('apple_pay') or {}).get('status') == 'active')
 

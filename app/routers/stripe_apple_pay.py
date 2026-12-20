@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -35,6 +35,7 @@ from app.services.validade_evento_produto import validar_itens_evento_para_compr
 PREFIXO = '/pagamentos/apple-pay/stripe'
 router = APIRouter(prefix=PREFIXO, tags=['Apple Pay via Stripe'])
 EMISSOR = 'clubbar-stripe-apple-pay'
+LOJA_FORRO_DO_X = 2
 SITUACOES_PENDENTES = ('CREATING', 'CREATING_PIX', 'ACTIVE', 'PENDING', 'IN_PROCESS', 'APPROVED', 'CONFIRMED', 'RECEIVED')
 
 
@@ -57,6 +58,7 @@ class IniciarIn(BaseModel):
     valor_total_confirmado: Decimal = Field(gt=0, decimal_places=2, max_digits=10)
     valor_cashback: Decimal = Field(default=Decimal('0'), ge=0, decimal_places=2, max_digits=10)
     entrega: EnderecoEntregaIn | None = None
+    embutido: bool = False
 
 
 def _agora():
@@ -89,6 +91,10 @@ def disponivel(db, loja, usuario):
                 and loja and cfg and cfg.pagamentos
                 and stripe.loja_no_escopo(loja.loja_id) and stripe.cliente_no_escopo(cliente_id)
                 and _conta_loja(db, cfg, loja))
+
+
+def embutido_habilitado(loja_id):
+    return loja_id == LOJA_FORRO_DO_X
 
 
 def _carrinho_travado(db, referencia):
@@ -155,6 +161,8 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
     cfg = _configurar()
     if not stripe.loja_no_escopo(payload.loja_id) or not stripe.cliente_no_escopo(payload.cliente_id):
         raise HTTPException(404, 'Apple Pay via Stripe indisponível para esta compra.')
+    if payload.embutido and not embutido_habilitado(payload.loja_id):
+        raise HTTPException(404, 'Apple Pay embutido indisponível para esta loja.')
     loja = db.get(Loja, payload.loja_id)
     conta = _conta_loja(db, cfg, loja)
     if not conta:
@@ -162,6 +170,12 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
     try:
         dados = await stripe.conta_stripe(cfg, conta.conta)
         dominio = await stripe.api(cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta)
+        if payload.embutido:
+            nome = urlsplit(cfg.destino_cliente).hostname
+            dominios = await stripe.api(cfg, 'GET', '/v1/payment_method_domains', conta=conta.conta,
+                                        params={'domain_name': nome, 'limit': 10})
+            if not any(stripe.dominio_pronto(d, cfg, nome=nome) for d in dominios['data']):
+                raise HTTPException(409, 'Apple Pay indisponível neste domínio.')
     except (httpx.HTTPError, ValueError) as exc:
         raise stripe.erro_stripe() from exc
     if not stripe.conta_pronta(dados) or not stripe.dominio_pronto(dominio, cfg):
@@ -188,27 +202,33 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
         vrcashbackusado=payload.valor_cashback, dadosentrega=json.dumps(endereco) if endereco else None,
     )
     db.add(checkout)
-    url = f'{cfg.origem}{PREFIXO}/checkout#{_ticket(cfg, checkout)}'
+    consulta = '?embutido=true' if payload.embutido else ''
+    url = f'{cfg.origem}{PREFIXO}/checkout{consulta}#{_ticket(cfg, checkout)}'
     db.commit()
     response.headers.update(HEADERS)
     return {'url': url}
 
 
 @router.get('/checkout', include_in_schema=False)
-def pagina_checkout():
+def pagina_checkout(embutido: bool = False):
     nonce = secrets.token_urlsafe(18)
     pagina = Path(__file__).with_name('stripe_apple_pay.html').read_text(encoding='utf-8')
-    return HTMLResponse(pagina.replace('NONCE_DO_SCRIPT', nonce), headers={**HEADERS, 'Content-Security-Policy':
+    origem = _configurar().destino_cliente if embutido else None
+    origem_json = json.dumps(origem).replace('<', r'\u003c')
+    conteudo = pagina.replace('NONCE_DO_SCRIPT', nonce).replace('ORIGEM_CHECKOUT_EMBUTIDO_JSON', origem_json)
+    ancestrais = origem or "'none'"
+    return HTMLResponse(conteudo, headers={**HEADERS, 'Content-Security-Policy':
         f"default-src 'none'; script-src 'nonce-{nonce}' https://js.stripe.com https://*.js.stripe.com; "
         "style-src 'unsafe-inline'; frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; "
         "connect-src 'self' https://api.stripe.com https://*.stripe.com; img-src https://*.stripe.com data:; "
-        "frame-ancestors 'none'; form-action 'none'; base-uri 'none'"})
+        f"frame-ancestors {ancestrais}; form-action 'none'; base-uri 'none'"})
 
 
 @router.get('/retorno', include_in_schema=False)
-def retorno(request: Request):
+def retorno(request: Request, embutido: bool = False):
     request.scope['query_string'] = b''
-    return RedirectResponse(f'{PREFIXO}/checkout', status_code=303, headers=HEADERS)
+    consulta = '?embutido=true' if embutido else ''
+    return RedirectResponse(f'{PREFIXO}/checkout{consulta}', status_code=303, headers=HEADERS)
 
 
 async def _consultar_intent(cfg, checkout):

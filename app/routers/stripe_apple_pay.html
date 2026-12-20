@@ -13,6 +13,10 @@
     a, button { display: inline-block; padding: 8px 0; color: #5b4100; }
     button { border: 0; background: none; font: inherit; text-decoration: underline; cursor: pointer; }
     [hidden] { display: none; }
+    body.embutido { background: transparent; font-size: 14px; }
+    .embutido main { max-width: none; margin: 0; padding: 0; background: transparent; }
+    .embutido h1, .embutido #valor, .embutido #voltar { display: none; }
+    .embutido #status, .embutido #apple-pay, .embutido p { margin: 0; }
   </style>
   <script src="https://js.stripe.com/v3/" defer></script>
 </head>
@@ -27,22 +31,40 @@
   </main>
   <script nonce="NONCE_DO_SCRIPT">
     const fragmento = location.hash.slice(1);
-    const chaveSessao = 'clubbar-apple-pay-stripe';
-    const chaveRetorno = 'clubbar-apple-pay-stripe-retorno';
+    const origemPai = ORIGEM_CHECKOUT_EMBUTIDO_JSON;
+    const embutido = !!origemPai && window.parent !== window;
+    const chaveSessao = embutido ? 'clubbar-apple-pay-embutido' : 'clubbar-apple-pay-stripe';
+    const chaveRetorno = `${chaveSessao}-retorno`;
     const status = document.getElementById('status');
     const verificar = document.getElementById('verificar');
     const voltar = document.getElementById('voltar');
     const elementoApplePay = document.getElementById('apple-pay');
     let acompanhando = false;
     let encerrado = false;
-    if (fragmento) {
-      const retorno = new URLSearchParams(location.search).get('retorno');
-      history.replaceState(null, '', location.pathname);
-      sessionStorage.setItem(chaveSessao, fragmento);
-      sessionStorage.setItem(chaveRetorno, retorno === 'web' ? 'web' : '');
+    let ticket = fragmento;
+    let retornoWeb = false;
+    try {
+      if (fragmento) {
+        const retorno = new URLSearchParams(location.search).get('retorno');
+        sessionStorage.setItem(chaveSessao, fragmento);
+        sessionStorage.setItem(chaveRetorno, retorno === 'web' ? 'web' : '');
+        history.replaceState(null, '', embutido ? `${location.pathname}?embutido=true` : location.pathname);
+      }
+      ticket ||= sessionStorage.getItem(chaveSessao);
+      retornoWeb = sessionStorage.getItem(chaveRetorno) === 'web';
+    } catch (_) {
+      // O Safari pode bloquear o armazenamento de um documento embutido.
     }
-    const ticket = fragmento || sessionStorage.getItem(chaveSessao);
-    const retornoWeb = sessionStorage.getItem(chaveRetorno) === 'web';
+
+    function avisarCheckout(estado, dados = {}) {
+      if (embutido) window.parent.postMessage(JSON.stringify({tipo: 'clubbar-apple-pay', estado, ...dados}), origemPai);
+    }
+
+    if (embutido) {
+      document.body.classList.add('embutido');
+      const area = document.querySelector('main');
+      new ResizeObserver(() => avisarCheckout('altura', {altura: Math.ceil(area.getBoundingClientRect().height)})).observe(area);
+    }
 
     async function chamar(acao, {method = 'POST', signal} = {}) {
       const resposta = await fetch(acao, {method, signal, headers: {Authorization: `Bearer ${ticket}`}});
@@ -55,19 +77,25 @@
       if (encerrado) return true;
       if (dados?.status === 'PAGO') {
         status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
-        sessionStorage.removeItem(chaveSessao);
-        sessionStorage.removeItem(chaveRetorno);
-        if (retornoWeb && dados.url_sucesso) {
+        try {
+          sessionStorage.removeItem(chaveSessao);
+          sessionStorage.removeItem(chaveRetorno);
+        } catch (_) {}
+        if (embutido && dados.url_sucesso) {
+          avisarCheckout('pago', {url: dados.url_sucesso});
+        } else if (retornoWeb && dados.url_sucesso) {
           voltar.href = dados.url_sucesso;
           voltar.textContent = 'Ver minha compra';
           location.replace(dados.url_sucesso);
         }
       } else if (dados?.status === 'CANCELADO') {
         status.textContent = dados.mensagem || 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
+        avisarCheckout('cancelado');
       } else {
         return false;
       }
       encerrado = true;
+      status.hidden = false;
       elementoApplePay.hidden = true;
       verificar.hidden = true;
       return true;
@@ -88,7 +116,9 @@
     async function acompanhar(processar = false) {
       if (acompanhando || encerrado) return;
       acompanhando = true;
+      if (processar) avisarCheckout('processando');
       verificar.hidden = true;
+      status.hidden = false;
       status.textContent = processar ? 'Confirmando pagamento…' : 'Consultando pagamento…';
       if (processar) chamar('confirmar').then(mostrarResultado).catch(() => {});
       try {
@@ -108,6 +138,7 @@
     async function iniciar() {
       if (!ticket) {
         status.textContent = 'Abra o Apple Pay pelo checkout do Clubbar.';
+        avisarCheckout('indisponivel');
         return;
       }
       const config = await chamar('intent');
@@ -122,17 +153,21 @@
       }
       if (!config.client_secret || !window.ApplePaySession?.canMakePayments()) {
         status.textContent = 'Abra a compra em um dispositivo com Apple Pay configurado.';
+        avisarCheckout('indisponivel');
         return;
       }
       const stripe = Stripe(config.chave_publica, {stripeAccount: config.conta, locale: 'pt-BR'});
       const elements = stripe.elements({clientSecret: config.client_secret});
-      const express = elements.create('expressCheckout', {paymentMethods: {
+      const express = elements.create('expressCheckout', {...(embutido ? {buttonHeight: 52} : {}), paymentMethods: {
         applePay: 'auto', googlePay: 'never', link: 'never', paypal: 'never', amazonPay: 'never', klarna: 'never',
       }});
       express.on('ready', ({availablePaymentMethods}) => {
         status.textContent = availablePaymentMethods?.applePay
           ? 'Toque em Apple Pay para confirmar a compra.' : 'O Apple Pay está indisponível neste navegador.';
+        if (embutido && availablePaymentMethods?.applePay) status.hidden = true;
+        avisarCheckout(availablePaymentMethods?.applePay ? 'pronto' : 'indisponivel');
       });
+      express.on('loaderror', () => avisarCheckout('indisponivel'));
       let autorizando = false;
       express.on('confirm', async event => {
         if (autorizando || event.expressPaymentType !== 'apple_pay') {
@@ -140,17 +175,22 @@
           return;
         }
         autorizando = true;
+        avisarCheckout('processando');
         try {
           const envio = await elements.submit();
           if (envio.error) throw new Error();
+          const retorno = new URL('retorno', location.href);
+          if (embutido) retorno.searchParams.set('embutido', 'true');
           const resultado = await stripe.confirmPayment({elements, redirect: 'if_required',
-            confirmParams: {return_url: new URL('retorno', location.href).href}});
+            confirmParams: {return_url: retorno.href}});
           if (resultado.error) throw new Error();
         } catch (_) {
           event.paymentFailed();
+          status.hidden = false;
           status.textContent = 'A Stripe não confirmou a autorização. Verifique o pagamento antes de tentar novamente.';
           verificar.hidden = false;
           autorizando = false;
+          avisarCheckout('pronto');
           return;
         }
         express.unmount();
@@ -161,7 +201,10 @@
 
     verificar.addEventListener('click', () => acompanhar());
     window.addEventListener('DOMContentLoaded', () => {
-      iniciar().catch(erro => { status.textContent = erro.message; });
+      iniciar().catch(erro => {
+        status.textContent = erro.message;
+        avisarCheckout('indisponivel');
+      });
     });
   </script>
 </body>
