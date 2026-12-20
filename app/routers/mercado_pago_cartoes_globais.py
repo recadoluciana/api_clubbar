@@ -24,7 +24,12 @@ class CartaoIn(BaseModel):
     dados_cartao: DadosCartao | None = None
 
 
-async def contexto(loja_id, usuario, db):
+class CartaoPerfilOut(BaseModel):
+    id: str
+    final: str
+
+
+def _cliente_autenticado(usuario: dict, db: Session) -> Cliente:
     try:
         cliente_id = int(usuario['sub'])
     except (ValueError, TypeError, KeyError):
@@ -33,23 +38,59 @@ async def contexto(loja_id, usuario, db):
     cliente = db.query(Cliente).filter_by(cliente_id=cliente_id, sitcliente='ATIVO').first()
     if not cliente:
         raise HTTPException(403, 'Cliente indisponível.')
+    return cliente
+
+
+async def contexto(loja_id, usuario, db):
+    cliente = _cliente_autenticado(usuario, db)
     await obter_token_loja(db, loja_id)
     token, conta_id, public_key = await credencial_central()
     return cliente, token, conta_id, public_key
+
+
+async def _consultar_cartoes(vinculo, token: str) -> list[dict]:
+    if vinculo is None:
+        return []
+    resultado = await requisitar('GET', f'/v1/customers/{vinculo.customer_id}/cards', token)
+    if not isinstance(resultado, list):
+        raise HTTPException(502, 'Resposta inválida do Mercado Pago.')
+    return [resumir_cartao(item) for item in resultado if isinstance(item, dict) and item.get('id')]
+
+
+async def _vinculo_do_perfil(usuario: dict, db: Session) -> tuple[ClienteMercadoPagoGlobal, str] | None:
+    cliente = _cliente_autenticado(usuario, db)
+    vinculos = db.query(ClienteMercadoPagoGlobal).filter_by(cliente_id=cliente.cliente_id).all()
+    if not vinculos:
+        return None
+    token, conta_id, _ = await credencial_central()
+    vinculo = next((vinculo for vinculo in vinculos if vinculo.conta_mp_id == conta_id), None)
+    return (vinculo, token) if vinculo is not None else None
+
+
+@router.get('/me', response_model=list[CartaoPerfilOut])
+async def listar_meus_cartoes(
+    usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    contexto_perfil = await _vinculo_do_perfil(usuario, db)
+    if contexto_perfil is None:
+        return []
+    vinculo, token = contexto_perfil
+    cartoes = await _consultar_cartoes(vinculo, token)
+    return [
+        CartaoPerfilOut(
+            id=cartao['id'],
+            final=cartao['final'] if re.fullmatch(r'[0-9]{4}', cartao['final']) else '',
+        )
+        for cartao in cartoes
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cartao['id'])
+    ]
 
 
 @router.get('/lojas/{loja_id}')
 async def listar(loja_id: int, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     cliente, token, conta_id, public_key = await contexto(loja_id, usuario, db)
     vinculo = buscar(db, cliente.cliente_id, conta_id)
-    cards = []
-    if vinculo:
-        resultado = await requisitar('GET', f'/v1/customers/{vinculo.customer_id}/cards', token)
-        if not isinstance(resultado, list):
-            raise HTTPException(502, 'Resposta inválida do Mercado Pago.')
-        for item in resultado:
-            if isinstance(item, dict) and item.get('id'):
-                cards.append(resumir_cartao(item))
+    cards = await _consultar_cartoes(vinculo, token)
     return {'customer_id': vinculo.customer_id if vinculo else None, 'cards': cards, 'public_key': public_key}
 
 
@@ -103,10 +144,32 @@ async def salvar(loja_id: int, payload: CartaoIn, usuario: dict = Depends(get_us
 async def excluir(loja_id: int, cartao_id: str, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     cliente, token, conta_id, _ = await contexto(loja_id, usuario, db)
     vinculo = buscar(db, cliente.cliente_id, conta_id)
+    await _excluir_cartao(vinculo, token, cartao_id, db)
+
+
+@router.delete('/me/{cartao_id}', status_code=204)
+async def excluir_meu_cartao(
+    cartao_id: str, usuario: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    contexto_perfil = await _vinculo_do_perfil(usuario, db)
+    if contexto_perfil is None:
+        raise HTTPException(404, 'Cartão não encontrado.')
+    vinculo, token = contexto_perfil
+    await _excluir_cartao(vinculo, token, cartao_id, db, ignorar_nao_encontrado=True)
+
+
+async def _excluir_cartao(
+    vinculo, token: str, cartao_id: str, db: Session, *, ignorar_nao_encontrado: bool = False,
+):
     if not vinculo or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', cartao_id):
         raise HTTPException(404, 'Cartão não encontrado.')
-    await requisitar('DELETE', f'/v1/customers/{vinculo.customer_id}/cards/{cartao_id}', token)
-    registro = db.get(MercadoPagoDadosCartao, (cliente.cliente_id, conta_id, vinculo.customer_id, cartao_id))
+    await requisitar(
+        'DELETE', f'/v1/customers/{vinculo.customer_id}/cards/{cartao_id}', token,
+        ignorar_nao_encontrado=ignorar_nao_encontrado,
+    )
+    registro = db.get(
+        MercadoPagoDadosCartao, (vinculo.cliente_id, vinculo.conta_mp_id, vinculo.customer_id, cartao_id),
+    )
     if registro is not None:
         db.delete(registro)
         db.commit()

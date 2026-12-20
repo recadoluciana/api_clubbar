@@ -40,10 +40,12 @@ async def contexto(loja_id: int, usuario: dict, db: Session):
     return cliente, token, conta
 
 
-async def requisitar(method: str, path: str, token: str, **kwargs):
+async def requisitar(method: str, path: str, token: str, *, ignorar_nao_encontrado: bool = False, **kwargs):
     async with httpx.AsyncClient(timeout=25) as client:
         response = await client.request(method, MERCADO_PAGO_API_BASE_URL + path,
                                         headers={'Authorization': f'Bearer {token}'}, **kwargs)
+    if ignorar_nao_encontrado and response.status_code == 404:
+        return None
     if response.is_error:
         raise HTTPException(502, 'Não foi possível processar o cartão no Mercado Pago.')
     return response.json() if response.content else None
