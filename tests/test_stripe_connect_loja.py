@@ -16,6 +16,65 @@ from app.routers import stripe_apple_pay, stripe_connect as onboarding
 from app.services import stripe_connect, venda_gateway_service
 
 
+def test_checkout_embutido_permite_apenas_o_client_configurado(monkeypatch):
+    cfg = SimpleNamespace(destino_cliente='https://app.exemplo.com')
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    cliente = TestClient(app)
+    prefixo = stripe_apple_pay.PREFIXO
+
+    pagina = cliente.get(f'{prefixo}/checkout')
+    assert "frame-ancestors 'none'" in pagina.headers['content-security-policy']
+    assert 'const origemPai = null;' in pagina.text
+    pagina = cliente.get(f'{prefixo}/checkout?embutido=true')
+    assert 'frame-ancestors https://app.exemplo.com;' in pagina.headers['content-security-policy']
+    assert 'const origemPai = "https://app.exemplo.com";' in pagina.text
+    retorno = cliente.get(f'{prefixo}/retorno?embutido=true', follow_redirects=False)
+    assert retorno.headers['location'] == f'{prefixo}/checkout?embutido=true'
+
+
+@pytest.mark.parametrize('dominio_ativo', [True, False])
+def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ativo):
+    cfg = SimpleNamespace(origem='https://api.exemplo.com', destino_cliente='https://app.exemplo.com',
+                          dominio='api.exemplo.com', segredo='exemplo' * 6, producao=True)
+    loja = SimpleNamespace(loja_id=2, vrtaxaprod=Decimal('2'))
+    conta = SimpleNamespace(conta='acct_exemplo', dominio_id='pmd_api', titularfinanceiro_id=12)
+    db = Mock()
+    db.get.return_value = loja
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_conta_loja', lambda *args: conta)
+    monkeypatch.setattr(stripe_apple_pay, '_resumo', lambda *args: (12, Decimal('10'), 'itens', []))
+    monkeypatch.setattr(stripe_apple_pay, '_verificar_pagamentos_pendentes', Mock())
+    monkeypatch.setattr(stripe_connect, 'garantir_sem_captura_stripe', Mock())
+    monkeypatch.setattr(stripe_connect, 'conta_stripe', AsyncMock())
+    monkeypatch.setattr(stripe_connect, 'conta_pronta', lambda _: True)
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '')
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '')
+    dominio = {'enabled': True, 'livemode': True, 'apple_pay': {'status': 'active'}}
+    chamadas = AsyncMock(side_effect=[{'domain_name': cfg.dominio, **dominio}, {
+        'data': [{'domain_name': 'app.exemplo.com', **dominio}] if dominio_ativo else [],
+    }])
+    monkeypatch.setattr(stripe_connect, 'api', chamadas)
+    payload = stripe_apple_pay.IniciarIn(loja_id=2, cliente_id=9, valor_total_confirmado=10, embutido=True)
+    usuario = {'role': 'cliente', 'sub': '9'}
+
+    if dominio_ativo:
+        dados = asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, usuario))
+        assert dados['url'].startswith('https://api.exemplo.com/pagamentos/apple-pay/stripe/checkout?embutido=true#')
+        db.add.assert_called_once()
+    else:
+        with pytest.raises(HTTPException) as erro:
+            asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, usuario))
+        assert erro.value.status_code == 409
+        db.add.assert_not_called()
+    assert [c.args[1] for c in chamadas.await_args_list] == ['GET', 'GET']
+    assert chamadas.await_args.kwargs['params']['domain_name'] == 'app.exemplo.com'
+    with pytest.raises(HTTPException) as erro:
+        asyncio.run(stripe_apple_pay.iniciar(payload.model_copy(update={'loja_id': 4}), Response(), db, usuario))
+    assert erro.value.status_code == 404
+
+
 @pytest.mark.parametrize(('percentual', 'centavos'), [('2', 20), ('3.75', 38), ('0', 0)])
 def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centavos):
     cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com', producao=False)
