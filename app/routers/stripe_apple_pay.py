@@ -206,7 +206,10 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
     url = f'{cfg.origem}{PREFIXO}/checkout{consulta}#{_ticket(cfg, checkout)}'
     db.commit()
     response.headers.update(HEADERS)
-    return {'url': url}
+    resultado = {'url': url}
+    if payload.embutido:
+        resultado['referencia'] = checkout.referencia
+    return resultado
 
 
 @router.get('/checkout', include_in_schema=False)
@@ -415,6 +418,25 @@ def consultar_situacao(request: Request, response: Response, db: Session = Depen
     return _situacao_checkout(cfg, checkout)
 
 
+def _checkout_do_cliente(db, cfg, referencia, usuario):
+    checkout = db.get(CheckoutStripe, referencia)
+    if not checkout or checkout.producao != cfg.producao:
+        raise HTTPException(404, 'Tentativa de pagamento indisponível.')
+    exigir_cliente_autenticado(usuario, checkout.cliente_id)
+    return checkout
+
+
+@router.get('/situacao-cliente', include_in_schema=False)
+def consultar_situacao_cliente(
+    response: Response, referencia: str = Query(pattern=r'^[a-f0-9]{32}$'),
+    db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado),
+):
+    cfg = _configurar()
+    checkout = _checkout_do_cliente(db, cfg, referencia, usuario)
+    response.headers.update(HEADERS)
+    return _situacao_checkout(cfg, checkout)
+
+
 @router.get('/retorno-cliente', include_in_schema=False)
 def consultar_retorno_cliente(
     response: Response, referencia: str = Query(pattern=r'^[a-f0-9]{32}$'),
@@ -422,11 +444,7 @@ def consultar_retorno_cliente(
 ):
     from app.routers.pagamentos import _valor_cashback_gerado
 
-    cfg = _configurar()
-    checkout = db.get(CheckoutStripe, referencia)
-    if not checkout or checkout.producao != cfg.producao:
-        raise HTTPException(404, 'Tentativa de pagamento indisponível.')
-    exigir_cliente_autenticado(usuario, checkout.cliente_id)
+    checkout = _checkout_do_cliente(db, _configurar(), referencia, usuario)
     if checkout.status != 'PAGO' or not checkout.venda_id:
         raise HTTPException(409, 'O pagamento ainda não está disponível na Carteira.')
     venda = db.get(Venda, checkout.venda_id)

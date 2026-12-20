@@ -63,6 +63,7 @@ def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ati
         dados = asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, usuario))
         assert dados['url'].startswith('https://api.exemplo.com/pagamentos/apple-pay/stripe/checkout?embutido=true#')
         db.add.assert_called_once()
+        assert dados['referencia'] == db.add.call_args.args[0].referencia
     else:
         with pytest.raises(HTTPException) as erro:
             asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, usuario))
@@ -252,6 +253,42 @@ def test_retorno_do_client_exige_a_venda_paga_na_conta_do_comprador(monkeypatch)
     assert resposta.json() == {'status': 'PAGO', 'loja_id': 2, 'cashback_gerado': 0.75}
     checkout.producao = True
     assert cliente.get(rota, params={'referencia': referencia}).status_code == 404
+    gateway.assert_not_awaited()
+    db.commit.assert_not_called()
+
+
+def test_client_recupera_venda_confirmada_depois_que_o_iframe_fecha(monkeypatch):
+    referencia = 'cafe' * 8
+    cfg = SimpleNamespace(producao=True, destino_cliente='https://app.exemplo.com')
+    checkout = SimpleNamespace(referencia=referencia, producao=True, cliente_id=9, status='ABERTO', venda_id=None)
+    db = Mock()
+    db.get.return_value = checkout
+    processar = AsyncMock()
+    gateway = AsyncMock()
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_processar', processar)
+    monkeypatch.setattr(stripe_connect, 'api', gateway)
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    app.dependency_overrides[stripe_apple_pay.get_db] = lambda: db
+    rota = f'{stripe_apple_pay.PREFIXO}/situacao-cliente'
+    params = {'referencia': referencia}
+    cliente = TestClient(app)
+
+    assert cliente.get(rota, params=params).status_code == 403
+    usuario = {'role': 'cliente', 'sub': '42'}
+    app.dependency_overrides[stripe_apple_pay.get_usuario_logado] = lambda: usuario
+    assert cliente.get(rota, params=params).status_code == 403
+    usuario['sub'] = '9'
+    assert cliente.get(rota, params=params).json() == {'status': 'PENDENTE'}
+
+    checkout.venda_id = 277
+    checkout.status = 'PAGO'
+    resposta = cliente.get(rota, params=params)
+    assert resposta.json() == {'status': 'PAGO', 'url_sucesso':
+        f'https://app.exemplo.com/?pagamento=stripe_apple_pay&referencia={referencia}'}
+    assert resposta.headers['cache-control'] == 'no-store'
+    processar.assert_not_awaited()
     gateway.assert_not_awaited()
     db.commit.assert_not_called()
 
