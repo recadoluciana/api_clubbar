@@ -26,8 +26,14 @@ def registrar_diagnostico_apple_pay(
     )
 
 
-def registrar_detalhe_apple_pay_422(*, checkout_id: int, resposta: dict) -> None:
-    """Registra motivos e campos conhecidos sem gravar textos ou valores do provedor."""
+def registrar_detalhe_apple_pay_422(
+    *, checkout_id: int, resposta: dict, payment_method_id: str | None, request_id: str | None,
+) -> None:
+    """Relaciona a falha de Apple Pay com o registro do provedor sem expor o conteúdo."""
+    bandeira = payment_method_id if payment_method_id in {"visa", "master"} else "desconhecida"
+    id_requisicao = request_id if request_id and re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id,
+    ) else "indisponivel"
     detalhes = " ".join(
         str(resposta.get(chave) or "")[:4000]
         for chave in (
@@ -47,8 +53,8 @@ def registrar_detalhe_apple_pay_422(*, checkout_id: int, resposta: dict) -> None
         detalhes,
     )))
     logger_cartao.warning(
-        "MP_APPLE_PAY_422 checkout_id=%s motivos=%s campos=%s",
-        checkout_id, motivos, campos,
+        "MP_APPLE_PAY_422 checkout_id=%s bandeira=%s request_id=%s motivos=%s campos=%s",
+        checkout_id, bandeira, id_requisicao, motivos, campos,
     )
 
 

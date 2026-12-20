@@ -567,7 +567,10 @@ def test_recusa_sem_identificador_e_definitiva(db, piloto):
     piloto.venda.assert_not_awaited()
 
 
-def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog):
+@pytest.mark.parametrize("metodo, bandeira", [("visa", "visa"), ("dado-inesperado", "desconhecida")])
+def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog, metodo, bandeira):
+    piloto.payload.payment_method_id = metodo
+    request_id = "ea28afa8-4071-453a-95f6-c14fc12345f2"
     piloto.post.return_value = httpx.Response(422, json={
         "error": "unprocessable_content",
         "details": [{
@@ -575,7 +578,7 @@ def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog)
             "field": "transactions.payments[0].payment_method.token",
             "message": "token-ficticio teste@example.com 12345678909",
         }],
-    })
+    }, headers={"x-request-id": request_id})
 
     assert piloto.pagar()["status"] == "REJECTED"
     checkout = db.query(CheckoutMercadoPago).one()
@@ -586,10 +589,13 @@ def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog)
     assert exc.value.status_code == 409
     piloto.post.assert_awaited_once()
     piloto.venda.assert_not_awaited()
-    assert "invalid_card_token" in caplog.text
-    assert "payment_method.token" in caplog.text
+    diagnostico = next(mensagem for mensagem in caplog.messages if "MP_APPLE_PAY_422" in mensagem)
+    assert f"bandeira={bandeira}" in diagnostico
+    assert f"request_id={request_id}" in diagnostico
+    assert "invalid_card_token" in diagnostico
+    assert "payment_method.token" in diagnostico
     assert not any(valor in caplog.text for valor in (
-        "token-ficticio", "teste@example.com", "12345678909",
+        "token-ficticio", "teste@example.com", "12345678909", "dado-inesperado",
     ))
 
 
