@@ -28,16 +28,21 @@
   <script nonce="NONCE_DO_SCRIPT">
     const fragmento = location.hash.slice(1);
     const chaveSessao = 'clubbar-apple-pay-stripe';
+    const chaveRetorno = 'clubbar-apple-pay-stripe-retorno';
     const status = document.getElementById('status');
     const verificar = document.getElementById('verificar');
+    const voltar = document.getElementById('voltar');
     const elementoApplePay = document.getElementById('apple-pay');
     let acompanhando = false;
     let encerrado = false;
     if (fragmento) {
+      const retorno = new URLSearchParams(location.search).get('retorno');
       history.replaceState(null, '', location.pathname);
       sessionStorage.setItem(chaveSessao, fragmento);
+      sessionStorage.setItem(chaveRetorno, retorno === 'web' ? 'web' : '');
     }
     const ticket = fragmento || sessionStorage.getItem(chaveSessao);
+    const retornoWeb = sessionStorage.getItem(chaveRetorno) === 'web';
 
     async function chamar(acao, {method = 'POST', signal} = {}) {
       const resposta = await fetch(acao, {method, signal, headers: {Authorization: `Bearer ${ticket}`}});
@@ -51,6 +56,12 @@
       if (dados?.status === 'PAGO') {
         status.textContent = 'Pagamento aprovado. Sua compra está na carteira do Clubbar.';
         sessionStorage.removeItem(chaveSessao);
+        sessionStorage.removeItem(chaveRetorno);
+        if (retornoWeb && dados.url_sucesso) {
+          voltar.href = dados.url_sucesso;
+          voltar.textContent = 'Ver minha compra';
+          location.replace(dados.url_sucesso);
+        }
       } else if (dados?.status === 'CANCELADO') {
         status.textContent = dados.mensagem || 'Pagamento cancelado. Volte ao Clubbar para escolher como pagar.';
       } else {
@@ -100,7 +111,7 @@
         return;
       }
       const config = await chamar('intent');
-      document.getElementById('voltar').href = config.voltar;
+      voltar.href = config.voltar;
       if (mostrarResultado(config)) return;
       const valor = document.getElementById('valor');
       valor.textContent = Number(config.valor).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
