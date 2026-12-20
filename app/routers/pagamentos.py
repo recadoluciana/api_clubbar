@@ -107,7 +107,7 @@ from app.services.campanha_doacao_service import (
     registrar_snapshot_doacao,
     validar_campanha_para_split,
 )
-from app.routers import mercado_pago_cartoes_teste
+from app.routers import mercado_pago_cartoes_teste, stripe_apple_pay
 from app.utils.datetime_utils import iso_utc
 
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
@@ -800,8 +800,6 @@ async def consultar_provedor_pagamento_loja(
     db: Session = Depends(get_db),
 ):
     """Informa ao Client qual checkout deve abrir, sem revelar credenciais."""
-    from app.routers.stripe_apple_pay import disponivel as stripe_disponivel
-
     loja = db.query(Loja).filter(Loja.loja_id == loja_id, Loja.sitloja == 'ATIVA').first()
     if not loja:
         raise HTTPException(404, 'Estabelecimento não encontrado ou indisponível.')
@@ -822,15 +820,17 @@ async def consultar_provedor_pagamento_loja(
     public_key = None
     if provedor == 'MERCADO_PAGO' and configuracao:
         public_key = MERCADO_PAGO_PUBLIC_KEY or None
+    apple_pay_stripe = stripe_apple_pay.disponivel(db, loja, usuario)
     return {
         'provedor_pagamento': provedor,
         'mercado_pago_pronto': mercado_pago_pronto,
         'mercado_pago_public_key': public_key,
         'apple_pay_produtos': bool(
-            mercado_pago_pronto and public_key and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
+            not apple_pay_stripe and mercado_pago_pronto and public_key
+            and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
-        'stripe_apple_pay_piloto': await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
-        'stripe_apple_pay': stripe_disponivel(db, loja, usuario),
+        'stripe_apple_pay_piloto': not apple_pay_stripe and await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
+        'stripe_apple_pay': apple_pay_stripe,
     }
 
 
@@ -841,6 +841,8 @@ def iniciar_stripe_apple_pay_piloto(
     usuario: dict = Depends(get_usuario_logado),
     db: Session = Depends(get_db),
 ):
+    if stripe_apple_pay.disponivel(db, db.get(Loja, loja_id), usuario):
+        raise HTTPException(409, 'Abra Apple Pay via Stripe no checkout atualizado.')
     resposta.headers['Cache-Control'] = 'no-store'
     return {'url': stripe_apple_pay_piloto.criar_link(db, usuario, loja_id)}
 
@@ -934,8 +936,11 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'Organização e estabelecimento divergentes.')
         if str(getattr(loja, 'provedor_pagamento', 'MERCADO_PAGO')).upper() != 'MERCADO_PAGO':
             raise HTTPException(409, 'Este estabelecimento está configurado para receber pelo Asaas.')
-        if usar_orders and not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario):
-            raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
+        if usar_orders:
+            if stripe_apple_pay.disponivel(db, loja, usuario):
+                raise HTTPException(409, 'Abra Apple Pay via Stripe no checkout atualizado.')
+            if not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario):
+                raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
         if payload.entrega and loja.permiteentrega != 'S':
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
 
