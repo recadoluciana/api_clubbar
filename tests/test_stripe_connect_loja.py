@@ -106,3 +106,13 @@ def test_oauth_preserva_loja_e_titular_na_mesma_sessao(monkeypatch):
     assert cliente.cookies.get(onboarding.COOKIE) == state
     claims = onboarding._ler_estado(cfg, state, 'oauth')
     assert (claims['loja'], claims['titular'], claims['sub']) == (2, 15, '3')
+
+
+def test_piloto_aparece_so_na_loja_e_para_o_cliente_configurados(monkeypatch):
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '10')
+    monkeypatch.setattr(stripe_connect, 'config', lambda: SimpleNamespace(pagamentos=True))
+    monkeypatch.setattr(stripe_apple_pay, '_conta_loja', lambda *args: object())
+    assert stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=2), {'role': 'cliente', 'sub': '10'})
+    assert not stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=3), {'role': 'cliente', 'sub': '10'})
+    assert not stripe_apple_pay.disponivel(Mock(), SimpleNamespace(loja_id=2), {'role': 'cliente', 'sub': '11'})

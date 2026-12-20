@@ -77,7 +77,7 @@ async def consultar(loja_id: int, db: Session = Depends(get_db), usuario: dict =
         try:
             resultado['pronta'] = stripe.conta_pronta(await stripe.conta_stripe(cfg, conta.conta))
             if cfg.pagamentos and resultado['pronta']:
-                resultado['pode_ativar'] = True
+                resultado['pode_ativar'] = stripe.loja_no_escopo(loja_id)
                 if conta.dominio_id:
                     dominio = await stripe.api(cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta)
                     resultado['apple_pay'] = stripe.dominio_pronto(dominio, cfg)
@@ -183,7 +183,7 @@ async def ativar_apple_pay(loja_id: int, db: Session = Depends(get_db), usuario:
     cfg = _configurar()
     loja = _loja_gerenciada(db, usuario, loja_id, bloquear=True)
     vinculo = stripe.vinculo(db, loja, cfg)
-    if not cfg.pagamentos or not vinculo or not stripe.titular_ativo(db, loja):
+    if not cfg.pagamentos or not stripe.loja_no_escopo(loja_id) or not vinculo or not stripe.titular_ativo(db, loja):
         raise HTTPException(409, 'O Apple Pay via Stripe ainda não está disponível para esta loja.')
     try:
         if not stripe.conta_pronta(await stripe.conta_stripe(cfg, vinculo.conta)):
