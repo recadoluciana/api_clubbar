@@ -163,16 +163,19 @@ def test_confirmacao_repete_sem_capturar_ou_gerar_nova_venda(monkeypatch):
     checkout = SimpleNamespace(referencia='compra1', producao=False, conta='acct_exemplo', intent_id='pi_exemplo',
                                vrtaxaclubbar=Decimal('0.20'), valor=Decimal('10'), carrinho_id=1,
                                venda_id=None, status='CAPTURANDO')
+    db, cfg = Mock(), Mock()
     consultar = AsyncMock(side_effect=[_intent(checkout, 'requires_capture'), _intent(checkout, 'succeeded')])
-    capturar = AsyncMock()
+
+    async def captura_sem_bloqueio(*args, **kwargs):
+        db.commit.assert_called_once()
+
+    capturar = AsyncMock(side_effect=captura_sem_bloqueio)
     vender = AsyncMock(return_value={'venda_id': 3})
     monkeypatch.setattr(stripe_apple_pay, '_consultar_intent', consultar)
     monkeypatch.setattr(stripe_apple_pay, '_carrinho_travado', Mock())
     monkeypatch.setattr(stripe_connect, 'api', capturar)
     monkeypatch.setattr(venda_gateway_service, 'criar_venda_paga_por_carrinho_gateway', vender)
     monkeypatch.setattr('app.routers.pagamentos._enviar_confirmacao_produtos_sem_bloquear', Mock())
-    db, cfg = Mock(), Mock()
-
     assert asyncio.run(stripe_apple_pay._processar(db, cfg, checkout)) == {'status': 'PAGO'}
     assert asyncio.run(stripe_apple_pay._processar(db, cfg, checkout)) == {'status': 'PAGO'}
     capturar.assert_awaited_once()
