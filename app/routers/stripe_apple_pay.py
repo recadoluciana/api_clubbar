@@ -15,10 +15,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jose import JWTError, jwt
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.cliente_auth import exigir_cliente_autenticado
 from app.core.security import get_usuario_logado
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.carrinho import Carrinho
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
@@ -282,7 +283,6 @@ def _situacao_checkout(cfg, checkout):
 async def preparar_intent(request: Request, response: Response, db: Session = Depends(get_db)):
     cfg = _configurar()
     checkout = _checkout_por_ticket(db, cfg, request)
-    db.refresh(checkout, with_for_update=True)
     response.headers.update(HEADERS)
     resultado = {'voltar': cfg.destino_cliente}
     if checkout.status == 'PAGO':
@@ -294,6 +294,12 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
             intent = await _consultar_intent(cfg, checkout)
         else:
             intent = await _criar_intent(cfg, checkout)
+        db.refresh(checkout, with_for_update=True)
+        if checkout.status == 'PAGO':
+            return {**resultado, **_situacao_checkout(cfg, checkout)}
+        if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
+            raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
+        if not checkout.intent_id:
             checkout.intent_id = intent['id']
         _dados_intent(intent, checkout)
     except (httpx.HTTPError, ValueError) as exc:
@@ -311,7 +317,7 @@ def _validar_captura(dados, checkout):
         raise HTTPException(409, 'Esta autorização não foi feita com o Apple Pay.')
 
 
-async def _validar_autorizacao(db, cfg, checkout, carrinho, intent):
+def _validar_autorizacao(db, cfg, checkout, carrinho, intent, conta_pronta):
     _validar_captura(intent, checkout)
     if (not carrinho or carrinho.sitcarrinho != 'ABERTO' or carrinho.cliente_id != checkout.cliente_id
             or carrinho.loja_id != checkout.loja_id or checkout.expira_em < _agora()
@@ -326,7 +332,7 @@ async def _validar_autorizacao(db, cfg, checkout, carrinho, intent):
     carrinho_id, total, itens_hash, itens = _resumo(db, loja, checkout.cliente_id)
     if (carrinho_id, total - checkout.vrcashbackusado, itens_hash) != (checkout.carrinho_id, checkout.valor, checkout.itens_hash):
         raise HTTPException(409, 'O carrinho mudou. Volte ao Clubbar para revisar a compra.')
-    if not stripe.conta_pronta(await stripe.conta_stripe(cfg, checkout.conta)):
+    if not conta_pronta:
         raise HTTPException(409, 'A Stripe ainda precisa liberar esta conta.')
     _validar_entrega(db, loja, json.loads(checkout.dadosentrega) if checkout.dadosentrega else None)
     # Toda a compra é validada e reservada antes da captura. Se uma regra da
@@ -335,8 +341,14 @@ async def _validar_autorizacao(db, cfg, checkout, carrinho, intent):
         stripe_venda.preparar_venda(db, checkout, loja, itens, total)
 
 
-async def _processar(db, cfg, checkout):
+def _enviar_confirmacao_stripe(venda_id):
     from app.routers.pagamentos import _enviar_confirmacao_produtos_sem_bloquear
+
+    with SessionLocal() as db:
+        _enviar_confirmacao_produtos_sem_bloquear(db, venda_id)
+
+
+async def _processar(db, cfg, checkout):
     from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
 
     if checkout.status == 'PAGO':
@@ -344,6 +356,9 @@ async def _processar(db, cfg, checkout):
     if not checkout.intent_id:
         return {'status': 'PENDENTE'}
     intent = await _consultar_intent(cfg, checkout)
+    conta_pronta = False
+    if checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
+        conta_pronta = stripe.conta_pronta(await stripe.conta_stripe(cfg, checkout.conta))
     carrinho = _carrinho_travado(db, checkout.carrinho_id)
     db.refresh(checkout, with_for_update=True)
     if checkout.status == 'PAGO':
@@ -357,24 +372,31 @@ async def _processar(db, cfg, checkout):
         return {'status': 'CANCELADO'}
     if intent['status'] not in {'requires_capture', 'succeeded'}:
         return {'status': 'PENDENTE'}
+    mensagem_cancelamento = None
     if checkout.status == 'ABERTO' and intent['status'] == 'requires_capture':
         try:
-            await _validar_autorizacao(db, cfg, checkout, carrinho, intent)
+            _validar_autorizacao(db, cfg, checkout, carrinho, intent, conta_pronta)
         except HTTPException as exc:
             if exc.status_code >= 500:
                 raise
-            cancelado = await stripe.api(cfg, 'POST', f'/v1/payment_intents/{checkout.intent_id}/cancel',
-                                        conta=checkout.conta, chave=f'clubbar-{checkout.referencia}-cancelar')
-            if cancelado.get('status') != 'canceled':
-                raise HTTPException(502, 'A Stripe ainda não confirmou o cancelamento.') from exc
-            checkout.status = 'CANCELADO'
-            db.commit()
-            return {'status': 'CANCELADO', 'mensagem': str(exc.detail)}
-        checkout.status = 'CAPTURANDO'
-        # Uma resposta perdida na captura não libera o carrinho para uma segunda cobrança.
+            checkout.status = 'CANCELANDO'
+            mensagem_cancelamento = str(exc.detail)
+        else:
+            checkout.status = 'CAPTURANDO'
+    if checkout.status == 'CANCELANDO' and intent['status'] == 'requires_capture':
         db.commit()
+        cancelado = await stripe.api(cfg, 'POST', f'/v1/payment_intents/{checkout.intent_id}/cancel',
+                                    conta=checkout.conta, chave=f'clubbar-{checkout.referencia}-cancelar')
+        if cancelado.get('status') != 'canceled':
+            raise HTTPException(502, 'A Stripe ainda não confirmou o cancelamento.')
+        checkout.status = 'CANCELADO'
+        db.commit()
+        return {'status': 'CANCELADO', 'mensagem': mensagem_cancelamento}
     if checkout.status != 'CAPTURANDO':
         raise HTTPException(409, 'Esta autorização requer conciliação.')
+    # A venda pendente e suas fichas ficam reservadas antes da captura. Libere
+    # os bloqueios do banco inclusive quando um webhook retomar a tentativa.
+    db.commit()
     if intent['status'] == 'requires_capture':
         _validar_captura(intent, checkout)
         if intent.get('amount_capturable') != _centavos(checkout.valor):
@@ -406,7 +428,7 @@ async def _processar(db, cfg, checkout):
         checkout.venda_id = resultado['venda_id']
     checkout.status = 'PAGO'
     db.commit()
-    _enviar_confirmacao_produtos_sem_bloquear(db, checkout.venda_id)
+    await run_in_threadpool(_enviar_confirmacao_stripe, checkout.venda_id)
     return {'status': 'PAGO'}
 
 
