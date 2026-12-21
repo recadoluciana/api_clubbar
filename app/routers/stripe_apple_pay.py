@@ -289,7 +289,37 @@ def _situacao_checkout(cfg, checkout):
     return {'status': 'CANCELADO' if checkout.status == 'CANCELADO' else 'PENDENTE'}
 
 
+def _exigir_checkout_vigente(checkout):
+    if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
+        raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
+
+
+@router.get('/intent', include_in_schema=False)
 @router.post('/intent', include_in_schema=False)
+async def consultar_configuracao(request: Request, response: Response, db: Session = Depends(get_db)):
+    cfg = _configurar()
+    checkout = _checkout_por_ticket(db, cfg, request)
+    response.headers.update(HEADERS)
+    resultado = {'voltar': cfg.destino_cliente}
+    if checkout.status == 'PAGO':
+        return {**resultado, **_situacao_checkout(cfg, checkout)}
+    _exigir_checkout_vigente(checkout)
+    intent = {}
+    if checkout.intent_id:
+        try:
+            intent = await _consultar_intent(cfg, checkout)
+            _dados_intent(intent, checkout)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise stripe.erro_stripe() from exc
+    status = intent.get('status', 'ABERTO')
+    # O POST antigo pode retomar um Intent existente, mas a consulta nunca cria um.
+    return {**resultado, 'conta': checkout.conta, 'chave_publica': cfg.chave_publica,
+            'status': status, 'valor': str(checkout.valor), 'valor_centavos': _centavos(checkout.valor),
+            'client_secret': intent.get('client_secret') if request.method == 'POST'
+            and status in {'requires_payment_method', 'requires_confirmation'} else None}
+
+
+@router.post('/autorizar', include_in_schema=False)
 async def preparar_intent(request: Request, response: Response, db: Session = Depends(get_db)):
     cfg = _configurar()
     checkout = _checkout_por_ticket(db, cfg, request)
@@ -297,8 +327,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
     resultado = {'voltar': cfg.destino_cliente}
     if checkout.status == 'PAGO':
         return {**resultado, **_situacao_checkout(cfg, checkout)}
-    if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
-        raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
+    _exigir_checkout_vigente(checkout)
     try:
         if checkout.intent_id:
             intent = await _consultar_intent(cfg, checkout)
@@ -307,8 +336,7 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
         db.refresh(checkout, with_for_update=True)
         if checkout.status == 'PAGO':
             return {**resultado, **_situacao_checkout(cfg, checkout)}
-        if checkout.status == 'CANCELADO' or (checkout.status == 'ABERTO' and checkout.expira_em < _agora()):
-            raise HTTPException(409, 'Tentativa expirada. Volte ao Clubbar para reabrir o pagamento.')
+        _exigir_checkout_vigente(checkout)
         if not checkout.intent_id:
             checkout.intent_id = intent['id']
         _dados_intent(intent, checkout)
