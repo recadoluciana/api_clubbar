@@ -88,6 +88,8 @@ def _conta_loja(db, cfg, loja):
 
 
 def disponivel(db, loja, usuario):
+    if not stripe.novos_pagamentos_habilitados():
+        return False
     cfg = stripe.config()
     cliente_id = str(usuario.get('sub', ''))
     return bool(usuario.get('role') == 'cliente' and cliente_id.isdecimal() and int(cliente_id) > 0
@@ -161,6 +163,8 @@ def _checkout_por_ticket(db, cfg, request):
 @router.post('/iniciar-compra')
 async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
     exigir_cliente_autenticado(usuario, payload.cliente_id)
+    if not stripe.novos_pagamentos_habilitados():
+        raise HTTPException(404, 'Abra Apple Pay no checkout atualizado do Clubbar.')
     cfg = _configurar()
     if not stripe.loja_no_escopo(payload.loja_id) or not stripe.cliente_no_escopo(payload.cliente_id):
         raise HTTPException(404, 'Apple Pay via Stripe indisponível para esta compra.')
@@ -316,7 +320,8 @@ async def consultar_configuracao(request: Request, response: Response, db: Sessi
     return {**resultado, 'conta': checkout.conta, 'chave_publica': cfg.chave_publica,
             'status': status, 'valor': str(checkout.valor), 'valor_centavos': _centavos(checkout.valor),
             'client_secret': intent.get('client_secret') if request.method == 'POST'
-            and status in {'requires_payment_method', 'requires_confirmation'} else None}
+            and status in {'requires_payment_method', 'requires_confirmation'}
+            and stripe.novos_pagamentos_habilitados() else None}
 
 
 @router.post('/autorizar', include_in_schema=False)
@@ -327,6 +332,8 @@ async def preparar_intent(request: Request, response: Response, db: Session = De
     resultado = {'voltar': cfg.destino_cliente}
     if checkout.status == 'PAGO':
         return {**resultado, **_situacao_checkout(cfg, checkout)}
+    if not stripe.novos_pagamentos_habilitados():
+        raise HTTPException(409, 'Abra Apple Pay no checkout atualizado do Clubbar.')
     _exigir_checkout_vigente(checkout)
     try:
         if checkout.intent_id:

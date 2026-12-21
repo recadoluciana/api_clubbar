@@ -12,6 +12,7 @@ from app.core.config import APP_ENV
 from app.models.carrinho import Carrinho
 from app.models.stripe_connect import LojaStripe, CheckoutStripe
 from app.models.titularfinanceiro import TitularFinanceiro
+from app.services.gateway_checkout import GatewayCheckout, gateway_ativo
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,10 @@ async def registrar_dominio_pagamento(cfg, conta, nome):
     if not dominio_pronto(dominio, cfg, nome=nome):
         raise HTTPException(409, 'A Stripe ainda não validou o domínio do Apple Pay.')
     return dominio
+
+
+def novos_pagamentos_habilitados() -> bool:
+    return gateway_ativo() == GatewayCheckout.STRIPE
 
 
 def loja_no_escopo(loja_id):

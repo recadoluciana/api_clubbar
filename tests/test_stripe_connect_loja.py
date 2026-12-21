@@ -37,6 +37,7 @@ def test_checkout_embutido_permite_apenas_o_client_configurado(monkeypatch):
 @pytest.mark.parametrize('dominio_ativo', [True, False])
 @pytest.mark.parametrize('loja_id', [1, 2], ids=['motor-rock', 'forro-do-x'])
 def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ativo, loja_id):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     cfg = SimpleNamespace(origem='https://api.exemplo.com', destino_cliente='https://app.exemplo.com',
                           dominio='api.exemplo.com', segredo='exemplo' * 6, producao=True)
     loja = SimpleNamespace(loja_id=loja_id, vrtaxaprod=Decimal('2'))
@@ -120,6 +121,7 @@ def test_abrir_apple_pay_nao_cria_intent_na_stripe(monkeypatch, metodo):
 
 
 def test_abrir_apple_pay_retoma_intent_autorizado(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'MERCADO_PAGO')
     cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com')
     checkout = SimpleNamespace(conta='acct_exemplo', valor=Decimal('10.00'), intent_id='pi_exemplo',
                                referencia='compra1', status='CAPTURANDO', producao=False,
@@ -140,6 +142,7 @@ def test_abrir_apple_pay_retoma_intent_autorizado(monkeypatch):
 
 @pytest.mark.parametrize(('percentual', 'centavos'), [('2', 20), ('3.75', 38), ('0', 0)])
 def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centavos):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com', producao=False)
     valor = Decimal('10.00')
     checkout = SimpleNamespace(referencia='compra1', conta='acct_exemplo', producao=False,
@@ -178,6 +181,40 @@ def _intent(checkout, status, *, comissao=20, carteira='apple_pay'):
             'application_fee_amount': comissao, 'metadata': {'clubbar_checkout': checkout.referencia},
             'status': status, 'amount_capturable': 1000, 'amount_received': 1000,
             'latest_charge': {'payment_method_details': {'card': {'wallet': {'type': carteira}}}}}
+
+
+def test_apple_pay_stripe_bloqueia_novas_autorizacoes_apos_desativar_checkout(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'MERCADO_PAGO')
+    cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com')
+    checkout = SimpleNamespace(
+        conta='acct_exemplo', valor=Decimal('10.00'), intent_id='pi_exemplo',
+        referencia='compra1', status='ABERTO', producao=False,
+        vrtaxaclubbar=Decimal('0.20'), expira_em=stripe_apple_pay._agora().replace(year=2099),
+    )
+    intent = {**_intent(checkout, 'requires_payment_method'), 'client_secret': 'segredo-teste'}
+    consultar = AsyncMock(return_value=intent)
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_checkout_por_ticket', lambda *args: checkout)
+    monkeypatch.setattr(stripe_connect, 'api', consultar)
+    db = Mock()
+    usuario = {'role': 'cliente', 'sub': '9'}
+    req = SimpleNamespace(method='POST')
+    payload = stripe_apple_pay.IniciarIn(loja_id=2, cliente_id=9, valor_total_confirmado=10)
+
+    with pytest.raises(HTTPException) as inicio:
+        asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, usuario))
+    assert inicio.value.status_code == 404
+    with pytest.raises(HTTPException) as autorizacao:
+        asyncio.run(stripe_apple_pay.preparar_intent(req, Response(), db))
+    assert autorizacao.value.status_code == 409
+    consultar.assert_not_awaited()
+    db.add.assert_not_called()
+
+    resultado = asyncio.run(stripe_apple_pay.consultar_configuracao(req, Response(), db))
+    assert resultado['status'] == 'requires_payment_method'
+    assert resultado['client_secret'] is None
+    consultar.assert_awaited_once_with(cfg, 'GET', '/v1/payment_intents/pi_exemplo',
+                                      conta=checkout.conta, params={'expand[]': 'latest_charge'})
 
 
 def test_api_registra_codigo_e_id_stripe_sem_registrar_mensagem(monkeypatch, caplog):
@@ -514,6 +551,7 @@ def test_sincronizar_dominio_de_outra_loja_nao_habilita_apple_pay(monkeypatch):
 
 
 def test_piloto_aparece_so_na_loja_e_para_o_cliente_configurados(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '10')
     monkeypatch.setattr(stripe_connect, 'config', lambda: SimpleNamespace(pagamentos=True))
@@ -524,6 +562,7 @@ def test_piloto_aparece_so_na_loja_e_para_o_cliente_configurados(monkeypatch):
 
 
 def test_piloto_por_loja_disponivel_a_todos_os_clientes_logados(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
     monkeypatch.delenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', raising=False)
     monkeypatch.setattr(stripe_connect, 'config', lambda: SimpleNamespace(pagamentos=True))
@@ -538,6 +577,7 @@ def test_piloto_por_loja_disponivel_a_todos_os_clientes_logados(monkeypatch):
 
 
 def test_apple_pay_pode_ser_liberado_em_mais_de_uma_loja(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '1, 2')
     monkeypatch.delenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', raising=False)
     monkeypatch.setattr(stripe_connect, 'config', lambda: SimpleNamespace(pagamentos=True))

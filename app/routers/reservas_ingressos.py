@@ -41,6 +41,7 @@ from app.services.mercado_pago_service import (
     obter_token_loja as obter_token_mercado_pago_loja,
 )
 from app.services.mercado_pago_comprador import dados_pagador_cartao
+from app.services.gateway_checkout import GatewayCheckout, exigir_gateway
 from app.services.campanha_doacao_service import (
     obter_campanha_para_reserva,
     registrar_snapshot_doacao,
@@ -681,6 +682,7 @@ async def gerar_pix_reserva(reserva_id: int, payload: PagamentoReservaIn, db: Se
     # reserva; não criamos novas cobranças até existir expiração segura.
     if not PIX_ASAAS_INGRESSOS_ATIVO:
         raise HTTPException(409, "Pix temporariamente indisponível para ingressos neste estabelecimento. Escolha cartão de crédito.")
+    exigir_gateway(GatewayCheckout.ASAAS)
     try:
         reserva = _reserva_para_pagamento(db, reserva_id, payload.cliente_id)
         valor_grupo = _valor_grupo(db, reserva)
@@ -710,6 +712,7 @@ async def gerar_pix_reserva(reserva_id: int, payload: PagamentoReservaIn, db: Se
 @router.post("/{reserva_id}/checkout")
 async def gerar_checkout_reserva(reserva_id: int, payload: PagamentoReservaIn, db: Session = Depends(get_db), usuario: dict = Depends(get_usuario_logado)):
     exigir_cliente_autenticado(usuario, payload.cliente_id)
+    exigir_gateway(GatewayCheckout.ASAAS)
     try:
         reserva = _reserva_para_pagamento(db, reserva_id, payload.cliente_id)
         valor_grupo = _valor_grupo(db, reserva)
@@ -786,6 +789,7 @@ async def gerar_checkout_reserva_mercado_pago(
 ):
     """Cria pagamento transparente na conta Mercado Pago da loja."""
     exigir_cliente_autenticado(usuario, payload.cliente_id)
+    exigir_gateway(GatewayCheckout.MERCADO_PAGO)
     checkout_criado_id = None
     try:
         reserva = _reserva_para_pagamento(db, reserva_id, payload.cliente_id)

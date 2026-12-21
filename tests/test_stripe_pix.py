@@ -13,14 +13,18 @@ from app.schemas.pagamentos import PagarNovoIn
 from app.services import stripe_pix
 
 
-@pytest.mark.parametrize(('loja_id', 'metodo', 'config', 'via_stripe'), [
-    (2, 'PIX', '2', True),
-    (1, 'PIX', '2', False),
-    (2, 'CREDIT_CARD', '2', False),
-    (2, 'PIX', '', False),
-    (1, 'PIX', '1', False),
+@pytest.mark.parametrize(('loja_id', 'metodo', 'config', 'gateway', 'destino'), [
+    (2, 'PIX', '2', 'STRIPE', 'STRIPE'),
+    (2, 'PIX', '2', 'MERCADO_PAGO', 'MERCADO_PAGO'),
+    (2, 'CREDIT_CARD', '2', 'MERCADO_PAGO', 'MERCADO_PAGO'),
+    (1, 'PIX', '2', 'STRIPE', None),
+    (2, 'CREDIT_CARD', '2', 'STRIPE', None),
+    (2, 'PIX', '', 'STRIPE', None),
 ])
-def test_rota_atual_so_envia_pix_do_forro_do_x_para_stripe(monkeypatch, loja_id, metodo, config, via_stripe):
+def test_pagamento_de_produto_usa_somente_o_gateway_selecionado(
+    monkeypatch, loja_id, metodo, config, gateway, destino,
+):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', gateway)
     monkeypatch.setenv('STRIPE_CONNECT_PIX_LOJA_ID', config)
     iniciar_stripe = AsyncMock()
     iniciar_mp = AsyncMock()
@@ -28,13 +32,20 @@ def test_rota_atual_so_envia_pix_do_forro_do_x_para_stripe(monkeypatch, loja_id,
     monkeypatch.setattr(pagamentos, '_pagar_produtos_mp', iniciar_mp)
     payload = PagarNovoIn(cliente_id=4, organizacao_id=3, loja_id=loja_id, dsmetodopag=metodo)
 
-    asyncio.run(pagamentos.pagar_mercado_pago_cliente(payload, Mock(), {'role': 'cliente', 'sub': '4'}))
+    pagamento = pagamentos.pagar_mercado_pago_cliente(payload, Mock(), {'role': 'cliente', 'sub': '4'})
+    if destino is None:
+        with pytest.raises(HTTPException) as erro:
+            asyncio.run(pagamento)
+        assert erro.value.status_code == 409
+    else:
+        asyncio.run(pagamento)
 
-    assert iniciar_stripe.await_count == int(via_stripe)
-    assert iniciar_mp.await_count == int(not via_stripe)
+    assert iniciar_stripe.await_count == int(destino == 'STRIPE')
+    assert iniciar_mp.await_count == int(destino == 'MERCADO_PAGO')
 
 
 def test_reserva_fichas_antes_do_qr_e_usa_percentual_da_loja(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setenv('STRIPE_CONNECT_PIX_LOJA_ID', '2')
     cfg = SimpleNamespace(pagamentos=True, producao=False, destino_cliente='https://app.exemplo.com')
     loja = SimpleNamespace(loja_id=2, organizacao_id=3, sitloja='ATIVA', vrtaxaprod=Decimal('3.25'))
@@ -94,6 +105,7 @@ def test_reserva_fichas_antes_do_qr_e_usa_percentual_da_loja(monkeypatch):
 
 
 def test_pix_recebido_so_libera_a_venda_uma_vez(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'MERCADO_PAGO')
     checkout = SimpleNamespace(
         referencia='a' * 32, conta='acct_exemplo', status=stripe_pix.PENDENTE,
         valor=Decimal('20.00'), venda_id=7, expira_em=stripe_pix._agora() + timedelta(minutes=1),

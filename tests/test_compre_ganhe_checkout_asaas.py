@@ -60,6 +60,7 @@ from app.schemas.pagamentos import PagarNovoIn
 
 @pytest.mark.parametrize('falha', [False, True, 'recusada'])
 def test_pix_asaas_reserva_antes_da_chamada_e_preserva_resposta_perdida(monkeypatch, falha):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'ASAAS')
     engine = create_engine('sqlite://')
     for model in (BeneficioProdutoCampanha, Produto, Loja, Carrinho, ItCarrinho, ReservaCompreGanhe, CheckoutAsaas, CheckoutAsaasItem):
         model.__table__.create(engine)
