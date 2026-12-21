@@ -1220,18 +1220,22 @@ async def _aplicar_order_apple_pay(db: Session, checkout: CheckoutMercadoPago, o
             'cashback_gerado': resultado.get('cashback_gerado', 0)}
 
 
+def _responder_checkout_mercado_pago_pago(db: Session, checkout: CheckoutMercadoPago) -> dict:
+    _notificar_confirmacao_mercado_pago(db, checkout)
+    return {
+        'pagamento_id': str(checkout.preference_id),
+        'status': 'PAGO',
+        'venda_id': checkout.venda_id,
+        'loja_id': checkout.loja_id,
+    }
+
+
 async def _consultar_status_checkout_mercado_pago(
     *, checkout: CheckoutMercadoPago, db: Session
 ) -> dict:
     preference_id = str(checkout.preference_id)
     if checkout.venda_id:
-        _notificar_confirmacao_mercado_pago(db, checkout)
-        return {
-            'pagamento_id': preference_id,
-            'status': 'PAGO',
-            'venda_id': checkout.venda_id,
-            'loja_id': getattr(checkout, 'loja_id', None),
-        }
+        return _responder_checkout_mercado_pago_pago(db, checkout)
     if str(checkout.status).upper() in {'CANCELLED', 'EXPIRED'}:
         return {'pagamento_id': preference_id, 'status': 'SUBSTITUIDO'}
 
@@ -1270,6 +1274,9 @@ async def _consultar_status_checkout_mercado_pago(
         return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
     if not pagamento or status_pagamento != 'approved':
         return {'pagamento_id': preference_id, 'status': 'PENDENTE'}
+
+    # O webhook pode ter concluído a mesma venda enquanto consultávamos o provedor.
+    db.refresh(checkout, with_for_update=True)
     if checkout.payment_id and str(pagamento.get('id') or '') != str(checkout.payment_id):
         raise HTTPException(409, 'Identificador Mercado Pago divergente.')
     recebido = Decimal(str(pagamento.get('transaction_amount') or 0)).quantize(Decimal('0.01'))
@@ -1278,6 +1285,11 @@ async def _consultar_status_checkout_mercado_pago(
         raise HTTPException(409, 'Valor aprovado no Mercado Pago diverge da venda.')
     if str(pagamento.get('external_reference') or '') != str(checkout.external_reference):
         raise HTTPException(409, 'Referência Mercado Pago divergente.')
+    if checkout.venda_id:
+        db.commit()
+        return _responder_checkout_mercado_pago_pago(db, checkout)
+    if str(checkout.status).upper() in {'CANCELLED', 'CANCELED', 'EXPIRED', 'REFUNDED'}:
+        raise HTTPException(409, 'Pagamento aprovado em checkout encerrado. É necessária a conciliação.')
 
     from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway
     resultado = await criar_venda_paga_por_carrinho_gateway(
