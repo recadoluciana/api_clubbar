@@ -196,7 +196,11 @@ def garantir_sem_captura_stripe(db, carrinho_id, *, bloquear_carrinho=False):
         carrinho = db.query(Carrinho).filter_by(carrinho_id=carrinho_id).populate_existing().with_for_update().first()
         if not carrinho or carrinho.sitcarrinho != 'ABERTO':
             raise HTTPException(409, 'Carrinho indisponível para pagamento.')
-    if db.query(CheckoutStripe.referencia).filter_by(
-        carrinho_id=carrinho_id, status='CAPTURANDO',
-    ).with_for_update().first():
+    pendente = db.query(CheckoutStripe.status).filter(
+        CheckoutStripe.carrinho_id == carrinho_id,
+        CheckoutStripe.status.in_(('CAPTURANDO', 'PIX_PENDENTE')),
+    ).with_for_update().first()
+    if pendente and pendente.status == 'PIX_PENDENTE':
+        raise HTTPException(409, 'Há um Pix pendente. Abra o Pix para consultar ou cancelar antes de tentar novamente.')
+    if pendente:
         raise HTTPException(409, 'Há um pagamento Apple Pay em confirmação. Confira sua carteira antes de tentar novamente.')

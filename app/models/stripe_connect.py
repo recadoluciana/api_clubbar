@@ -25,6 +25,7 @@ class CheckoutStripe(Base):
     conta = Column(String(64), nullable=False)
     producao = Column(Boolean, nullable=False)
     intent_id = Column(String(64), unique=True)
+    metodo = Column(String(20), nullable=False, server_default='APPLE_PAY')
     status = Column(String(20), nullable=False)
     expira_em = Column(DateTime, nullable=False)
     itens_hash = Column(String(64), nullable=False)

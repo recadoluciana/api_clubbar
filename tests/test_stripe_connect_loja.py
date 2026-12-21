@@ -189,7 +189,7 @@ def test_confirmacao_repete_sem_capturar_ou_gerar_nova_venda(monkeypatch):
 def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(monkeypatch):
     cfg = SimpleNamespace(origem='https://api.exemplo.com', destino_cliente='https://app.exemplo.com',
                           segredo='exemplo' * 6, producao=False)
-    checkout = SimpleNamespace(referencia='compra1', producao=False, status='ABERTO', venda_id=None)
+    checkout = SimpleNamespace(referencia='compra1', metodo='APPLE_PAY', producao=False, status='ABERTO', venda_id=None)
     db = Mock()
     db.get.return_value = checkout
     api_stripe = AsyncMock()
@@ -228,7 +228,7 @@ def test_situacao_mostra_venda_confirmada_pelo_webhook_sem_processar_pagamento(m
 
 def test_retorno_do_client_exige_a_venda_paga_na_conta_do_comprador(monkeypatch):
     referencia = 'cafe' * 8
-    checkout = SimpleNamespace(producao=False, cliente_id=9, loja_id=2, status='ABERTO', venda_id=15)
+    checkout = SimpleNamespace(metodo='APPLE_PAY', producao=False, cliente_id=9, loja_id=2, status='ABERTO', venda_id=15)
     venda = SimpleNamespace(venda_id=15, cliente_id=9, loja_id=2, sitvenda='PENDENTE')
     usuario = {'role': 'cliente', 'sub': '42'}
     db = Mock()
@@ -264,7 +264,7 @@ def test_retorno_do_client_exige_a_venda_paga_na_conta_do_comprador(monkeypatch)
 def test_client_recupera_venda_confirmada_depois_que_o_iframe_fecha(monkeypatch):
     referencia = 'cafe' * 8
     cfg = SimpleNamespace(producao=True, destino_cliente='https://app.exemplo.com')
-    checkout = SimpleNamespace(referencia=referencia, producao=True, cliente_id=9, status='ABERTO', venda_id=None)
+    checkout = SimpleNamespace(referencia=referencia, metodo='APPLE_PAY', producao=True, cliente_id=9, status='ABERTO', venda_id=None)
     db = Mock()
     db.get.return_value = checkout
     processar = AsyncMock()

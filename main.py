@@ -1610,6 +1610,8 @@ def criar_tabelas_stripe_connect():
             conexao.execute(text('ALTER TABLE checkout_stripe ADD COLUMN vrcashbackusado DECIMAL(10,2) NOT NULL DEFAULT 0'))
         if 'dadosentrega' not in colunas:
             conexao.execute(text('ALTER TABLE checkout_stripe ADD COLUMN dadosentrega TEXT NULL'))
+        if 'metodo' not in colunas:
+            conexao.execute(text("ALTER TABLE checkout_stripe ADD COLUMN metodo VARCHAR(20) NOT NULL DEFAULT 'APPLE_PAY'"))
 
 
 _startup_handlers_originais = list(app.router.on_startup)
