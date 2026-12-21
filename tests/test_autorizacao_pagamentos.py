@@ -34,6 +34,7 @@ class AutorizacaoPagamentosTest(unittest.TestCase):
     def tearDown(self):
         self.client.close()
 
+    @patch.dict('os.environ', {'GATEWAY_PAGAMENTOS': 'ASAAS'})
     def test_criar_pagamento_exige_token_do_dono_do_carrinho(self):
         corpo = {"cliente_id": 42, "organizacao_id": 1, "loja_id": 2}
         for caminho in ("/pagamentos/pix", "/pagamentos/pagar-asaas"):

@@ -88,6 +88,7 @@ from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services import apple_pay_orders, stripe_apple_pay_piloto, stripe_pix
+from app.services.gateway_checkout import GatewayCheckout, exigir_gateway, gateway_ativo
 from app.services.stripe_connect import garantir_sem_captura_stripe
 from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
@@ -803,10 +804,12 @@ async def consultar_provedor_pagamento_loja(
     loja = db.query(Loja).filter(Loja.loja_id == loja_id, Loja.sitloja == 'ATIVA').first()
     if not loja:
         raise HTTPException(404, 'Estabelecimento não encontrado ou indisponível.')
-    provedor = str(getattr(loja, 'provedor_pagamento', None) or 'MERCADO_PAGO').upper()
+    provedor = gateway_ativo()
     mercado_pago_pronto = False
     configuracao = None
-    if provedor == 'MERCADO_PAGO':
+    if provedor == GatewayCheckout.MERCADO_PAGO:
+        if loja.provedor_pagamento != GatewayCheckout.MERCADO_PAGO:
+            raise HTTPException(409, 'Conecte sua conta do Mercado Pago antes de vender.')
         if not loja.titularfinanceiro_id:
             raise HTTPException(409, 'Selecione o titular financeiro do estabelecimento.')
         configuracao = db.query(LojaMercadoPago).filter(
@@ -818,7 +821,7 @@ async def consultar_provedor_pagamento_loja(
         if not mercado_pago_pronto:
             raise HTTPException(409, 'Conecte sua conta do Mercado Pago antes de vender.')
     public_key = None
-    if provedor == 'MERCADO_PAGO' and configuracao:
+    if mercado_pago_pronto:
         public_key = MERCADO_PAGO_PUBLIC_KEY or None
     apple_pay_stripe = stripe_apple_pay.disponivel(db, loja, usuario)
     return {
@@ -826,12 +829,13 @@ async def consultar_provedor_pagamento_loja(
         'mercado_pago_pronto': mercado_pago_pronto,
         'mercado_pago_public_key': public_key,
         'apple_pay_produtos': bool(
-            not apple_pay_stripe and mercado_pago_pronto and public_key
+            mercado_pago_pronto and public_key
             and apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario)
         ),
         'stripe_apple_pay_piloto': not apple_pay_stripe and await stripe_apple_pay_piloto.disponivel(db, usuario, loja_id),
         'stripe_apple_pay': apple_pay_stripe,
         'stripe_apple_pay_embutido': apple_pay_stripe and stripe_apple_pay.embutido_habilitado(loja_id),
+        'stripe_pix': stripe_pix.habilitado(loja_id),
     }
 
 
@@ -854,7 +858,12 @@ async def pagar_mercado_pago_cliente(
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
-    if payload.dsmetodopag == 'PIX' and stripe_pix.habilitado(payload.loja_id):
+    if gateway_ativo() == GatewayCheckout.STRIPE:
+        exigir_cliente_autenticado(usuario, payload.cliente_id)
+        if payload.dsmetodopag != 'PIX':
+            raise HTTPException(409, 'Cartão comum indisponível no gateway selecionado.')
+        if not stripe_pix.habilitado(payload.loja_id):
+            raise HTTPException(409, 'Pix indisponível para este estabelecimento.')
         return await stripe_pix.iniciar(db, payload, usuario)
     return await _pagar_produtos_mp(payload, db, usuario, usar_orders=False)
 
@@ -900,6 +909,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     if payload.usuario_id is not None or payload.origem_checkout != 'CLIENT':
         raise HTTPException(403, detail='Origem de pagamento inválida')
+    exigir_gateway(GatewayCheckout.MERCADO_PAGO)
     if usar_orders:
         apple_pay_orders.validar_compra(payload)
     metodo = str(payload.dsmetodopag or '').upper()
@@ -939,11 +949,8 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(409, 'Organização e estabelecimento divergentes.')
         if str(getattr(loja, 'provedor_pagamento', 'MERCADO_PAGO')).upper() != 'MERCADO_PAGO':
             raise HTTPException(409, 'Este estabelecimento está configurado para receber pelo Asaas.')
-        if usar_orders:
-            if stripe_apple_pay.disponivel(db, loja, usuario):
-                raise HTTPException(409, 'Abra Apple Pay via Stripe no checkout atualizado.')
-            if not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario):
-                raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
+        if usar_orders and not apple_pay_orders.loja_elegivel(loja, APP_ENV, usuario):
+            raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
         if payload.entrega and loja.permiteentrega != 'S':
             raise HTTPException(400, detail='Este estabelecimento não aceita delivery.')
 
@@ -1413,6 +1420,7 @@ async def criar_pix_cliente(payload: PagarNovoIn, db: Session = Depends(get_db),
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     if payload.usuario_id is not None or payload.origem_checkout != "CLIENT":
         raise HTTPException(status_code=403, detail="Origem de pagamento inválida")
+    exigir_gateway(GatewayCheckout.ASAAS)
     try:
         carrinho = get_carrinho(
             db, payload.cliente_id, payload.loja_id, payload.usuario_id
@@ -1707,6 +1715,7 @@ async def pagar_asaas_cliente(
     exigir_cliente_autenticado(usuario, payload.cliente_id)
     if payload.usuario_id is not None or payload.origem_checkout != "CLIENT":
         raise HTTPException(status_code=403, detail="Origem de pagamento inválida")
+    exigir_gateway(GatewayCheckout.ASAAS)
     return await pagar_asaas(payload, db)
 
 

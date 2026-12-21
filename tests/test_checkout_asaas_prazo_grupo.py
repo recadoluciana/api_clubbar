@@ -9,6 +9,7 @@ from app.routers import reservas_ingressos as router
 
 
 def test_checkout_asaas_mantem_todo_grupo_reservado(monkeypatch):
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'ASAAS')
     prazo_original = datetime.now() + timedelta(minutes=3)
     reserva = SimpleNamespace(cliente_id=7, loja_id=2, dtexpiracao=prazo_original)
     outra = SimpleNamespace(dtexpiracao=prazo_original)

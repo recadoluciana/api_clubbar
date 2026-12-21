@@ -144,6 +144,7 @@ def checkout_sem_split(db, piloto, monkeypatch):
 
 def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout_sem_split, monkeypatch):
     p = checkout_sem_split
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setattr(pagamentos.stripe_apple_pay, 'disponivel', lambda _, loja, __: loja.loja_id == 2)
     piloto_antigo = AsyncMock(return_value=True)
     monkeypatch.setattr(pagamentos.stripe_apple_pay_piloto, 'disponivel', piloto_antigo)
@@ -152,14 +153,39 @@ def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout
     assert config['stripe_apple_pay'] is True
     assert config['apple_pay_produtos'] is False
     assert config['stripe_apple_pay_piloto'] is False
-    assert config['provedor_pagamento'] == 'MERCADO_PAGO'
-    assert config['mercado_pago_pronto'] is True
+    assert config['provedor_pagamento'] == 'STRIPE'
+    assert config['mercado_pago_pronto'] is False
     piloto_antigo.assert_not_awaited()
 
-    with pytest.raises(HTTPException, match='Abra Apple Pay via Stripe') as erro:
+    with pytest.raises(HTTPException, match='A forma de pagamento mudou') as erro:
         p.pagar()
     assert erro.value.status_code == 409
     p.post.assert_not_awaited()
+
+
+def test_mercado_pago_assume_apple_pay_quando_novas_compras_stripe_estao_desativadas(
+    db, checkout_sem_split, monkeypatch,
+):
+    p = checkout_sem_split
+    monkeypatch.delenv('GATEWAY_PAGAMENTOS', raising=False)
+    monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
+    monkeypatch.setenv('STRIPE_APPLE_PAY_PILOTO_LOJA_ID', '2')
+    configurar_stripe = Mock(side_effect=AssertionError('Stripe não deve receber novas compras'))
+    monkeypatch.setattr(pagamentos.stripe_apple_pay.stripe, 'config', configurar_stripe)
+
+    config = asyncio.run(pagamentos.consultar_provedor_pagamento_loja(2, p.usuario, db))
+    assert config['apple_pay_produtos'] is True
+    assert config['stripe_apple_pay'] is False
+    assert config['stripe_apple_pay_piloto'] is False
+    assert config['stripe_apple_pay_embutido'] is False
+
+    assert p.pagar()['status'] == 'APPROVED'
+    assert p.post.await_args.args[0].endswith('/v1/orders')
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.vrtaxaclubbar == 0
+    assert checkout.venda_id == 123
+    p.venda.assert_awaited_once()
+    configurar_stripe.assert_not_called()
 
 
 @pytest.mark.parametrize("ambiente", ["production", "development"])

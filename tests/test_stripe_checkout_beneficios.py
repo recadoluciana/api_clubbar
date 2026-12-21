@@ -53,6 +53,7 @@ def checkout_stripe(db, monkeypatch):
     cfg = SimpleNamespace(producao=False, origem='https://api.exemplo.com', segredo='teste' * 8)
     conta = SimpleNamespace(conta='acct_exemplo', dominio_id='pmd_exemplo', titularfinanceiro_id=1)
     monkeypatch.setenv('STRIPE_CONNECT_SIGNING_SECRET', 'local')
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
     monkeypatch.setattr(stripe_apple_pay, '_conta_loja', lambda *args: conta)
     monkeypatch.setattr(stripe_apple_pay, 'get_carrinho', lambda *args, **kwargs: {
@@ -75,6 +76,7 @@ def checkout_stripe(db, monkeypatch):
                  'bairro': 'Centro', 'cidade': 'Três Pontas', 'uf': 'MG'},
     )
     asyncio.run(stripe_apple_pay.iniciar(payload, Response(), db, {'role': 'cliente', 'sub': '2'}))
+    monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'MERCADO_PAGO')
     checkout = db.query(CheckoutStripe).one()
     assert checkout.valor == Decimal('14')
     assert checkout.vrtaxaclubbar == Decimal('0.70')

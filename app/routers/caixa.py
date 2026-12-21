@@ -34,6 +34,7 @@ from app.routers.pagamentos import (
 from app.schemas.carrinho import AddItemIn
 from app.schemas.pagamentos import PagarNovoIn
 from app.services.carrinho_service import get_carrinho
+from app.services.gateway_checkout import GatewayCheckout, exigir_gateway
 from app.services.titular_financeiro_service import ambiente_asaas
 from app.services.asaas_service import (
     criar_qrcode_pix_estatico_asaas,
@@ -201,6 +202,7 @@ def limpar_carrinho_caixa(
 @router.post("/checkout/cartao")
 async def checkout_cartao(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_caixa(payload, db)
+    exigir_gateway(GatewayCheckout.ASAAS)
     retorno = await pagar_asaas(
         PagarNovoIn(
             cliente_id=cliente.cliente_id,
@@ -220,6 +222,7 @@ async def checkout_cartao(payload: dict = Depends(get_usuario_logado), db: Sessi
 @router.post("/checkout/pix")
 async def checkout_pix(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_caixa(payload, db)
+    exigir_gateway(GatewayCheckout.ASAAS)
     if not ASAAS_API_KEY:
         raise HTTPException(503, "Conta global Asaas nao configurada")
 

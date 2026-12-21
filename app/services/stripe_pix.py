@@ -29,7 +29,8 @@ PRAZO_PIX = timedelta(minutes=30)
 
 
 def habilitado(loja_id):
-    return (loja_id == LOJA_FORRO_DO_X
+    return (stripe.novos_pagamentos_habilitados()
+            and loja_id == LOJA_FORRO_DO_X
             and os.getenv('STRIPE_CONNECT_PIX_LOJA_ID', '').strip() == str(loja_id))
 
 

@@ -2,7 +2,9 @@
 
 Em **Titulares financeiros → Estabelecimentos**, o parceiro seleciona **Conectar com a Stripe** na loja. A autorização OAuth da conta Stripe Standard permite escolher uma conta existente ou começar seu cadastro no Stripe. Quando pagamentos, cartão e repasses estiverem liberados, use **Ativar Apple Pay** para registrar ou validar o domínio do checkout na conta conectada.
 
-O Client oferece **Apple Pay via Stripe** no checkout de produtos quando a integração da loja está ativa. No iPhone, o app abre a página segura pelo Safari integrado. Retirada, entrega, cashback e promoções seguem as regras do carrinho. A API reserva os benefícios e registra a venda antes da captura. O provedor já cadastrado para a loja continua processando Pix e cartão comum.
+`GATEWAY_PAGAMENTOS` na API seleciona o provedor das novas compras do Client. O padrão `MERCADO_PAGO` usa as contas Mercado Pago conectadas das lojas. As compras antigas continuam usando as referências do provedor original para consultar, confirmar ou estornar.
+
+Com `GATEWAY_PAGAMENTOS=STRIPE`, o Client oferece Apple Pay para produtos nas lojas com integração ativa e Pix na loja configurada. O cartão comum e os ingressos ainda não têm integração de checkout via Stripe. No iPhone, o app abre a página segura pelo Safari integrado. A API reserva os benefícios e registra a venda antes da captura.
 
 A API calcula `application_fee_amount` a partir do total cobrado e de `loja.vrtaxaprod`, arredondando em centavos. A conta Stripe conectada recebe o total menos a comissão do Clubbar e a tarifa da Stripe.
 

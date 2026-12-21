@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models.cliente import Cliente
 from app.models.loja import Loja
+from app.services import stripe_connect
 
 
 EMAIL_CLIENTE = 'recadoluciana@gmail.com'
@@ -21,7 +22,8 @@ DESTINATARIO = 'clubbar-stripe-apple-pay-piloto'
 
 
 def _configuracao(loja_id: int) -> tuple[str, str] | None:
-    if str(loja_id) != os.getenv('STRIPE_APPLE_PAY_PILOTO_LOJA_ID', '').strip():
+    if (not stripe_connect.novos_pagamentos_habilitados()
+            or str(loja_id) != os.getenv('STRIPE_APPLE_PAY_PILOTO_LOJA_ID', '').strip()):
         return None
     url = os.getenv('STRIPE_APPLE_PAY_PILOTO_URL', '').strip()
     chave = os.getenv('STRIPE_APPLE_PAY_PILOTO_TICKET_SECRET', '').strip()

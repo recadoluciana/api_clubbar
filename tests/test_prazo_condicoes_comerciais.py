@@ -41,6 +41,8 @@ def test_retificacao_renova_apenas_a_condicao_que_mudou():
 
 @pytest.mark.parametrize('gateway', ['mercado_pago', 'asaas', 'pix_asaas', 'pix_caixa'])
 def test_pagamento_de_produto_avanca_apos_expirar(gateway, monkeypatch):
+    if gateway in {'pix_asaas', 'pix_caixa'}:
+        monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'ASAAS')
     loja = SimpleNamespace(loja_id=1, organizacao_id=1, prazo_taxa_produtos_meses=1,
                            dtinicio_taxa_produtos=datetime(2020, 1, 1), permiteentrega='N',
                            provedor_pagamento='MERCADO_PAGO')
