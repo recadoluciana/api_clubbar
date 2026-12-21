@@ -165,8 +165,10 @@ async def registrar_dominio_pagamento(cfg, conta, nome):
 
 
 def loja_no_escopo(loja_id):
-    loja_piloto = os.getenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '').strip()
-    return not loja_piloto or loja_piloto == str(loja_id)
+    lojas_configuradas = os.getenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '').strip()
+    if not lojas_configuradas:
+        return True
+    return str(loja_id) in {loja.strip() for loja in lojas_configuradas.split(',')}
 
 
 def cliente_no_escopo(cliente_id):
