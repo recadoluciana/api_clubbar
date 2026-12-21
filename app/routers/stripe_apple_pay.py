@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -170,14 +171,22 @@ async def iniciar(payload: IniciarIn, response: Response, db: Session = Depends(
     if not conta:
         raise HTTPException(409, 'Apple Pay via Stripe indisponível para este estabelecimento.')
     try:
-        dados = await stripe.conta_stripe(cfg, conta.conta)
-        dominio = await stripe.api(cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta)
+        consultar_conta = stripe.conta_stripe(cfg, conta.conta)
+        consultar_dominio_api = stripe.api(
+            cfg, 'GET', f'/v1/payment_method_domains/{conta.dominio_id}', conta=conta.conta,
+        )
         if payload.embutido:
             nome = urlsplit(cfg.destino_cliente).hostname
-            dominios = await stripe.api(cfg, 'GET', '/v1/payment_method_domains', conta=conta.conta,
-                                        params={'domain_name': nome, 'limit': 10})
+            dados, dominio, dominios = await asyncio.gather(
+                consultar_conta,
+                consultar_dominio_api,
+                stripe.api(cfg, 'GET', '/v1/payment_method_domains', conta=conta.conta,
+                           params={'domain_name': nome, 'limit': 10}),
+            )
             if not any(stripe.dominio_pronto(d, cfg, nome=nome) for d in dominios['data']):
                 raise HTTPException(409, 'Apple Pay indisponível neste domínio.')
+        else:
+            dados, dominio = await asyncio.gather(consultar_conta, consultar_dominio_api)
     except (httpx.HTTPError, ValueError) as exc:
         raise stripe.erro_stripe() from exc
     if not stripe.conta_pronta(dados) or not stripe.dominio_pronto(dominio, cfg):

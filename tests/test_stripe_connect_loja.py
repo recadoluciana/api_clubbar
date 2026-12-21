@@ -48,14 +48,30 @@ def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ati
     monkeypatch.setattr(stripe_apple_pay, '_resumo', lambda *args: (12, Decimal('10'), 'itens', []))
     monkeypatch.setattr(stripe_apple_pay, '_verificar_pagamentos_pendentes', Mock())
     monkeypatch.setattr(stripe_connect, 'garantir_sem_captura_stripe', Mock())
-    monkeypatch.setattr(stripe_connect, 'conta_stripe', AsyncMock())
     monkeypatch.setattr(stripe_connect, 'conta_pronta', lambda _: True)
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '')
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_CLIENTE_PILOTO', '')
     dominio = {'enabled': True, 'livemode': True, 'apple_pay': {'status': 'active'}}
-    chamadas = AsyncMock(side_effect=[{'domain_name': cfg.dominio, **dominio}, {
-        'data': [{'domain_name': 'app.exemplo.com', **dominio}] if dominio_ativo else [],
-    }])
+    consultas_iniciadas = set()
+    todas_iniciadas = asyncio.Event()
+
+    async def aguardar_consultas(consulta):
+        consultas_iniciadas.add(consulta)
+        if len(consultas_iniciadas) == 3:
+            todas_iniciadas.set()
+        await asyncio.wait_for(todas_iniciadas.wait(), timeout=2)
+
+    async def consultar_conta(*_):
+        await aguardar_consultas('conta')
+
+    async def consultar_dominio(_cfg, _metodo, caminho, **_):
+        await aguardar_consultas(caminho)
+        if caminho == '/v1/payment_method_domains/pmd_api':
+            return {'domain_name': cfg.dominio, **dominio}
+        return {'data': [{'domain_name': 'app.exemplo.com', **dominio}] if dominio_ativo else []}
+
+    monkeypatch.setattr(stripe_connect, 'conta_stripe', consultar_conta)
+    chamadas = AsyncMock(side_effect=consultar_dominio)
     monkeypatch.setattr(stripe_connect, 'api', chamadas)
     payload = stripe_apple_pay.IniciarIn(loja_id=loja_id, cliente_id=9, valor_total_confirmado=10, embutido=True)
     usuario = {'role': 'cliente', 'sub': '9'}
@@ -71,7 +87,8 @@ def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ati
         assert erro.value.status_code == 409
         db.add.assert_not_called()
     assert [c.args[1] for c in chamadas.await_args_list] == ['GET', 'GET']
-    assert chamadas.await_args.kwargs['params']['domain_name'] == 'app.exemplo.com'
+    chamadas.assert_any_await(cfg, 'GET', '/v1/payment_method_domains', conta=conta.conta,
+                             params={'domain_name': 'app.exemplo.com', 'limit': 10})
     with pytest.raises(HTTPException) as erro:
         asyncio.run(stripe_apple_pay.iniciar(payload.model_copy(update={'loja_id': 4}), Response(), db, usuario))
     assert erro.value.status_code == 404
