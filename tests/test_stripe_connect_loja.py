@@ -35,10 +35,11 @@ def test_checkout_embutido_permite_apenas_o_client_configurado(monkeypatch):
 
 
 @pytest.mark.parametrize('dominio_ativo', [True, False])
-def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ativo):
+@pytest.mark.parametrize('loja_id', [1, 2], ids=['motor-rock', 'forro-do-x'])
+def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ativo, loja_id):
     cfg = SimpleNamespace(origem='https://api.exemplo.com', destino_cliente='https://app.exemplo.com',
                           dominio='api.exemplo.com', segredo='exemplo' * 6, producao=True)
-    loja = SimpleNamespace(loja_id=2, vrtaxaprod=Decimal('2'))
+    loja = SimpleNamespace(loja_id=loja_id, vrtaxaprod=Decimal('2'))
     conta = SimpleNamespace(conta='acct_exemplo', dominio_id='pmd_api', titularfinanceiro_id=12)
     db = Mock()
     db.get.return_value = loja
@@ -56,7 +57,7 @@ def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ati
         'data': [{'domain_name': 'app.exemplo.com', **dominio}] if dominio_ativo else [],
     }])
     monkeypatch.setattr(stripe_connect, 'api', chamadas)
-    payload = stripe_apple_pay.IniciarIn(loja_id=2, cliente_id=9, valor_total_confirmado=10, embutido=True)
+    payload = stripe_apple_pay.IniciarIn(loja_id=loja_id, cliente_id=9, valor_total_confirmado=10, embutido=True)
     usuario = {'role': 'cliente', 'sub': '9'}
 
     if dominio_ativo:

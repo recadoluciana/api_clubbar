@@ -36,6 +36,7 @@ from app.services.validade_evento_produto import validar_itens_evento_para_compr
 PREFIXO = '/pagamentos/apple-pay/stripe'
 router = APIRouter(prefix=PREFIXO, tags=['Apple Pay via Stripe'])
 EMISSOR = 'clubbar-stripe-apple-pay'
+LOJA_MOTOR_ROCK = 1
 LOJA_FORRO_DO_X = 2
 SITUACOES_PENDENTES = ('CREATING', 'CREATING_PIX', 'ACTIVE', 'PENDING', 'IN_PROCESS', 'APPROVED', 'CONFIRMED', 'RECEIVED')
 
@@ -95,7 +96,7 @@ def disponivel(db, loja, usuario):
 
 
 def embutido_habilitado(loja_id):
-    return loja_id == LOJA_FORRO_DO_X
+    return loja_id in (LOJA_MOTOR_ROCK, LOJA_FORRO_DO_X)
 
 
 def _carrinho_travado(db, referencia):
