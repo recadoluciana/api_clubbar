@@ -161,20 +161,53 @@
       const express = elements.create('expressCheckout', {...(embutido ? {buttonHeight: 52} : {}), paymentMethods: {
         applePay: 'auto', googlePay: 'never', link: 'never', paypal: 'never', amazonPay: 'never', klarna: 'never',
       }});
-      express.on('ready', ({availablePaymentMethods}) => {
-        status.textContent = availablePaymentMethods?.applePay
-          ? 'Toque em Apple Pay para confirmar a compra.' : 'O Apple Pay está indisponível neste navegador.';
-        if (embutido && availablePaymentMethods?.applePay) status.hidden = true;
-        avisarCheckout(availablePaymentMethods?.applePay ? 'pronto' : 'indisponivel');
-      });
-      express.on('loaderror', () => avisarCheckout('indisponivel'));
       let autorizando = false;
+      let recebeuDisponibilidade = false;
+      let prazoDisponibilidade;
+
+      function mostrarApplePayIndisponivel() {
+        clearTimeout(prazoDisponibilidade);
+        prazoDisponibilidade = undefined;
+        if (autorizando || acompanhando || encerrado) return;
+        status.textContent = 'O Apple Pay está indisponível neste navegador.';
+        status.hidden = false;
+        avisarCheckout('indisponivel');
+      }
+
+      function atualizarDisponibilidade(disponivel) {
+        if (autorizando || acompanhando || encerrado) return;
+        if (!disponivel) {
+          if (embutido) {
+            // A disponibilidade da carteira pode chegar depois do primeiro evento da Stripe.
+            prazoDisponibilidade ??= setTimeout(mostrarApplePayIndisponivel, 3000);
+          } else {
+            mostrarApplePayIndisponivel();
+          }
+          return;
+        }
+        clearTimeout(prazoDisponibilidade);
+        prazoDisponibilidade = undefined;
+        status.textContent = 'Toque em Apple Pay para confirmar a compra.';
+        status.hidden = embutido;
+        avisarCheckout('pronto');
+      }
+
+      express.on('availablepaymentmethodschange', ({paymentMethods}) => {
+        recebeuDisponibilidade = true;
+        atualizarDisponibilidade(paymentMethods?.applePay?.available === true);
+      });
+      express.on('ready', ({availablePaymentMethods}) => {
+        if (!recebeuDisponibilidade) atualizarDisponibilidade(availablePaymentMethods?.applePay === true);
+      });
+      express.on('loaderror', mostrarApplePayIndisponivel);
       express.on('confirm', async event => {
         if (autorizando || event.expressPaymentType !== 'apple_pay') {
           event.paymentFailed();
           return;
         }
         autorizando = true;
+        clearTimeout(prazoDisponibilidade);
+        prazoDisponibilidade = undefined;
         avisarCheckout('processando');
         try {
           const envio = await elements.submit();
