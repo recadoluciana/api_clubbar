@@ -18,7 +18,7 @@
     .embutido h1, .embutido #valor, .embutido #voltar { display: none; }
     .embutido #status, .embutido #apple-pay, .embutido p { margin: 0; }
   </style>
-  <script src="https://js.stripe.com/v3/" defer></script>
+  <script src="https://js.stripe.com/endive/stripe.js" defer></script>
 </head>
 <body>
   <main>
@@ -39,6 +39,7 @@
     const verificar = document.getElementById('verificar');
     const voltar = document.getElementById('voltar');
     const elementoApplePay = document.getElementById('apple-pay');
+    const estadosEmConfirmacao = ['requires_capture', 'succeeded', 'processing'];
     let acompanhando = false;
     let encerrado = false;
     let ticket = fragmento;
@@ -141,23 +142,26 @@
         avisarCheckout('indisponivel');
         return;
       }
-      const config = await chamar('intent');
+      const config = await chamar('intent', {method: 'GET'});
       voltar.href = config.voltar;
       if (mostrarResultado(config)) return;
       const valor = document.getElementById('valor');
       valor.textContent = Number(config.valor).toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'});
       valor.hidden = false;
-      if (['requires_capture', 'succeeded', 'processing'].includes(config.status)) {
+      if (estadosEmConfirmacao.includes(config.status)) {
         await acompanhar(true);
         return;
       }
-      if (!config.client_secret || !window.ApplePaySession?.canMakePayments()) {
+      if (!window.ApplePaySession?.canMakePayments()) {
         status.textContent = 'Abra a compra em um dispositivo com Apple Pay configurado.';
         avisarCheckout('indisponivel');
         return;
       }
       const stripe = Stripe(config.chave_publica, {stripeAccount: config.conta, locale: 'pt-BR'});
-      const elements = stripe.elements({clientSecret: config.client_secret});
+      const elements = stripe.elements({
+        mode: 'payment', amount: config.valor_centavos, currency: 'brl',
+        captureMethod: 'manual', allowedPaymentMethodTypes: ['card'],
+      });
       const express = elements.create('expressCheckout', {...(embutido ? {buttonHeight: 52} : {}), paymentMethods: {
         applePay: 'auto', googlePay: 'never', link: 'never', paypal: 'never', amazonPay: 'never', klarna: 'never',
       }});
@@ -212,9 +216,17 @@
         try {
           const envio = await elements.submit();
           if (envio.error) throw new Error();
+          const intent = await chamar('autorizar');
+          if (mostrarResultado(intent)) return;
+          if (estadosEmConfirmacao.includes(intent.status)) {
+            express.unmount();
+            await acompanhar(true);
+            return;
+          }
+          if (!intent.client_secret) throw new Error();
           const retorno = new URL('retorno', location.href);
           if (embutido) retorno.searchParams.set('embutido', 'true');
-          const resultado = await stripe.confirmPayment({elements, redirect: 'if_required',
+          const resultado = await stripe.confirmPayment({elements, clientSecret: intent.client_secret, redirect: 'if_required',
             confirmParams: {return_url: retorno.href}});
           if (resultado.error) throw new Error();
         } catch (_) {

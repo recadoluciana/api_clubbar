@@ -94,6 +94,50 @@ def test_apple_pay_embutido_exige_dominio_ativo_da_loja(monkeypatch, dominio_ati
     assert erro.value.status_code == 404
 
 
+@pytest.mark.parametrize('metodo', ['GET', 'POST'])
+def test_abrir_apple_pay_nao_cria_intent_na_stripe(monkeypatch, metodo):
+    cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com')
+    checkout = SimpleNamespace(conta='acct_exemplo', valor=Decimal('14.40'), intent_id=None,
+                               status='ABERTO', expira_em=stripe_apple_pay._agora().replace(year=2099))
+    chamar_stripe = AsyncMock()
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_checkout_por_ticket', lambda *args: checkout)
+    monkeypatch.setattr(stripe_connect, 'api', chamar_stripe)
+    db = Mock()
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    app.dependency_overrides[stripe_apple_pay.get_db] = lambda: db
+
+    with TestClient(app) as cliente:
+        resposta = cliente.request(metodo, f'{stripe_apple_pay.PREFIXO}/intent')
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {'voltar': cfg.destino_cliente, 'conta': checkout.conta,
+                               'chave_publica': cfg.chave_publica, 'status': 'ABERTO',
+                               'valor': '14.40', 'valor_centavos': 1440, 'client_secret': None}
+    chamar_stripe.assert_not_awaited()
+    db.commit.assert_not_called()
+
+
+def test_abrir_apple_pay_retoma_intent_autorizado(monkeypatch):
+    cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com')
+    checkout = SimpleNamespace(conta='acct_exemplo', valor=Decimal('10.00'), intent_id='pi_exemplo',
+                               referencia='compra1', status='CAPTURANDO', producao=False,
+                               vrtaxaclubbar=Decimal('0.20'))
+    consultar = AsyncMock(return_value=_intent(checkout, 'requires_capture'))
+    monkeypatch.setattr(stripe_apple_pay, '_configurar', lambda: cfg)
+    monkeypatch.setattr(stripe_apple_pay, '_checkout_por_ticket', lambda *args: checkout)
+    monkeypatch.setattr(stripe_connect, 'api', consultar)
+
+    resultado = asyncio.run(stripe_apple_pay.consultar_configuracao(
+        SimpleNamespace(method='GET'), Response(), Mock()))
+
+    assert resultado['status'] == 'requires_capture'
+    assert resultado['client_secret'] is None
+    consultar.assert_awaited_once_with(cfg, 'GET', '/v1/payment_intents/pi_exemplo',
+                                      conta=checkout.conta, params={'expand[]': 'latest_charge'})
+
+
 @pytest.mark.parametrize(('percentual', 'centavos'), [('2', 20), ('3.75', 38), ('0', 0)])
 def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centavos):
     cfg = SimpleNamespace(chave_publica='pk_test_exemplo', destino_cliente='https://app.exemplo.com', producao=False)
@@ -107,16 +151,26 @@ def test_intent_direto_calcula_comissao_por_loja(monkeypatch, percentual, centav
     monkeypatch.setattr(stripe_apple_pay, '_checkout_por_ticket', lambda *args: checkout)
     monkeypatch.setattr(stripe_connect, 'api', criar)
 
-    asyncio.run(stripe_apple_pay.preparar_intent(Mock(), Response(), Mock()))
+    db = Mock()
+    app = FastAPI()
+    app.include_router(stripe_apple_pay.router)
+    app.dependency_overrides[stripe_apple_pay.get_db] = lambda: db
+    with TestClient(app) as cliente:
+        resposta = cliente.post(f'{stripe_apple_pay.PREFIXO}/autorizar')
+        repeticao = cliente.post(f'{stripe_apple_pay.PREFIXO}/autorizar')
 
-    assert criar.call_args.args == (cfg, 'POST', '/v1/payment_intents')
-    assert criar.call_args.kwargs['conta'] == checkout.conta
-    assert criar.call_args.kwargs['dados']['amount'] == 1000
-    assert criar.call_args.kwargs['dados']['capture_method'] == 'manual'
-    assert criar.call_args.kwargs['dados']['allowed_payment_method_types[]'] == 'card'
-    assert 'payment_method_types[]' not in criar.call_args.kwargs['dados']
-    assert criar.call_args.kwargs['chave'] == 'clubbar-compra1-criar'
-    assert criar.call_args.kwargs['dados'].get('application_fee_amount', 0) == centavos
+    assert resposta.status_code == 200
+    assert repeticao.status_code == 200
+    criacao, consulta = criar.await_args_list
+    assert consulta.args == (cfg, 'GET', '/v1/payment_intents/pi_exemplo')
+    assert criacao.args == (cfg, 'POST', '/v1/payment_intents')
+    assert criacao.kwargs['conta'] == checkout.conta
+    assert criacao.kwargs['dados']['amount'] == 1000
+    assert criacao.kwargs['dados']['capture_method'] == 'manual'
+    assert criacao.kwargs['dados']['allowed_payment_method_types[]'] == 'card'
+    assert 'payment_method_types[]' not in criacao.kwargs['dados']
+    assert criacao.kwargs['chave'] == 'clubbar-compra1-criar'
+    assert criacao.kwargs['dados'].get('application_fee_amount', 0) == centavos
 
 
 def _intent(checkout, status, *, comissao=20, carteira='apple_pay'):
