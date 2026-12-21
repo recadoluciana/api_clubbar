@@ -93,7 +93,11 @@ def test_confirmacao_mercado_pago_gera_par_e_consome_reserva(monkeypatch):
         db.commit()
         itens = [{'produto_id': 3, 'produto_brinde_id': 4, 'campanha_id': 1,
                   'qtitcarrinho': 1, 'vrprecoprod': 5, 'pctaxaitvenda': 0}]
-        monkeypatch.setattr(venda_gateway_service, 'get_carrinho', lambda *_: {'carrinho_id': 1, 'itens': itens})
+        def buscar_carrinho(*_, commit_revisao):
+            assert commit_revisao is False
+            return {'carrinho_id': 1, 'itens': itens}
+
+        monkeypatch.setattr(venda_gateway_service, 'get_carrinho', buscar_carrinho)
         monkeypatch.setattr(venda_gateway_service, 'confirmar_uso', lambda *_: None)
         monkeypatch.setattr(venda_gateway_service, 'gerar_cashback_venda', lambda *_: None)
         monkeypatch.setattr(pagamentos, 'obter_token_mercado_pago_loja', AsyncMock(return_value=('token', None)))

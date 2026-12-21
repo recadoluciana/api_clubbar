@@ -198,7 +198,7 @@ async def criar_venda_paga_por_carrinho_gateway(
         carrinho_db.cliente_id,
         carrinho_db.loja_id,
         carrinho_db.usuario_id,
-        **({'commit_revisao': False} if gateway == 'STRIPE' else {}),
+        **({'commit_revisao': False} if gateway in {'MERCADO_PAGO', 'STRIPE'} else {}),
     )
 
     if not carrinho:

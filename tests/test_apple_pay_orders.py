@@ -247,7 +247,7 @@ def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_s
     monkeypatch.setattr(venda_gateway_service, "criar_venda_paga_por_carrinho_gateway",
                         criar_venda_paga_por_carrinho_gateway)
     monkeypatch.setattr(venda_gateway_service, "criar_ou_obter_venda_idempotente", gravar)
-    monkeypatch.setattr(venda_gateway_service, "get_carrinho", lambda *_: {"itens": [
+    monkeypatch.setattr(venda_gateway_service, "get_carrinho", lambda *_, **__: {"itens": [
         {"produto_id": 71, "qtitcarrinho": 2, "vrprecoprod": 5, "pctaxaitvenda": 2},
     ]})
     monkeypatch.setattr(venda_gateway_service, "set_venda_como_paga", Mock())

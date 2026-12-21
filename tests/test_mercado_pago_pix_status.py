@@ -109,6 +109,43 @@ def test_consulta_repetida_nao_cria_segunda_venda(consulta):
     consulta.por_id.assert_awaited_once()
 
 
+def test_cartao_reconhece_venda_confirmada_pelo_webhook_durante_consulta(consulta):
+    consulta.checkout.metodo_solicitado = 'CREDIT_CARD'
+    consulta.criar_venda.side_effect = HTTPException(409, 'Carrinho já fechado')
+
+    def carregar_confirmacao(checkout, *, with_for_update):
+        assert with_for_update is True
+        consulta.por_id.assert_awaited_once()
+        checkout.status = 'APPROVED'
+        checkout.venda_id = 42
+        checkout.dsorigemconfirmacao = 'WEBHOOK'
+
+    consulta.db.refresh.side_effect = carregar_confirmacao
+
+    assert consultar(consulta) == {
+        'pagamento_id': 'pix-123', 'status': 'PAGO', 'venda_id': 42, 'loja_id': 1,
+    }
+    assert consulta.checkout.dsorigemconfirmacao == 'WEBHOOK'
+    consulta.db.refresh.assert_called_once_with(consulta.checkout, with_for_update=True)
+    consulta.criar_venda.assert_not_awaited()
+    consulta.notificar.assert_called_once_with(consulta.db, consulta.checkout)
+
+
+def test_cartao_aprovado_em_checkout_cancelado_durante_consulta_exige_conciliacao(consulta):
+    consulta.checkout.metodo_solicitado = 'CREDIT_CARD'
+
+    def carregar_cancelamento(checkout, *, with_for_update):
+        checkout.status = 'CANCELLED'
+
+    consulta.db.refresh.side_effect = carregar_cancelamento
+
+    with pytest.raises(HTTPException) as erro:
+        consultar(consulta)
+    assert erro.value.status_code == 409
+    consulta.criar_venda.assert_not_awaited()
+    consulta.db.commit.assert_not_called()
+
+
 def test_aprovacao_sem_venda_nao_e_reportada_como_compra_concluida(consulta):
     consulta.criar_venda.return_value = {'ok': True}
     with pytest.raises(HTTPException) as erro:
