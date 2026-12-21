@@ -151,7 +151,7 @@ def _checkout_por_ticket(db, cfg, request):
     except (ValueError, JWTError) as exc:
         raise HTTPException(403, 'Reabra o Apple Pay pelo checkout do Clubbar.') from exc
     checkout = db.get(CheckoutStripe, claims['sub'])
-    if not checkout or checkout.producao != cfg.producao:
+    if not checkout or checkout.metodo == 'PIX' or checkout.producao != cfg.producao:
         raise HTTPException(404, 'Tentativa de pagamento indisponível.')
     return checkout
 
@@ -454,7 +454,7 @@ def consultar_situacao(request: Request, response: Response, db: Session = Depen
 
 def _checkout_do_cliente(db, cfg, referencia, usuario):
     checkout = db.get(CheckoutStripe, referencia)
-    if not checkout or checkout.producao != cfg.producao:
+    if not checkout or checkout.metodo == 'PIX' or checkout.producao != cfg.producao:
         raise HTTPException(404, 'Tentativa de pagamento indisponível.')
     exigir_cliente_autenticado(usuario, checkout.cliente_id)
     return checkout
@@ -532,7 +532,12 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
                                                       producao=cfg.producao).first()
         if checkout:
             try:
-                await _processar(db, cfg, checkout)
+                if checkout.metodo == 'PIX':
+                    from app.services import stripe_pix
+
+                    await stripe_pix.processar(db, cfg, checkout)
+                else:
+                    await _processar(db, cfg, checkout)
             except (httpx.HTTPError, ValueError) as exc:
                 raise stripe.erro_stripe() from exc
     return {'ok': True}

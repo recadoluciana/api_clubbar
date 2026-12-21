@@ -87,7 +87,7 @@ from app.services.cashback_service import reservar_uso, vincular_uso_ao_checkout
 from app.services.onboarding_parceiro_service import validar_publicacao_loja
 from app.services.asaas_split_service import obter_conta_asaas_da_loja, montar_splits_pagamento
 from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
-from app.services import apple_pay_orders, stripe_apple_pay_piloto
+from app.services import apple_pay_orders, stripe_apple_pay_piloto, stripe_pix
 from app.services.stripe_connect import garantir_sem_captura_stripe
 from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
@@ -854,6 +854,8 @@ async def pagar_mercado_pago_cliente(
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
+    if payload.dsmetodopag == 'PIX' and stripe_pix.habilitado(payload.loja_id):
+        return await stripe_pix.iniciar(db, payload, usuario)
     return await _pagar_produtos_mp(payload, db, usuario, usar_orders=False)
 
 
@@ -1314,6 +1316,9 @@ async def consultar_status_checkout_mercado_pago(
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
+    referencia_pix = stripe_pix.referencia(preference_id)
+    if referencia_pix:
+        return await stripe_pix.consultar(db, referencia_pix, usuario)
     checkout = db.query(CheckoutMercadoPago).filter(
         CheckoutMercadoPago.preference_id == preference_id
     ).first()
@@ -1329,6 +1334,9 @@ async def cancelar_pix_mercado_pago_para_editar(
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
 ):
+    referencia_pix = stripe_pix.referencia(preference_id)
+    if referencia_pix:
+        return await stripe_pix.consultar(db, referencia_pix, usuario, cancelar=True)
     checkout = db.query(CheckoutMercadoPago).filter(
         CheckoutMercadoPago.preference_id == preference_id
     ).with_for_update().first()
@@ -2312,4 +2320,5 @@ async def reconciliar_pagamentos_pendentes_mercado_pago(
                 )
 
 
+    confirmados.extend(await stripe_pix.reconciliar(db, cliente_id))
     return {'ok': True, 'pagamentos_confirmados': confirmados}

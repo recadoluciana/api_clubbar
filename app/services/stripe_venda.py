@@ -30,7 +30,7 @@ def _ratear_comissao(db, checkout, total):
         raise HTTPException(409, 'Os itens da venda não correspondem ao total da compra.')
 
 
-def preparar_venda(db, checkout, loja, itens, total):
+def preparar_venda(db, checkout, loja, itens, total, *, metodo='APPLE_PAY'):
     venda = Venda(loja_id=loja.loja_id, organizacao_id=loja.organizacao_id,
                   cliente_id=checkout.cliente_id, carrinho_id=checkout.carrinho_id,
                   tipovenda='PRODUTO', sitvenda='PENDENTE', totalvenda=total)
@@ -47,7 +47,7 @@ def preparar_venda(db, checkout, loja, itens, total):
         vincular_uso_ao_checkout(db, debitos, checkout)
     reservar_para_pagamento(db, itens=itens, carrinho_id=checkout.carrinho_id, referencia=checkout.referencia)
     adicionar_itens_produto_venda(db, venda_id=venda.venda_id, itens=itens)
-    db.add(PagVenda(venda_id=venda.venda_id, provedor='STRIPE', dsmetodopag='APPLE_PAY',
+    db.add(PagVenda(venda_id=venda.venda_id, provedor='STRIPE', dsmetodopag=metodo,
                     sitpagvenda='PENDENTE', vrpagvenda=checkout.valor, checkout_id=checkout.intent_id,
                     idtransacaopagvenda=checkout.intent_id, reference_id=checkout.referencia))
     db.flush()
