@@ -109,8 +109,18 @@ def test_consulta_repetida_nao_cria_segunda_venda(consulta):
     consulta.por_id.assert_awaited_once()
 
 
-def test_cartao_reconhece_venda_confirmada_pelo_webhook_durante_consulta(consulta):
+@pytest.mark.parametrize('status_provedor,id_provedor', [
+    ('approved', 123),
+    ('approved', 999),
+    ('rejected', 123),
+])
+def test_cartao_reconhece_venda_confirmada_pelo_webhook_durante_consulta(
+    consulta, status_provedor, id_provedor,
+):
     consulta.checkout.metodo_solicitado = 'CREDIT_CARD'
+    consulta.checkout.cliente_id = 2
+    consulta.db.query.return_value.filter.return_value.first.return_value = consulta.checkout
+    consulta.por_id.return_value.update(status=status_provedor, id=id_provedor)
     consulta.criar_venda.side_effect = HTTPException(409, 'Carrinho já fechado')
 
     def carregar_confirmacao(checkout, *, with_for_update):
@@ -122,12 +132,19 @@ def test_cartao_reconhece_venda_confirmada_pelo_webhook_durante_consulta(consult
 
     consulta.db.refresh.side_effect = carregar_confirmacao
 
-    assert consultar(consulta) == {
+    resposta = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago(
+        preference_id=consulta.checkout.preference_id,
+        db=consulta.db,
+        usuario={'role': 'cliente', 'sub': '2'},
+    ))
+    assert resposta == {
         'pagamento_id': 'pix-123', 'status': 'PAGO', 'venda_id': 42, 'loja_id': 1,
     }
     assert consulta.checkout.dsorigemconfirmacao == 'WEBHOOK'
     consulta.db.refresh.assert_called_once_with(consulta.checkout, with_for_update=True)
     consulta.criar_venda.assert_not_awaited()
+    pagamentos.cancelar_uso_pendente.assert_not_called()
+    consulta.db.commit.assert_called_once()
     consulta.notificar.assert_called_once_with(consulta.db, consulta.checkout)
 
 
