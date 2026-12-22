@@ -1,6 +1,7 @@
 from app.services.lead_documento_service import tratar_integridade_documento
 from app.services.contrato_automatico import (
     atualizar_contrato_pendente,
+    contrato_base,
     garantir_contrato,
 )
 #portalparceiro.py
@@ -467,8 +468,13 @@ def obter_resumo(
             .order_by(LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc())
             .all()
         )
+        substituidos = {
+            contrato.contratoorigem_id: contrato.leadestabelecimentocontrato_id
+            for contrato in contratos
+            if contrato.tipoinstrumento == "SUBSTITUICAO" and contrato.status == "ACEITO"
+        }
         for contrato in contratos:
-            contrato_cobranca_id = contrato.contratoorigem_id or contrato.leadestabelecimentocontrato_id
+            contrato_cobranca_id = contrato_base(db, contrato).leadestabelecimentocontrato_id
             cobranca = db.query(CobrancaImplantacao).filter(
                 CobrancaImplantacao.leadestabelecimentocontrato_id
                 == contrato_cobranca_id
@@ -482,6 +488,7 @@ def obter_resumo(
                     "leadestabelecimentocontrato_id": contrato.leadestabelecimentocontrato_id,
                     "tipoinstrumento": contrato.tipoinstrumento or "ORIGINAL",
                     "contratoorigem_id": contrato.contratoorigem_id,
+                    "substituido_por_id": substituidos.get(contrato.leadestabelecimentocontrato_id),
                     "nrretificacao": contrato.nrretificacao,
                     "dsjustificativa": contrato.dsjustificativa,
                     "versao": contrato.versao,

@@ -19,6 +19,11 @@ from app.services.contrato_automatico import (
     LeadEstabelecimentoContrato, garantir_contrato, preencher_contrato_portal,
 )
 from app.routers.contratolead import EnderecoContratoPortal, LeadEstabelecimentoContratoCreate, RetificacaoContratoIn, aceitar_contrato, atualizar_endereco_contrato_portal, criar_contrato, criar_retificacao, cancelar_retificacao, previsualizar_contrato, previsualizar_retificacao
+from app.routers.contratolead import (
+    ContratoSubstitutivoIn, cancelar_contrato_substitutivo, contrato_pdf_admin,
+    disponibilizar_contrato_substitutivo,
+)
+from app.services.contrato_automatico import contrato_integral_vigente
 
 
 @compiles(BigInteger, "sqlite")
@@ -358,6 +363,69 @@ class ContratoAutomaticoTest(unittest.TestCase):
         )
         dados.update(alteracoes)
         return RetificacaoContratoIn(**dados)
+
+    def test_contrato_integral_substitui_o_anterior_so_apos_aceite(self):
+        original = self.contrato_aceito()
+        id_original = original.leadestabelecimentocontrato_id
+        texto_original, hash_original, aceite_original = original.conteudocontrato, original.hashdocumento, original.dtaceite
+        termo = criar_retificacao(1, self.dados_retificacao(
+            vrtaxaprod="2.00", vranuidade="690.00", vrmensalidade="0.00",
+            prazo_taxa_produtos_meses=1, prazo_mensalidade_meses=1,
+        ), {}, self.db)
+        req = Request({"type": "http", "client": ("127.0.0.1", 123)})
+        asyncio.run(aceitar_contrato(termo["leadestabelecimentocontrato_id"], req, self.db.get(LeadParceiro, 1), self.db))
+        dados = ContratoSubstitutivoIn(
+            contrato_vigente_id=id_original,
+            conteudocontrato=texto_original + "\nO contrato passa a substituir a versão anterior somente após seu aceite.",
+        )
+        novo = disponibilizar_contrato_substitutivo(1, dados, {}, self.db)
+        id_novo = novo["leadestabelecimentocontrato_id"]
+        self.assertEqual(novo["status"], "ENVIADO")
+        self.assertEqual(novo["tipoinstrumento"], "SUBSTITUICAO")
+        self.assertEqual(novo["contratoorigem_id"], id_original)
+        self.assertEqual(novo["vrtaxaprod"], 2)
+        self.assertEqual(novo["prazo_mensalidade_meses"], 1)
+        self.assertEqual(novo["conteudocontrato"], dados.conteudocontrato)
+        self.assertEqual(contrato_integral_vigente(self.db, 1).leadestabelecimentocontrato_id, id_original)
+        self.assertEqual(disponibilizar_contrato_substitutivo(1, dados, {}, self.db)["leadestabelecimentocontrato_id"], id_novo)
+        with self.assertRaises(HTTPException) as pendente:
+            criar_retificacao(1, self.dados_retificacao(), {}, self.db)
+        self.assertEqual(pendente.exception.status_code, 409)
+
+        outro = LeadParceiro(nmresponsavel="Outro", telefone="11999990001", email="outro@example.com")
+        self.db.add(outro)
+        self.db.commit()
+        with self.assertRaises(HTTPException) as sem_acesso:
+            asyncio.run(aceitar_contrato(id_novo, req, outro, self.db))
+        self.assertEqual(sem_acesso.exception.status_code, 404)
+
+        with patch("app.routers.contratolead._converter_apos_assinatura") as converter:
+            resposta = asyncio.run(aceitar_contrato(id_novo, req, self.db.get(LeadParceiro, 1), self.db))
+            self.assertEqual(resposta["status"], "ACEITO")
+            self.assertEqual(asyncio.run(aceitar_contrato(id_novo, req, self.db.get(LeadParceiro, 1), self.db))["dtaceite"], resposta["dtaceite"])
+        converter.assert_not_called()
+        self.assertEqual(contrato_integral_vigente(self.db, 1).leadestabelecimentocontrato_id, id_novo)
+        self.assertEqual((original.conteudocontrato, original.hashdocumento, original.dtaceite, original.status),
+                         (texto_original, hash_original, aceite_original, "ACEITO"))
+        self.assertEqual(self.est.dtaceite, aceite_original)
+        self.assertEqual(contrato_pdf_admin(id_original, {}, self.db).media_type, "application/pdf")
+        self.assertEqual(contrato_pdf_admin(id_novo, {}, self.db).media_type, "application/pdf")
+        self.assertIn(f"Contrato nº {id_novo}", previsualizar_retificacao(1, self.dados_retificacao(), {}, self.db)["conteudocontrato"])
+
+    def test_contrato_substitutivo_cancelado_preserva_o_vigente(self):
+        original = self.contrato_aceito()
+        dados = ContratoSubstitutivoIn(
+            contrato_vigente_id=original.leadestabelecimentocontrato_id,
+            conteudocontrato=original.conteudocontrato + "\nConsolidação do contrato da parceria para nova assinatura.",
+        )
+        novo = disponibilizar_contrato_substitutivo(1, dados, {}, self.db)
+        id_novo = novo["leadestabelecimentocontrato_id"]
+        self.assertEqual(cancelar_contrato_substitutivo(id_novo, {}, self.db)["status"], "CANCELADO")
+        req = Request({"type": "http", "client": ("127.0.0.1", 123)})
+        with self.assertRaises(HTTPException) as bloqueado:
+            asyncio.run(aceitar_contrato(id_novo, req, self.db.get(LeadParceiro, 1), self.db))
+        self.assertEqual(bloqueado.exception.status_code, 409)
+        self.assertEqual(contrato_integral_vigente(self.db, 1).leadestabelecimentocontrato_id, dados.contrato_vigente_id)
 
     def test_retificacao_preserva_original_e_so_aplica_apos_novo_aceite(self):
         original = self.contrato_aceito()
