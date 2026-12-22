@@ -1268,22 +1268,26 @@ async def _consultar_status_checkout_mercado_pago(
             access_token=token, external_reference=checkout.external_reference, incluir_pendentes=True
         )
     status_pagamento = str((pagamento or {}).get('status') or '').lower()
-    if status_pagamento in {'rejected', 'cancelled', 'canceled', 'expired'}:
-        if (checkout.payment_id and str(pagamento.get('id') or '') != str(checkout.payment_id)) or str(pagamento.get('external_reference') or '') != str(checkout.external_reference):
-            raise HTTPException(409, 'Identificação Mercado Pago divergente.')
-        db.refresh(checkout, with_for_update=True)
-        if not checkout.venda_id:
-            checkout.status = status_pagamento.upper()
-            checkout.payment_id = str(pagamento.get('id') or '') or checkout.payment_id
-            cancelar_uso_pendente(db, checkout)
-            liberar_reserva(db, referencia=checkout.external_reference)
-            db.commit()
-        return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
-    if not pagamento or status_pagamento != 'approved':
+    encerrado = status_pagamento in {'rejected', 'cancelled', 'canceled', 'expired'}
+    if not encerrado and status_pagamento != 'approved':
         return {'pagamento_id': preference_id, 'status': 'PENDENTE'}
 
-    # O webhook pode ter concluído a mesma venda enquanto consultávamos o provedor.
+    # O webhook pode ter concluído este checkout durante a consulta ao provedor.
     db.refresh(checkout, with_for_update=True)
+    if checkout.venda_id:
+        db.commit()
+        return _responder_checkout_mercado_pago_pago(db, checkout)
+
+    if encerrado:
+        if (checkout.payment_id and str(pagamento.get('id') or '') != str(checkout.payment_id)) or str(pagamento.get('external_reference') or '') != str(checkout.external_reference):
+            raise HTTPException(409, 'Identificação Mercado Pago divergente.')
+        checkout.status = status_pagamento.upper()
+        checkout.payment_id = str(pagamento.get('id') or '') or checkout.payment_id
+        cancelar_uso_pendente(db, checkout)
+        liberar_reserva(db, referencia=checkout.external_reference)
+        db.commit()
+        return {'pagamento_id': preference_id, 'status': 'CANCELADO'}
+
     if checkout.payment_id and str(pagamento.get('id') or '') != str(checkout.payment_id):
         raise HTTPException(409, 'Identificador Mercado Pago divergente.')
     recebido = Decimal(str(pagamento.get('transaction_amount') or 0)).quantize(Decimal('0.01'))
@@ -1292,9 +1296,6 @@ async def _consultar_status_checkout_mercado_pago(
         raise HTTPException(409, 'Valor aprovado no Mercado Pago diverge da venda.')
     if str(pagamento.get('external_reference') or '') != str(checkout.external_reference):
         raise HTTPException(409, 'Referência Mercado Pago divergente.')
-    if checkout.venda_id:
-        db.commit()
-        return _responder_checkout_mercado_pago_pago(db, checkout)
     if str(checkout.status).upper() in {'CANCELLED', 'CANCELED', 'EXPIRED', 'REFUNDED'}:
         raise HTTPException(409, 'Pagamento aprovado em checkout encerrado. É necessária a conciliação.')
 
