@@ -415,6 +415,7 @@ def listar_todas_lojas_ativas(
             Cidade.nmcidade,
             Loja.aberto24x7,
             Loja.atendimentofisico,
+            Loja.vendaprodutos,
             Loja.idvalidadeprod,
             Loja.nrtelloja,
             Loja.urllogoloja,
@@ -459,6 +460,7 @@ def listar_todas_lojas_ativas(
             "nmcidade": r.nmcidade or "",
             "aberto24x7": r.aberto24x7,
             "atendimentofisico": r.atendimentofisico,
+            "vendaprodutos": r.vendaprodutos,
             "idvalidadeprod": r.idvalidadeprod,
             "nrtelloja": r.nrtelloja,
             "urllogoloja": f"{r.urllogoloja}" if r.urllogoloja else None,
@@ -612,6 +614,9 @@ def dados_loja(loja_id: int, request: Request, db: Session = Depends(get_db)):
             Loja.nrendeloja,
             Loja.dsbairroloja,
             Loja.aberto24x7,
+            Loja.atendimentofisico,
+            Loja.vendaprodutos,
+            CashbackConfig.exibemensagemcompra,
             Loja.idvalidadeprod,
             Loja.nrtelloja,
             Loja.dsinstaloja,
@@ -631,6 +636,11 @@ def dados_loja(loja_id: int, request: Request, db: Session = Depends(get_db)):
             LeadEstabelecimento.leadestabelecimento_id == Loja.leadestabelecimento_id,
         )
         .outerjoin(Cidade, Cidade.cidade_id == Loja.cidade_id)
+        .outerjoin(
+            CashbackConfig,
+            (CashbackConfig.loja_id == Loja.loja_id)
+            & (CashbackConfig.organizacao_id == Loja.organizacao_id),
+        )
         .filter(Loja.loja_id == loja_id)
         .first()
     )
@@ -651,6 +661,9 @@ def dados_loja(loja_id: int, request: Request, db: Session = Depends(get_db)):
         "nrendeloja": row.nrendeloja,
         "dsbairroloja": row.dsbairroloja,
         "aberto24x7": row.aberto24x7,
+        "atendimentofisico": row.atendimentofisico,
+        "vendaprodutos": row.vendaprodutos,
+        "exibemensagemcompra": bool(row.exibemensagemcompra),
         "idvalidadeprod": row.idvalidadeprod,
         "nrtelloja": row.nrtelloja,
         "emailcontato": (row.emailorganizacao or "").strip(),

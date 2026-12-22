@@ -1234,6 +1234,8 @@ def _responder_checkout_mercado_pago_pago(db: Session, checkout: CheckoutMercado
         'status': 'PAGO',
         'venda_id': checkout.venda_id,
         'loja_id': checkout.loja_id,
+        'tipo_compra': 'INGRESSO' if checkout.reserva_ingresso_id else 'PRODUTO',
+        'cashback_gerado': _valor_cashback_gerado(db, checkout.venda_id),
     }
 
 
@@ -1327,6 +1329,7 @@ async def _consultar_status_checkout_mercado_pago(
         'venda_id': resultado.get('venda_id'),
         'cashback_gerado': resultado.get('cashback_gerado', 0),
         'loja_id': getattr(checkout, 'loja_id', None),
+        'tipo_compra': 'INGRESSO' if checkout.reserva_ingresso_id else 'PRODUTO',
     }
 
 

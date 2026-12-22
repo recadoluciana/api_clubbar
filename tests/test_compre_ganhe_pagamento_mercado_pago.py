@@ -65,6 +65,7 @@ def test_pix_mercado_pago_reserva_e_rejeicao_libera(monkeypatch):
 from app.models.venda import Venda
 from app.models.itvenda import ItVenda
 from app.models.pagvenda import PagVenda
+from app.models.cashback_movimento import CashbackMovimento
 from app.models.beneficio_produto import BeneficioProdutoResgate
 from app.services import venda_gateway_service
 
@@ -72,7 +73,7 @@ from app.services import venda_gateway_service
 def test_confirmacao_mercado_pago_gera_par_e_consome_reserva(monkeypatch):
     engine = create_engine('sqlite://')
     for model in (BeneficioProdutoCampanha, BeneficioProdutoResgate, Produto, Cliente, Loja,
-                  Carrinho, ItCarrinho, ReservaCompreGanhe, CheckoutMercadoPago, Venda, ItVenda, PagVenda):
+                  Carrinho, ItCarrinho, ReservaCompreGanhe, CheckoutMercadoPago, Venda, ItVenda, PagVenda, CashbackMovimento):
         model.__table__.create(engine)
     with Session(engine, autoflush=False) as db:
         db.add_all([

@@ -14,7 +14,7 @@ from app.services import venda_gateway_service
 def consulta(monkeypatch):
     checkout = SimpleNamespace(
         preference_id='pix-123', payment_id='123', venda_id=None,
-        loja_id=1, lojamercadopago_id=7, carrinho_id=22,
+        loja_id=1, lojamercadopago_id=7, carrinho_id=22, reserva_ingresso_id=None,
         external_reference='pedido-original', status='PENDING', valor=Decimal('5.00'),
     )
     db = Mock()
@@ -26,6 +26,8 @@ def consulta(monkeypatch):
     por_referencia = AsyncMock(return_value=por_id.return_value.copy())
     criar_venda = AsyncMock(return_value={'venda_id': 42})
     notificar = Mock()
+    valor_cashback = Mock(return_value=0.25)
+    monkeypatch.setattr(pagamentos, '_valor_cashback_gerado', valor_cashback)
     monkeypatch.setattr(pagamentos, 'obter_token_mercado_pago_loja', token)
     monkeypatch.setattr(pagamentos, 'buscar_pagamento_mercado_pago_por_id', por_id)
     monkeypatch.setattr(pagamentos, 'buscar_pagamento_mercado_pago', por_referencia)
@@ -35,6 +37,7 @@ def consulta(monkeypatch):
     return SimpleNamespace(
         checkout=checkout, db=db, token=token, por_id=por_id,
         por_referencia=por_referencia, criar_venda=criar_venda, notificar=notificar,
+        valor_cashback=valor_cashback,
     )
 
 
@@ -63,7 +66,7 @@ def test_pagamento_encerrado_libera_cashback_sem_criar_venda(consulta, status):
 def test_pix_aprovado_consulta_id_na_conta_original_e_libera_compra(consulta):
     assert consultar(consulta) == {
         'pagamento_id': 'pix-123', 'status': 'PAGO', 'venda_id': 42,
-        'cashback_gerado': 0, 'loja_id': 1,
+        'cashback_gerado': 0, 'loja_id': 1, 'tipo_compra': 'PRODUTO',
     }
     consulta.token.assert_awaited_once_with(consulta.db, 1, lojamercadopago_id=7)
     consulta.por_id.assert_awaited_once_with(access_token='token-conta-original', payment_id='123')
@@ -139,8 +142,10 @@ def test_cartao_reconhece_venda_confirmada_pelo_webhook_durante_consulta(
     ))
     assert resposta == {
         'pagamento_id': 'pix-123', 'status': 'PAGO', 'venda_id': 42, 'loja_id': 1,
+        'cashback_gerado': 0.25, 'tipo_compra': 'PRODUTO',
     }
     assert consulta.checkout.dsorigemconfirmacao == 'WEBHOOK'
+    consulta.valor_cashback.assert_called_once_with(consulta.db, 42)
     consulta.db.refresh.assert_called_once_with(consulta.checkout, with_for_update=True)
     consulta.criar_venda.assert_not_awaited()
     pagamentos.cancelar_uso_pendente.assert_not_called()

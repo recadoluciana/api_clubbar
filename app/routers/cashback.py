@@ -20,6 +20,7 @@ router = APIRouter(prefix="/cashback", tags=["Cashback"])
 
 class CashbackConfigIn(BaseModel):
     sitcashback: str = "INATIVO"
+    exibemensagemcompra: bool | None = None
     pccashback: Decimal = Field(default=Decimal("0"), ge=0, le=100)
     vrmincompra: Decimal = Field(default=Decimal("0"), ge=0)
     vrmaxcashback: Decimal | None = Field(default=None, ge=0)
@@ -35,6 +36,7 @@ def _config_out(config: CashbackConfig) -> dict:
         "organizacao_id": config.organizacao_id,
         "loja_id": config.loja_id,
         "sitcashback": config.sitcashback,
+        "exibemensagemcompra": config.exibemensagemcompra,
         "pccashback": float(config.pccashback or 0),
         "vrmincompra": float(config.vrmincompra or 0),
         "vrmaxcashback": (
@@ -89,6 +91,8 @@ def atualizar_configuracao(
 
     config = obter_ou_criar_config(db, loja.organizacao_id, loja.loja_id)
     config.sitcashback = status
+    if dados.exibemensagemcompra is not None:
+        config.exibemensagemcompra = dados.exibemensagemcompra
     config.pccashback = dinheiro(dados.pccashback)
     config.vrmincompra = dinheiro(dados.vrmincompra)
     config.vrmaxcashback = (
