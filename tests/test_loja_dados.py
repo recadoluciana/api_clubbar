@@ -13,7 +13,8 @@ class LojaDadosTest(unittest.TestCase):
         colunas = []
         row = SimpleNamespace(
             loja_id=4, organizacao_id=1, estado_id=1, nmorganizacao="Grupo",
-            nmloja="Loja", endloja="Rua", nrceploja="30130000", nrendeloja="10",
+            nmloja="Loja", atendimentofisico="S", vendaprodutos="S",
+            exibemensagemcompra=True, endloja="Rua", nrceploja="30130000", nrendeloja="10",
             dsbairroloja="Centro", aberto24x7="N", idvalidadeprod="S",
             nrtelloja="1133333333", dsinstaloja=None, dsrefeloja=None,
             complementoloja=None, cidade_id=1, nmcidade="Cidade",
@@ -23,7 +24,7 @@ class LojaDadosTest(unittest.TestCase):
             telefone_lead="11888888888", permiteentrega=False,
         )
         consulta = Mock()
-        consulta.join.return_value.outerjoin.return_value.outerjoin.return_value.filter.return_value.first.return_value = row
+        consulta.join.return_value.outerjoin.return_value.outerjoin.return_value.outerjoin.return_value.filter.return_value.first.return_value = row
         db = Mock()
         db.query.side_effect = lambda *args: colunas.extend(args) or consulta
         request = Request({"type": "http", "scheme": "https", "server": ("localhost", 443), "path": "/lojas/dados_loja/4", "headers": []})
@@ -32,6 +33,7 @@ class LojaDadosTest(unittest.TestCase):
 
         self.assertTrue(any(coluna is Loja.vrtaxaminimaingresso for coluna in colunas))
         self.assertEqual(saida["vrtaxaminimaingresso"], 2.99)
+        self.assertTrue(saida["exibemensagemcompra"])
         self.assertEqual(saida["emailcontato"], "contato@organizacao.com")
         self.assertEqual(saida["whatsapp"], "11999999999")
 

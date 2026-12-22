@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, DateTime, Integer, Numeric, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, Numeric, String
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -9,6 +9,7 @@ class CashbackConfig(Base):
     organizacao_id = Column(BigInteger, nullable=False)
     loja_id = Column(BigInteger, nullable=False, unique=True)
     sitcashback = Column(String(10), nullable=False, server_default="ATIVO")
+    exibemensagemcompra = Column(Boolean, nullable=False, server_default="0")
     pccashback = Column(Numeric(10, 2), nullable=False, server_default="0")
     vrmincompra = Column(Numeric(10, 2), nullable=False, server_default="0")
     vrmaxcashback = Column(Numeric(10, 2), nullable=True)
