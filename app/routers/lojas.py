@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 from app.database import get_db
 from app.models.loja import Loja
+from app.models.lojaconteudo import LojaConteudo
 from app.models.leadestabelecimento import LeadEstabelecimento
 from app.models.cidade import Cidade
 from app.models.estado import Estado
@@ -406,6 +407,7 @@ def listar_todas_lojas_ativas(
             Loja.estado_id,
             Organizacao.nmorganizacao,
             Loja.nmloja,
+            LojaConteudo.dsdetalhadaloja,
             Loja.endloja,
             Loja.nrceploja,
             Loja.nrendeloja,
@@ -426,6 +428,10 @@ def listar_todas_lojas_ativas(
             Loja.dtcriacao,
         )
         .join(Organizacao, Organizacao.organizacao_id == Loja.organizacao_id)
+        .outerjoin(
+            LojaConteudo,
+            (LojaConteudo.loja_id == Loja.loja_id) & (Organizacao.sitorganizacao == "ATIVA"),
+        )
         .outerjoin(Cidade, Cidade.cidade_id == Loja.cidade_id)
         .outerjoin(Estado, Estado.estado_id == Loja.estado_id)
         .filter(Loja.sitloja == "ATIVA")
@@ -445,6 +451,7 @@ def listar_todas_lojas_ativas(
             "estado_id": r.estado_id,
             "nmorganizacao": r.nmorganizacao,
             "nmloja": r.nmloja,
+            "dsdetalhadaloja": r.dsdetalhadaloja or "",
             "endloja": r.endloja,
             "nrceploja": r.nrceploja,
             "nrendeloja": r.nrendeloja,
