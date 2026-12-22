@@ -7,6 +7,7 @@ from app.models.contratolead import LeadEstabelecimentoContrato
 from app.models.contratopadrao import ContratoPadrao
 from app.models.leadestabelecimento import LeadEstabelecimento, StatusLeadEstabelecimento
 from app.models.leadparceiro import LeadParceiro
+from app.models.taxapadrao import TaxaPadrao
 from app.services.taxa_service import taxa_padrao_vigente
 from app.services.condicoes_comerciais import condicoes_comerciais, condicoes_negociadas
 from app.utils.documento import normalizar_cpf_cnpj
@@ -107,6 +108,7 @@ def _gerar_conteudo(
         anuidade_padrao, mensalidade_padrao, taxa_produtos,
         estabelecimento.prazo_anuidade_meses, estabelecimento.prazo_mensalidade_meses,
         estabelecimento.prazo_taxa_produtos_meses,
+        tipo_venda=estabelecimento.tipovenda,
     ) if termos_novos else None
     if "{{CONDICOES_COMERCIAIS}}" in conteudo:
         percentual_produtos = f"{taxa_produtos:.2f}".rstrip("0").rstrip(".").replace(".", ",")
@@ -175,8 +177,10 @@ def garantir_contrato(db, estabelecimento):
     estabelecimento.vrtaxaprod = taxa.pctaxaproduto
     estabelecimento.vrtaxaing = taxa.pctaxaingresso
     estabelecimento.vrtaxaminimaingresso = taxa.vrtaxaminimaingresso
-    estabelecimento.vranuidade = taxa.vranuidade
-    estabelecimento.vrmensalidade = taxa.vrmensalidade
+    if estabelecimento.vranuidade is None:
+        estabelecimento.vranuidade = taxa.vranuidade
+    if estabelecimento.vrmensalidade is None:
+        estabelecimento.vrmensalidade = taxa.vrmensalidade
     lead = db.get(LeadParceiro, estabelecimento.leadparceiro_id)
     documento = normalizar_cpf_cnpj(estabelecimento.cpfcnpj) or ""
     item = LeadEstabelecimentoContrato(
@@ -289,13 +293,14 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
     return contrato
 
 
-def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome, modalidade_comercial=None, mensalidade_acordada=None):
-    item = db.query(LeadEstabelecimentoContrato).join(LeadEstabelecimento).filter(
+def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome):
+    registro = db.query(LeadEstabelecimentoContrato, LeadEstabelecimento).join(LeadEstabelecimento).filter(
         LeadEstabelecimentoContrato.leadestabelecimentocontrato_id == contrato_id,
         LeadEstabelecimento.leadparceiro_id == lead_id,
     ).with_for_update().first()
-    if not item:
+    if not registro:
         raise HTTPException(404, "Contrato não encontrado.")
+    item, estabelecimento = registro
     if item.status != "RASCUNHO":
         raise HTTPException(409, "Este contrato já foi finalizado e não pode ser alterado pelo portal.")
     documento = "".join(c for c in documento if c.isdigit())
@@ -303,19 +308,23 @@ def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome, modalid
     if len(documento) not in (11, 14) or len(nome) < 2:
         raise HTTPException(422, "Informe CPF/CNPJ e nome completo ou razão social.")
     if "{{CONDICOES_COMERCIAIS}}" in item.conteudocontrato:
-        if item.vranuidade is not None and item.vrmensalidade is not None:
-            texto_plano = condicoes_negociadas(
-                item.vranuidade, item.vrmensalidade, item.vrtaxaprod,
-                item.prazo_anuidade_meses, item.prazo_mensalidade_meses,
-                item.prazo_taxa_produtos_meses,
-            )
-            item.modalidade_comercial = 'NEGOCIADA'
-            item.mensalidade_acordada = item.vrmensalidade
-        else:
-            texto_plano, valor = condicoes_comerciais(modalidade_comercial, mensalidade_acordada)
-            item.modalidade_comercial = modalidade_comercial
-            item.mensalidade_acordada = valor
-        item.conteudocontrato = item.conteudocontrato.replace("{{CONDICOES_COMERCIAIS}}", texto_plano)
+        if item.vranuidade is None or item.vrmensalidade is None:
+            taxa = db.get(TaxaPadrao, item.taxapadrao_id) if item.taxapadrao_id else None
+            taxa = taxa or taxa_padrao_vigente(db)
+            for campo in ('vranuidade', 'vrmensalidade'):
+                if getattr(item, campo) is None:
+                    negociado = getattr(estabelecimento, campo)
+                    setattr(item, campo, negociado if negociado is not None else getattr(taxa, campo))
+        texto_plano = condicoes_negociadas(
+            item.vranuidade, item.vrmensalidade, item.vrtaxaprod,
+            item.prazo_anuidade_meses, item.prazo_mensalidade_meses,
+            item.prazo_taxa_produtos_meses, tipo_venda=estabelecimento.tipovenda,
+        )
+        item.modalidade_comercial = 'NEGOCIADA'
+        item.mensalidade_acordada = item.vrmensalidade
+        item.conteudocontrato = item.conteudocontrato.replace(
+            "Não há cobrança de taxa Clubbar sobre vendas de produtos. ", "",
+        ).replace("{{CONDICOES_COMERCIAIS}}", texto_plano)
     # Replace only the draft identity, preserving its original clauses and negotiated values.
     import re
     replacements = {

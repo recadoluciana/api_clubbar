@@ -4,8 +4,8 @@ from fastapi import HTTPException
 
 
 def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=None,
-                         prazo_mensalidade=None, prazo_produtos=None) -> str:
-    def linha(nome, valor, prazo, percentual=False):
+                         prazo_mensalidade=None, prazo_produtos=None, *, tipo_venda=None) -> str:
+    def linha(nome, valor, prazo, percentual=False, apos_prazo=None):
         valor = Decimal(str(valor))
         unidade = f"{valor:.2f}%".replace('.', ',') if percentual else f"R$ {valor:.2f}".replace('.', ',')
         inicio = f"{nome}: {unidade}"
@@ -14,11 +14,29 @@ def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=No
         if prazo is None:
             return inicio + ", sem prazo determinado."
         meses = 'mês' if prazo == 1 else 'meses'
-        resultado = (f"{inicio} durante {prazo} {meses}, contados da assinatura. "
-                     "Após esse prazo, o valor será negociado entre as partes.")
-        return resultado
+        return (f"{inicio} durante {prazo} {meses} a partir da assinatura. "
+                + (apos_prazo or "Após esse prazo, o valor será negociado entre as partes."))
+
+    mensalidade_posterior = None
+    if prazo_mensalidade is not None:
+        inicio = f"A partir do {prazo_mensalidade + 1}º mês, "
+        faixa_produtos = (
+            "a mensalidade será negociada entre R$ 190,00 e R$ 390,00 "
+            "conforme o volume de vendas de produtos."
+        )
+        faixa_ingressos = (
+            "a mensalidade poderá ser negociada pelo valor mínimo de R$ 190,00 "
+            "ou ficar isenta, conforme o volume de vendas de ingressos."
+        )
+        if tipo_venda == "INGRESSOS":
+            mensalidade_posterior = inicio + faixa_ingressos
+        else:
+            mensalidade_posterior = inicio + faixa_produtos
+            if tipo_venda == "AMBOS":
+                mensalidade_posterior += " Para parceiros com venda de ingressos, " + faixa_ingressos
+
     return '\n'.join((linha('Anuidade', anuidade, prazo_anuidade),
-                      linha('Mensalidade', mensalidade, prazo_mensalidade),
+                      linha('Mensalidade', mensalidade, prazo_mensalidade, apos_prazo=mensalidade_posterior),
                       linha('Taxa de produtos', taxa_produtos, prazo_produtos, True)))
 
 
