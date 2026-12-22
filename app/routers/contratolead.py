@@ -18,7 +18,6 @@ from app.models.cidade import Cidade
 from app.models.estado import Estado
 from app.models.contratolead import LeadEstabelecimentoContrato
 from app.models.contratopadrao import ContratoPadrao
-from app.models.taxapadrao import TaxaPadrao
 from app.services.taxa_service import taxa_padrao_vigente
 from app.models.leadestabelecimento import LeadEstabelecimento, StatusLeadEstabelecimento
 from app.models.leadmensagem import LeadMensagem
@@ -228,10 +227,15 @@ def _contexto_contrato(
     db: Session,
     leadestabelecimento_id: int,
     dados: LeadEstabelecimentoContratoCreate,
-) -> tuple[LeadEstabelecimento, ContratoPadrao, TaxaPadrao, str, str, str, float, float]:
-    estabelecimento = db.query(LeadEstabelecimento).filter(
+    *,
+    bloquear: bool = False,
+) -> tuple[LeadEstabelecimento, LeadEstabelecimentoContrato]:
+    consulta = db.query(LeadEstabelecimento).filter(
         LeadEstabelecimento.leadestabelecimento_id == leadestabelecimento_id
-    ).first()
+    )
+    if bloquear:
+        consulta = consulta.with_for_update()
+    estabelecimento = consulta.first()
     if not estabelecimento:
         raise HTTPException(status_code=404, detail="Estabelecimento não encontrado.")
     try:
@@ -252,12 +256,12 @@ def _contexto_contrato(
     if not modelo:
         raise HTTPException(422, "Cadastre e ative um contrato padrão antes de gerar contratos")
     taxa = taxa_padrao_vigente(db)
-    # O contrato sempre congela a versão vigente; valores enviados pela tela não podem
-    # alterar silenciosamente a política comercial versionada.
-    taxa_produtos = float(taxa.pctaxaproduto)
+    taxa_produtos = estabelecimento.vrtaxaprod
     taxa_ingressos = float(taxa.pctaxaingresso)
     taxa_minima = float(taxa.vrtaxaminimaingresso)
-    return estabelecimento, modelo, taxa, _gerar_conteudo(
+    anuidade = estabelecimento.vranuidade if estabelecimento.vranuidade is not None else taxa.vranuidade
+    mensalidade = estabelecimento.vrmensalidade if estabelecimento.vrmensalidade is not None else taxa.vrmensalidade
+    conteudo = _gerar_conteudo(
         estabelecimento,
         lead,
         cidade,
@@ -269,8 +273,36 @@ def _contexto_contrato(
         modelo,
         razao_social,
         cpfcnpj,
-        anuidade_padrao=taxa.vranuidade, mensalidade_padrao=taxa.vrmensalidade,
-    ), cpfcnpj, razao_social, taxa_produtos, taxa_ingressos
+        anuidade_padrao=anuidade, mensalidade_padrao=mensalidade,
+    )
+    return estabelecimento, LeadEstabelecimentoContrato(
+        leadestabelecimento_id=leadestabelecimento_id,
+        contratopadrao_id=modelo.contratopadrao_id,
+        taxapadrao_id=taxa.taxapadrao_id,
+        status="RASCUNHO" if "{{CONDICOES_COMERCIAIS}}" in modelo.conteudomodelo else "ENVIADO",
+        versao=modelo.versao,
+        vrtaxaprod=taxa_produtos,
+        vrtaxaing=taxa_ingressos,
+        vrtaxaminimaingresso=taxa.vrtaxaminimaingresso,
+        vranuidade=anuidade,
+        vrmensalidade=mensalidade,
+        prazo_anuidade_meses=estabelecimento.prazo_anuidade_meses,
+        prazo_mensalidade_meses=estabelecimento.prazo_mensalidade_meses,
+        prazo_taxa_produtos_meses=estabelecimento.prazo_taxa_produtos_meses,
+        vrimplantacao=0,
+        tipopessoa="PJ" if len(cpfcnpj) == 14 else "PF",
+        cpfcnpjcontratante=cpfcnpj,
+        nmrazaosocial=razao_social,
+        cepcontratante=estabelecimento.cep,
+        enderecocontratante=estabelecimento.endereco,
+        numerocontratante=estabelecimento.numero,
+        complementocontratante=estabelecimento.complemento,
+        bairrocontratante=estabelecimento.bairro,
+        estado_id_contratante=estabelecimento.estado_id,
+        cidade_id_contratante=estabelecimento.cidade_id,
+        conteudocontrato=conteudo,
+        hashdocumento=sha256(conteudo.encode("utf-8")).hexdigest(),
+    )
 
 
 @router.get("/estabelecimento/{leadestabelecimento_id}")
@@ -297,8 +329,8 @@ def previsualizar_contrato(
     _: dict = Depends(get_operador_logado),
     db: Session = Depends(get_db),
 ):
-    _, _, _, conteudo, _, _, _, _ = _contexto_contrato(db, leadestabelecimento_id, dados)
-    return {"conteudocontrato": conteudo}
+    _, item = _contexto_contrato(db, leadestabelecimento_id, dados)
+    return {"conteudocontrato": item.conteudocontrato}
 
 
 @router.post(
@@ -311,8 +343,8 @@ def criar_contrato(
     _: dict = Depends(get_operador_logado),
     db: Session = Depends(get_db),
 ):
-    estabelecimento, modelo, taxa, conteudo, cpfcnpj, razao_social, taxa_produtos, taxa_ingressos = _contexto_contrato(
-        db, leadestabelecimento_id, dados
+    estabelecimento, item = _contexto_contrato(
+        db, leadestabelecimento_id, dados, bloquear=True,
     )
     contrato_aceito = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.leadestabelecimento_id == leadestabelecimento_id,
@@ -329,37 +361,8 @@ def criar_contrato(
                 "substituído. Uma alteração futura deverá ser feita por aditivo."
             ),
         )
-    item = LeadEstabelecimentoContrato(
-        leadestabelecimento_id=leadestabelecimento_id,
-        contratopadrao_id=modelo.contratopadrao_id,
-        taxapadrao_id=taxa.taxapadrao_id,
-        status="RASCUNHO" if "{{CONDICOES_COMERCIAIS}}" in modelo.conteudomodelo else "ENVIADO",
-        versao=modelo.versao,
-        vrtaxaprod=taxa_produtos,
-        vrtaxaing=taxa_ingressos,
-        vrtaxaminimaingresso=taxa.vrtaxaminimaingresso,
-        vranuidade=taxa.vranuidade,
-        vrmensalidade=taxa.vrmensalidade,
-        prazo_anuidade_meses=estabelecimento.prazo_anuidade_meses,
-        prazo_mensalidade_meses=estabelecimento.prazo_mensalidade_meses,
-        prazo_taxa_produtos_meses=estabelecimento.prazo_taxa_produtos_meses,
-        vrimplantacao=0,
-        tipopessoa="PJ" if len(cpfcnpj) == 14 else "PF",
-        cpfcnpjcontratante=cpfcnpj,
-        nmrazaosocial=razao_social,
-        cepcontratante=estabelecimento.cep,
-        enderecocontratante=estabelecimento.endereco,
-        numerocontratante=estabelecimento.numero,
-        complementocontratante=estabelecimento.complemento,
-        bairrocontratante=estabelecimento.bairro,
-        estado_id_contratante=estabelecimento.estado_id,
-        cidade_id_contratante=estabelecimento.cidade_id,
-        conteudocontrato=conteudo,
-        hashdocumento=sha256(conteudo.encode("utf-8")).hexdigest(),
-        dtdisponibilizacao=datetime.now(),
-    )
-    estabelecimento.vrtaxaprod = taxa_produtos
-    estabelecimento.vrtaxaing = taxa_ingressos
+    item.dtdisponibilizacao = datetime.now()
+    estabelecimento.vrtaxaing = item.vrtaxaing
     estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
     estabelecimento.vranuidade = item.vranuidade
     estabelecimento.vrmensalidade = item.vrmensalidade
@@ -566,8 +569,6 @@ def cancelar_retificacao(retificacao_id: int, _: dict = Depends(get_operador_log
 
 
 class DadosContratoPortal(BaseModel):
-    modalidade_comercial: str | None = None
-    mensalidade_acordada: float | None = None
     cpfcnpj: str = Field(min_length=11, max_length=18)
     nmrazaosocial: str = Field(min_length=2, max_length=160)
 
@@ -587,7 +588,7 @@ def salvar_dados_contrato_portal(
     contrato_id: int, dados: DadosContratoPortal,
     lead: LeadParceiro = Depends(obter_lead_portal), db: Session = Depends(get_db),
 ):
-    return _out(preencher_contrato_portal(db, lead.leadparceiro_id, contrato_id, dados.cpfcnpj, dados.nmrazaosocial, dados.modalidade_comercial, dados.mensalidade_acordada))
+    return _out(preencher_contrato_portal(db, lead.leadparceiro_id, contrato_id, dados.cpfcnpj, dados.nmrazaosocial))
 
 
 @portal_router.patch("/contratos/{contrato_id}/endereco")

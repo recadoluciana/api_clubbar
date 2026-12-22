@@ -18,7 +18,7 @@ from app.services.contrato_automatico import (
     Cidade, Estado, ContratoPadrao, LeadParceiro, LeadEstabelecimento,
     LeadEstabelecimentoContrato, garantir_contrato, preencher_contrato_portal,
 )
-from app.routers.contratolead import EnderecoContratoPortal, RetificacaoContratoIn, aceitar_contrato, atualizar_endereco_contrato_portal, criar_retificacao, cancelar_retificacao, previsualizar_retificacao
+from app.routers.contratolead import EnderecoContratoPortal, LeadEstabelecimentoContratoCreate, RetificacaoContratoIn, aceitar_contrato, atualizar_endereco_contrato_portal, criar_contrato, criar_retificacao, cancelar_retificacao, previsualizar_contrato, previsualizar_retificacao
 
 
 @compiles(BigInteger, "sqlite")
@@ -177,11 +177,13 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.est.prazo_taxa_produtos_meses = 1
         from app.services.contrato_automatico import atualizar_contrato_pendente
         atualizar_contrato_pendente(self.db, self.est)
-        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "EXPERIENCIA", None)
+        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa")
         self.assertNotIn('primeiros três meses', contrato.conteudocontrato)
         self.assertIn('Anuidade: R$ 690,00, sem prazo determinado', contrato.conteudocontrato)
         self.assertIn('Mensalidade: R$ 0,00 (isenção) durante 1 mês', contrato.conteudocontrato)
         self.assertIn('Taxa de produtos: 2,00% durante 1 mês', contrato.conteudocontrato)
+        self.assertIn('A partir do 2º mês, a mensalidade será negociada entre R$ 190,00 e R$ 390,00', contrato.conteudocontrato)
+        self.assertIn('ou ficar isenta, conforme o volume de vendas de ingressos', contrato.conteudocontrato)
         self.completar_endereco(contrato.leadestabelecimentocontrato_id)
         req = Request({"type": "http", "client": ("127.0.0.1", 123)})
         # Reproduz SessionLocal de produção, que desativa o autoflush.
@@ -218,7 +220,7 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertEqual((5, 10, 2.99), tuple(float(v) for v in (contrato.vrtaxaprod, contrato.vrtaxaing, contrato.vrtaxaminimaingresso)))
         self.assertEqual(Decimal('100.00'), contrato.vranuidade)
         self.assertEqual(Decimal('49.90'), contrato.vrmensalidade)
-        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "MENSALIDADE", "49.90")
+        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa")
         self.assertIsNone(contrato.modalidade_comercial)
         self.assertIn("R$ 49,90", contrato.conteudocontrato)
         self.assertNotIn("{{CONDICOES_COMERCIAIS}}", contrato.conteudocontrato)
@@ -272,10 +274,37 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertNotIn("três meses", contrato.conteudocontrato)
         self.assertIn("Mensalidade: R$ 0,00 (isenção), sem prazo determinado", contrato.conteudocontrato)
 
+    def test_previa_e_geracao_preservam_zeros_e_prazos_independentes(self):
+        self.db.get(ContratoPadrao, 1).conteudomodelo = "{{CONDICOES_COMERCIAIS}}"
+        taxa = self.db.get(TaxaPadrao, 1)
+        taxa.vranuidade = Decimal("690.00")
+        taxa.vrmensalidade = Decimal("99.00")
+        self.est.vranuidade = Decimal("0.00")
+        self.est.vrmensalidade = Decimal("0.00")
+        self.est.vrtaxaprod = Decimal("0.00")
+        self.est.tipovenda = "INGRESSOS"
+        self.est.prazo_anuidade_meses = 4
+        self.est.prazo_mensalidade_meses = 2
+        self.est.prazo_taxa_produtos_meses = 6
+        self.db.flush()
+        dados = LeadEstabelecimentoContratoCreate(cpfcnpj=self.est.cpfcnpj, nmrazaosocial="Minha empresa")
+
+        previa = previsualizar_contrato(1, dados, {}, self.db)["conteudocontrato"]
+        contrato = criar_contrato(1, dados, {}, self.db)
+
+        self.assertEqual(previa, contrato["conteudocontrato"])
+        self.assertEqual((0, 0, 0), (contrato["vranuidade"], contrato["vrmensalidade"], contrato["vrtaxaprod"]))
+        self.assertIn("Anuidade: R$ 0,00 (isenção) durante 4 meses", previa)
+        self.assertIn("Mensalidade: R$ 0,00 (isenção) durante 2 meses", previa)
+        self.assertIn("Taxa de produtos: 0,00% (isenção) durante 6 meses", previa)
+        self.assertIn("A partir do 3º mês, a mensalidade poderá ser negociada", previa)
+        self.assertNotIn("volume de vendas de produtos", previa)
+
     def test_migracao_atualiza_so_pendentes_e_e_idempotente(self):
         from scripts.database.seed.seed_contrato_padrao import CONTRATO_V1
         from scripts.database.migrations import ativar_contrato_comercial
         self.db.get(ContratoPadrao, 1).conteudomodelo = CONTRATO_V1
+        self.db.get(TaxaPadrao, 1).vrmensalidade = Decimal("75.00")
         contrato = garantir_contrato(self.db, self.est)
         # Simula um contrato anterior aos campos de anuidade e mensalidade.
         contrato.vranuidade = None
@@ -288,12 +317,13 @@ class ContratoAutomaticoTest(unittest.TestCase):
             ativar_contrato_comercial.main()
         contrato = self.db.get(LeadEstabelecimentoContrato, contrato_id)
         self.assertIn("{{CONDICOES_COMERCIAIS}}", contrato.conteudocontrato)
-        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa", "MENSALIDADE", "75.00")
+        preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa")
         with patch.object(ativar_contrato_comercial, "SessionLocal", return_value=self.db):
             ativar_contrato_comercial.main()
         contrato = self.db.get(LeadEstabelecimentoContrato, contrato_id)
         self.assertEqual("ENVIADO", contrato.status)
         self.assertIn("R$ 75,00", contrato.conteudocontrato)
+        self.assertNotIn("três meses", contrato.conteudocontrato)
 
     def test_novo_contrato_nao_cobra_implantacao_mesmo_com_modelo_antigo(self):
         contrato = garantir_contrato(self.db, self.est)
