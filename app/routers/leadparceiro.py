@@ -1,5 +1,9 @@
 from app.services.lead_documento_service import tratar_integridade_documento
-from app.services.prazo_condicoes_comerciais import inicios_condicoes
+from app.services.condicoes_comerciais import REGRA_INICIO_PRAZOS, condicoes_posteriores
+from app.services.prazo_condicoes_comerciais import (
+    data_inicio_operacao,
+    inicios_condicoes,
+)
 from app.services.contrato_automatico import (
     atualizar_contrato_pendente,
     contrato_base,
@@ -177,14 +181,23 @@ def _serializar_lead(
 
 def _serializar_estabelecimento(db: Session, item: LeadEstabelecimento) -> dict:
     contrato_assinado = (
-        db.query(LeadEstabelecimentoContrato.leadestabelecimentocontrato_id)
+        db.query(
+            LeadEstabelecimentoContrato.conteudocontrato.contains(REGRA_INICIO_PRAZOS)
+            .label("usa_regra_inicio"),
+        )
         .filter(
-            LeadEstabelecimentoContrato.leadestabelecimento_id
-            == item.leadestabelecimento_id,
+            LeadEstabelecimentoContrato.leadestabelecimento_id == item.leadestabelecimento_id,
             LeadEstabelecimentoContrato.status == "ACEITO",
         )
+        .order_by(
+            (LeadEstabelecimentoContrato.tipoinstrumento != "RETIFICACAO").desc(),
+            LeadEstabelecimentoContrato.dtaceite.desc(),
+            LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc(),
+        )
         .first()
-        is not None
+    )
+    posteriores = condicoes_posteriores(
+        item.prazo_mensalidade_meses, item.prazo_taxa_produtos_meses, tipo_venda=item.tipovenda,
     )
     return {
         "leadestabelecimento_id": item.leadestabelecimento_id,
@@ -217,7 +230,11 @@ def _serializar_estabelecimento(db: Session, item: LeadEstabelecimento) -> dict:
         "prazo_anuidade_meses": item.prazo_anuidade_meses,
         "prazo_mensalidade_meses": item.prazo_mensalidade_meses,
         "prazo_taxa_produtos_meses": item.prazo_taxa_produtos_meses,
-        "contrato_assinado": contrato_assinado,
+        "contrato_assinado": contrato_assinado is not None,
+        "inicio_operacao": data_inicio_operacao(db, item.leadestabelecimento_id),
+        "regra_inicio_prazos": REGRA_INICIO_PRAZOS if posteriores else None,
+        "condicoes_posteriores": list(posteriores.values()),
+        "condicoes_posteriores_propostas": contrato_assinado is not None and not contrato_assinado.usa_regra_inicio,
         "dtcriacao": item.dtcriacao,
         "dtaceite": item.dtaceite,
         "dtconversao": item.dtconversao,
@@ -953,7 +970,7 @@ async def converter_lead_em_parceiro(
         LeadEstabelecimentoContrato.status == "ACEITO",
     ).order_by(LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc()).first()
     if not contrato_aceito:
-        raise HTTPException(409, "Contrato aceito não encontrado")
+        raise HTTPException(409, "Pré-contrato aceito não encontrado")
     if db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.leadestabelecimento_id == estabelecimento.leadestabelecimento_id,
         LeadEstabelecimentoContrato.tipoinstrumento.in_(("RETIFICACAO", "SUBSTITUICAO")),

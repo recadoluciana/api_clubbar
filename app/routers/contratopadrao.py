@@ -10,7 +10,7 @@ from app.database import get_db
 from app.models.contratopadrao import ContratoPadrao
 
 
-router = APIRouter(prefix="/contratos-padrao", tags=["Contratos padrão"])
+router = APIRouter(prefix="/contratos-padrao", tags=["Pré-contratos padrão"])
 
 
 class ContratoPadraoCreate(BaseModel):
@@ -47,7 +47,7 @@ def consultar_ativo(_: dict = Depends(get_operador_logado), db: Session = Depend
         ContratoPadrao.sitcontrato == "ATIVO"
     ).order_by(ContratoPadrao.contratopadrao_id.desc()).first()
     if not item:
-        raise HTTPException(404, "Nenhum contrato padrão ativo")
+        raise HTTPException(404, "Nenhum pré-contrato padrão ativo")
     return _out(item)
 
 
@@ -59,7 +59,7 @@ def publicar_nova_versao(
 ):
     versao = dados.versao.strip()
     if db.query(ContratoPadrao).filter(ContratoPadrao.versao == versao).first():
-        raise HTTPException(409, "Já existe um contrato com esta versão")
+        raise HTTPException(409, "Já existe um pré-contrato com esta versão")
     db.query(ContratoPadrao).filter(
         ContratoPadrao.sitcontrato == "ATIVO"
     ).with_for_update().all()

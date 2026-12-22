@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import asyncio
@@ -13,11 +13,15 @@ from app.schemas.pagamentos import PagarNovoIn
 
 
 def test_prazos_independentes_no_contrato():
-    texto = condicoes_negociadas(690, 0, 2, None, 1, 1)
+    texto = condicoes_negociadas(690, 0, 2, None, 1, 1, inicio_operacao=date(2026, 12, 10))
     assert 'Anuidade: R$ 690,00, sem prazo determinado' in texto
     assert 'Mensalidade: R$ 0,00 (isenção) durante 1 mês' in texto
     assert 'Taxa de produtos: 2,00% durante 1 mês' in texto
-    assert 'negociado entre as partes' in texto
+    assert 'Início de operação: 10/12/2026' in texto
+    assert 'a partir da contratação ou do início da operação, o que ocorrer antes' in texto
+    assert 'entre R$ 190,00 e R$ 390,00, conforme o volume de vendas de produtos, a partir do segundo mês' in texto
+    assert 'de 3% a 6%, conforme o volume de vendas, a partir do segundo mês' in texto
+    assert 'a partir da assinatura' not in texto
     assert 'vendas de produtos ficarão bloqueadas' not in texto
     assert 'três meses' not in texto
 

@@ -1,5 +1,29 @@
 from calendar import monthrange
-from datetime import datetime
+from datetime import date, datetime
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.models.loja import Loja
+from app.models.pagvenda import PagVenda
+from app.models.venda import Venda
+
+
+def data_inicio_operacao(db: Session, estabelecimento_id: int) -> date | None:
+    data = db.scalar(
+        select(func.min(func.coalesce(PagVenda.dtconftranspagvenda, Venda.dtcriacao)))
+        .select_from(Loja)
+        .join(Venda, (Venda.loja_id == Loja.loja_id) & (Venda.organizacao_id == Loja.organizacao_id))
+        .join(PagVenda, PagVenda.venda_id == Venda.venda_id)
+        .where(
+            Loja.leadestabelecimento_id == estabelecimento_id,
+            Venda.sitvenda == "PAGA",
+            Venda.totalvenda > 0,
+            PagVenda.sitpagvenda == "PAGO",
+            PagVenda.vrpagvenda > 0,
+        )
+    )
+    return data.date() if data is not None else None
 
 
 def fim_prazo_meses(inicio: datetime, meses: int) -> datetime:

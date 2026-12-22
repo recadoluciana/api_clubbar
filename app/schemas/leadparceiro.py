@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -140,6 +140,10 @@ class LeadEstabelecimentoOut(BaseModel):
     prazo_mensalidade_meses: int | None = None
     prazo_taxa_produtos_meses: int | None = None
     contrato_assinado: bool = False
+    inicio_operacao: date | None = None
+    regra_inicio_prazos: str | None = None
+    condicoes_posteriores: list[str] = Field(default_factory=list)
+    condicoes_posteriores_propostas: bool = False
     dtcriacao: datetime
     dtaceite: datetime | None = None
     dtconversao: datetime | None = None

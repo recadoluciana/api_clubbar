@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+import re
 from hashlib import sha256
 from fastapi import HTTPException
 from app.models.cidade import Cidade
@@ -10,7 +11,11 @@ from app.models.leadparceiro import LeadParceiro
 from app.models.taxapadrao import TaxaPadrao
 from app.services.taxa_service import taxa_padrao_vigente
 from app.services.condicoes_comerciais import condicoes_comerciais, condicoes_negociadas
+from app.services.prazo_condicoes_comerciais import data_inicio_operacao
 from app.utils.documento import normalizar_cpf_cnpj
+
+TITULO_PRE_CONTRATO = "PRÉ-CONTRATO DE PARCERIA COMERCIAL CLUBBAR"
+
 
 def _valor(valor: object | None, padrao: str = "não informado") -> str:
     texto = str(valor or "").strip()
@@ -101,6 +106,7 @@ def _gerar_conteudo(
     mensalidade_acordada = None,
     anuidade_padrao = None,
     mensalidade_padrao = None,
+    inicio_operacao: date | None = None,
 ) -> str:
     endereco = endereco_contrato(estabelecimento, cidade, estado)
     responsavel = _valor(estabelecimento.nmresponsavel, lead.nmresponsavel)
@@ -123,13 +129,19 @@ def _gerar_conteudo(
         "{{TAXA_MINIMA_INGRESSO}}": f"{taxa_minima_ingresso:.2f}",
         "{{TAXA_IMPLANTACAO}}": f"{float(modelo.vrimplantacao):.2f}",
     }
-    conteudo = modelo.conteudomodelo
+    conteudo = re.sub(
+        r"\A(?:TERMO DE PARCERIA COMERCIAL CLUBBAR|CONTRATO DE PARCERIA(?: COMERCIAL)? CLUBBAR)(?=\r?\n|$)",
+        TITULO_PRE_CONTRATO,
+        modelo.conteudomodelo,
+        count=1,
+        flags=re.IGNORECASE,
+    )
     termos_novos = anuidade_padrao is not None and mensalidade_padrao is not None
     condicoes = condicoes_negociadas(
         anuidade_padrao, mensalidade_padrao, taxa_produtos,
         estabelecimento.prazo_anuidade_meses, estabelecimento.prazo_mensalidade_meses,
         estabelecimento.prazo_taxa_produtos_meses,
-        tipo_venda=estabelecimento.tipovenda,
+        tipo_venda=estabelecimento.tipovenda, inicio_operacao=inicio_operacao,
     ) if termos_novos else None
     if "{{CONDICOES_COMERCIAIS}}" in conteudo:
         percentual_produtos = f"{taxa_produtos:.2f}".rstrip("0").rstrip(".").replace(".", ",")
@@ -193,7 +205,7 @@ def garantir_contrato(db, estabelecimento):
     modelo = db.query(ContratoPadrao).filter(ContratoPadrao.sitcontrato == "ATIVO").order_by(
         ContratoPadrao.contratopadrao_id.desc()).first()
     if not modelo:
-        raise HTTPException(422, "Nenhum contrato padrão ativo está disponível.")
+        raise HTTPException(422, "Nenhum pré-contrato padrão ativo está disponível.")
     taxa = taxa_padrao_vigente(db)
     estabelecimento.vrtaxaprod = taxa.pctaxaproduto
     estabelecimento.vrtaxaing = taxa.pctaxaingresso
@@ -300,6 +312,7 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
         cpfcnpj_contratante,
         contrato.modalidade_comercial, contrato.mensalidade_acordada,
         anuidade_padrao=contrato.vranuidade, mensalidade_padrao=contrato.vrmensalidade,
+        inicio_operacao=data_inicio_operacao(db, estabelecimento.leadestabelecimento_id),
     )
     contrato.cepcontratante = estabelecimento.cep
     contrato.enderecocontratante = estabelecimento.endereco
@@ -340,6 +353,7 @@ def preencher_contrato_portal(db, lead_id, contrato_id, documento, nome):
             item.vranuidade, item.vrmensalidade, item.vrtaxaprod,
             item.prazo_anuidade_meses, item.prazo_mensalidade_meses,
             item.prazo_taxa_produtos_meses, tipo_venda=estabelecimento.tipovenda,
+            inicio_operacao=data_inicio_operacao(db, estabelecimento.leadestabelecimento_id),
         )
         item.modalidade_comercial = 'NEGOCIADA'
         item.mensalidade_acordada = item.vrmensalidade
