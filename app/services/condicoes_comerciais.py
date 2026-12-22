@@ -1,10 +1,38 @@
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from fastapi import HTTPException
 
+REGRA_INICIO_PRAZOS = (
+    "Os prazos são contados a partir da contratação ou do início da operação, "
+    "o que ocorrer antes."
+)
+
+
+def condicoes_posteriores(prazo_mensalidade, prazo_produtos, *, tipo_venda=None) -> dict[str, str]:
+    def mes(prazo):
+        return "segundo" if prazo == 1 else f"{prazo + 1}º"
+
+    condicoes = {}
+    if prazo_mensalidade is not None:
+        faixa_produtos = "entre R$ 190,00 e R$ 390,00, conforme o volume de vendas de produtos"
+        faixa_ingressos = "R$ 190,00 ou isenção, conforme o volume de vendas de ingressos"
+        faixa = faixa_ingressos if tipo_venda == "INGRESSOS" else faixa_produtos
+        mensalidade = f"Mensalidade: {faixa}, a partir do {mes(prazo_mensalidade)} mês."
+        if tipo_venda == "AMBOS":
+            mensalidade += f" Para parceiros com venda de ingressos: {faixa_ingressos}."
+        condicoes["mensalidade"] = mensalidade
+    if prazo_produtos is not None:
+        condicoes["produtos"] = (
+            "Taxa de produtos: de 3% a 6%, conforme o volume de vendas, "
+            f"a partir do {mes(prazo_produtos)} mês."
+        )
+    return condicoes
+
 
 def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=None,
-                         prazo_mensalidade=None, prazo_produtos=None, *, tipo_venda=None) -> str:
+                         prazo_mensalidade=None, prazo_produtos=None, *, tipo_venda=None,
+                         inicio_operacao: date | None = None) -> str:
     def linha(nome, valor, prazo, percentual=False, apos_prazo=None):
         valor = Decimal(str(valor))
         unidade = f"{valor:.2f}%".replace('.', ',') if percentual else f"R$ {valor:.2f}".replace('.', ',')
@@ -14,30 +42,21 @@ def condicoes_negociadas(anuidade, mensalidade, taxa_produtos, prazo_anuidade=No
         if prazo is None:
             return inicio + ", sem prazo determinado."
         meses = 'mês' if prazo == 1 else 'meses'
-        return (f"{inicio} durante {prazo} {meses} a partir da assinatura. "
+        return (f"{inicio} durante {prazo} {meses}. "
                 + (apos_prazo or "Após esse prazo, o valor será negociado entre as partes."))
 
-    mensalidade_posterior = None
-    if prazo_mensalidade is not None:
-        inicio = f"A partir do {prazo_mensalidade + 1}º mês, "
-        faixa_produtos = (
-            "a mensalidade será negociada entre R$ 190,00 e R$ 390,00 "
-            "conforme o volume de vendas de produtos."
-        )
-        faixa_ingressos = (
-            "a mensalidade poderá ser negociada pelo valor mínimo de R$ 190,00 "
-            "ou ficar isenta, conforme o volume de vendas de ingressos."
-        )
-        if tipo_venda == "INGRESSOS":
-            mensalidade_posterior = inicio + faixa_ingressos
-        else:
-            mensalidade_posterior = inicio + faixa_produtos
-            if tipo_venda == "AMBOS":
-                mensalidade_posterior += " Para parceiros com venda de ingressos, " + faixa_ingressos
-
-    return '\n'.join((linha('Anuidade', anuidade, prazo_anuidade),
-                      linha('Mensalidade', mensalidade, prazo_mensalidade, apos_prazo=mensalidade_posterior),
-                      linha('Taxa de produtos', taxa_produtos, prazo_produtos, True)))
+    data_operacao = (
+        inicio_operacao.strftime("%d/%m/%Y") if inicio_operacao
+        else "data da primeira venda paga e confirmada no Clubbar"
+    )
+    posteriores = condicoes_posteriores(prazo_mensalidade, prazo_produtos, tipo_venda=tipo_venda)
+    return '\n'.join((
+        f"Início de operação: {data_operacao}.",
+        REGRA_INICIO_PRAZOS,
+        linha('Anuidade', anuidade, prazo_anuidade),
+        linha('Mensalidade', mensalidade, prazo_mensalidade, apos_prazo=posteriores.get("mensalidade")),
+        linha('Taxa de produtos', taxa_produtos, prazo_produtos, True, posteriores.get("produtos")),
+    ))
 
 
 def condicoes_comerciais(modalidade: str, mensalidade: object | None, *, anuidade_padrao=None, mensalidade_padrao=None) -> tuple[str, Decimal | None]:

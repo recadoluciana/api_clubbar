@@ -14,6 +14,7 @@ from app.core.security import get_operador_logado
 from app.core.config import ASAAS_API_KEY
 from app.database import get_db
 from app.services.contrato_automatico import (
+    TITULO_PRE_CONTRATO,
     _gerar_conteudo, campos_endereco_pendentes, contrato_integral_vigente,
     endereco_contrato, preencher_contrato_portal,
 )
@@ -38,6 +39,7 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from app.utils.documento import normalizar_cpf_cnpj, validar_documento_acesso
+from app.services.prazo_condicoes_comerciais import data_inicio_operacao
 from app.utils.datetime_utils import formatar_data_br
 
 
@@ -69,7 +71,7 @@ def _contrato_original_aceito(
         LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc()
     ).first()
     if contrato is None:
-        raise HTTPException(409, "O contrato precisa estar assinado antes da isenção.")
+        raise HTTPException(409, "O pré-contrato precisa estar assinado antes da isenção.")
     return contrato
 
 
@@ -130,13 +132,19 @@ def _resposta_pdf_contrato(contrato: LeadEstabelecimentoContrato) -> StreamingRe
         "CorpoContrato", parent=estilos["BodyText"],
         fontName="Helvetica", fontSize=9.5, leading=14, spaceAfter=7,
     )
+    usa_novo_titulo = (
+        contrato.status not in ("ACEITO", "CANCELADO")
+        or (contrato.conteudocontrato or "").startswith(TITULO_PRE_CONTRATO)
+    )
+    titulo_documento = "Pré-contrato" if usa_novo_titulo else "Contrato"
+    nome_documento = "pre-contrato" if usa_novo_titulo else "contrato"
     documento = SimpleDocTemplate(
         arquivo, pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm,
         topMargin=18 * mm, bottomMargin=18 * mm,
-        title=f"Contrato Clubbar - {contrato.versao}",
+        title=f"{titulo_documento} Clubbar - {contrato.versao}",
     )
     historia = [
-        Paragraph("CLUBBAR — CONTRATO DE PARCERIA", titulo),
+        Paragraph(f"CLUBBAR — {titulo_documento.upper()} DE PARCERIA", titulo),
         Paragraph(f"Versão {escape(contrato.versao)}", estilos["Normal"]),
         Spacer(1, 5 * mm),
     ]
@@ -145,7 +153,7 @@ def _resposta_pdf_contrato(contrato: LeadEstabelecimentoContrato) -> StreamingRe
         historia.append(Paragraph(texto or "&nbsp;", corpo))
     documento.build(historia)
     arquivo.seek(0)
-    nome = f"contrato-clubbar-{contrato.leadestabelecimentocontrato_id}.pdf"
+    nome = f"{nome_documento}-clubbar-{contrato.leadestabelecimentocontrato_id}.pdf"
     return StreamingResponse(
         arquivo, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{nome}"'},
@@ -163,7 +171,7 @@ def contrato_pdf_portal(
         LeadEstabelecimento.leadparceiro_id == lead.leadparceiro_id,
     ).first()
     if not contrato:
-        raise HTTPException(404, "Contrato não encontrado")
+        raise HTTPException(404, "Pré-contrato não encontrado")
     return _resposta_pdf_contrato(contrato)
 
 
@@ -177,7 +185,7 @@ def contrato_pdf_admin(
         LeadEstabelecimentoContrato, leadestabelecimentocontrato_id
     )
     if not contrato:
-        raise HTTPException(404, "Contrato não encontrado")
+        raise HTTPException(404, "Pré-contrato não encontrado")
     if contrato.status != "ACEITO":
         raise HTTPException(409, "Somente instrumentos assinados podem ser baixados")
     return _resposta_pdf_contrato(contrato)
@@ -247,7 +255,7 @@ def _contexto_contrato(
         raise HTTPException(422, str(exc)) from exc
     razao_social = dados.nmrazaosocial.strip()
     if len(cpfcnpj) == 14 and not razao_social:
-        raise HTTPException(422, "A razão social é obrigatória para contrato com CNPJ")
+        raise HTTPException(422, "A razão social é obrigatória para pré-contrato com CNPJ")
     lead = db.query(LeadParceiro).filter(
         LeadParceiro.leadparceiro_id == estabelecimento.leadparceiro_id
     ).first()
@@ -257,7 +265,7 @@ def _contexto_contrato(
         ContratoPadrao.sitcontrato == "ATIVO"
     ).order_by(ContratoPadrao.contratopadrao_id.desc()).first()
     if not modelo:
-        raise HTTPException(422, "Cadastre e ative um contrato padrão antes de gerar contratos")
+        raise HTTPException(422, "Cadastre e ative um pré-contrato padrão antes de gerar pré-contratos")
     taxa = taxa_padrao_vigente(db)
     taxa_produtos = estabelecimento.vrtaxaprod
     taxa_ingressos = float(taxa.pctaxaingresso)
@@ -277,6 +285,7 @@ def _contexto_contrato(
         razao_social,
         cpfcnpj,
         anuidade_padrao=anuidade, mensalidade_padrao=mensalidade,
+        inicio_operacao=data_inicio_operacao(db, leadestabelecimento_id),
     )
     return estabelecimento, LeadEstabelecimentoContrato(
         leadestabelecimento_id=leadestabelecimento_id,
@@ -360,7 +369,7 @@ def criar_contrato(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                "O contrato deste estabelecimento já foi aceito e não pode ser "
+                "O pré-contrato deste estabelecimento já foi aceito e não pode ser "
                 "substituído. Uma alteração futura deverá ser feita por aditivo."
             ),
         )
@@ -375,7 +384,7 @@ def criar_contrato(
             leadparceiro_id=estabelecimento.leadparceiro_id,
             leadestabelecimento_id=leadestabelecimento_id,
             origem="CLUBBAR",
-            mensagem="Contrato enviado.",
+            mensagem="Pré-contrato enviado.",
             lida="N",
         )
     )
@@ -425,13 +434,13 @@ def disponibilizar_contrato_substitutivo(
     if estabelecimento is None:
         raise HTTPException(404, "Estabelecimento não encontrado.")
     if estabelecimento.status not in (StatusLeadEstabelecimento.ACEITOU_PARCERIA, StatusLeadEstabelecimento.CONVERTIDO):
-        raise HTTPException(409, "Só é possível substituir o contrato de uma parceria aceita.")
+        raise HTTPException(409, "Só é possível substituir o pré-contrato de uma parceria aceita.")
     texto = dados.conteudocontrato.strip()
     if len(texto) < 100 or len(texto.encode("utf-8")) > 65535 or "{{" in texto:
-        raise HTTPException(422, "Informe o texto completo do contrato, com os dados preenchidos.")
+        raise HTTPException(422, "Informe o texto completo do pré-contrato, com os dados preenchidos.")
     vigente = contrato_integral_vigente(db, leadestabelecimento_id)
     if vigente is None or vigente.leadestabelecimentocontrato_id != dados.contrato_vigente_id:
-        raise HTTPException(409, "O contrato vigente mudou. Confira a versão antes de emitir a substituição.")
+        raise HTTPException(409, "O pré-contrato vigente mudou. Confira a versão antes de emitir a substituição.")
 
     instrumentos = db.query(LeadEstabelecimentoContrato).filter_by(leadestabelecimento_id=leadestabelecimento_id)
     pendente = instrumentos.filter(LeadEstabelecimentoContrato.status.in_(("RASCUNHO", "ENVIADO"))).first()
@@ -475,13 +484,13 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
         raise HTTPException(404, "Estabelecimento não encontrado.")
     original = contrato_integral_vigente(db, estabelecimento_id)
     if original is None:
-        raise HTTPException(409, "É necessário um contrato original aceito para emitir uma retificação.")
+        raise HTTPException(409, "É necessário um pré-contrato original aceito para emitir uma retificação.")
     pendente = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.contratoorigem_id == original.leadestabelecimentocontrato_id,
         LeadEstabelecimentoContrato.status.in_(("RASCUNHO", "ENVIADO")),
     ).first()
     if pendente is not None:
-        raise HTTPException(409, "Já existe um instrumento pendente para este contrato.")
+        raise HTTPException(409, "Já existe um instrumento pendente para este pré-contrato.")
     anterior = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.contratoorigem_id == original.leadestabelecimentocontrato_id,
         LeadEstabelecimentoContrato.tipoinstrumento == "RETIFICACAO",
@@ -497,10 +506,10 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not documento or not anterior_documento:
-        raise HTTPException(422, "O contrato e a retificação precisam ter CPF/CNPJ informado.")
+        raise HTTPException(422, "O pré-contrato e a retificação precisam ter CPF/CNPJ informado.")
     if anterior_documento != documento:
         if len(anterior_documento) != len(documento):
-            raise HTTPException(422, "A mudança entre CPF e CNPJ exige novo contrato, não retificação.")
+            raise HTTPException(422, "A mudança entre CPF e CNPJ exige novo pré-contrato, não retificação.")
         if not dados.confirma_mesma_parte:
             raise HTTPException(422, "Confirme que o CPF/CNPJ corrigido pertence à mesma parte contratante.")
         try:
@@ -636,9 +645,9 @@ def cancelar_contrato_substitutivo(
 ):
     item = db.get(LeadEstabelecimentoContrato, contrato_id, with_for_update=True)
     if item is None or item.tipoinstrumento != "SUBSTITUICAO":
-        raise HTTPException(404, "Contrato substitutivo não encontrado.")
+        raise HTTPException(404, "Pré-contrato substitutivo não encontrado.")
     if item.status != "ENVIADO":
-        raise HTTPException(409, "Somente um contrato pendente pode ser cancelado.")
+        raise HTTPException(409, "Somente um pré-contrato pendente pode ser cancelado.")
     item.status = "CANCELADO"
     db.commit()
     return _out(item)
@@ -677,9 +686,9 @@ def atualizar_endereco_contrato_portal(
         LeadEstabelecimento.leadparceiro_id == lead.leadparceiro_id,
     ).with_for_update().first()
     if item is None:
-        raise HTTPException(404, "Contrato não encontrado.")
+        raise HTTPException(404, "Pré-contrato não encontrado.")
     if item.status not in ("RASCUNHO", "ENVIADO"):
-        raise HTTPException(409, "O endereço de um contrato aceito não pode ser alterado.")
+        raise HTTPException(409, "O endereço de um pré-contrato aceito não pode ser alterado.")
     if item.tipoinstrumento != "ORIGINAL":
         raise HTTPException(409, "Peça à equipe Clubbar a correção e reemissão do documento.")
     estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
@@ -693,7 +702,7 @@ def atualizar_endereco_contrato_portal(
     estado_antigo = db.get(Estado, estabelecimento.estado_id) if estabelecimento.estado_id else None
     endereco_antigo = endereco_contrato(estabelecimento, cidade_antiga, estado_antigo)
     if endereco_antigo not in item.conteudocontrato:
-        raise HTTPException(409, "O endereço não foi localizado no texto do contrato. Solicite à equipe Clubbar um novo contrato antes de assinar.")
+        raise HTTPException(409, "O endereço não foi localizado no texto do pré-contrato. Solicite à equipe Clubbar um novo pré-contrato antes de assinar.")
     estabelecimento.cep = dados.cep
     estabelecimento.endereco = dados.endereco.strip()
     estabelecimento.numero = dados.numero.strip()
@@ -757,9 +766,9 @@ async def aceitar_contrato(
         .first()
     )
     if not item:
-        raise HTTPException(status_code=404, detail="Contrato não encontrado.")
+        raise HTTPException(status_code=404, detail="Pré-contrato não encontrado.")
     if item.status == "RASCUNHO":
-        raise HTTPException(422, "Preencha os dados do contrato antes de assinar.")
+        raise HTTPException(422, "Preencha os dados do pré-contrato antes de assinar.")
     if "{{CONDICOES_COMERCIAIS}}" in item.conteudocontrato:
         raise HTTPException(422, "Selecione a modalidade comercial antes de assinar.")
     if item.status not in ("ENVIADO", "ACEITO"):
@@ -775,7 +784,7 @@ async def aceitar_contrato(
         if not contrato_inicial:
             vigente = contrato_integral_vigente(db, item.leadestabelecimento_id)
             if vigente is None or vigente.leadestabelecimentocontrato_id != item.contratoorigem_id:
-                raise HTTPException(409, "Este instrumento precisa se referir ao contrato vigente.")
+                raise HTTPException(409, "Este instrumento precisa se referir ao pré-contrato vigente.")
             if item.hashdocumento != sha256(item.conteudocontrato.encode("utf-8")).hexdigest():
                 raise HTTPException(409, "A integridade do documento não confere.")
         if item.tipoinstrumento == "RETIFICACAO":
@@ -842,7 +851,7 @@ async def aceitar_contrato(
                 or item.cidade_id_contratante != estabelecimento.cidade_id
                 or endereco_contrato(estabelecimento, cidade, estado) not in item.conteudocontrato
             ):
-                raise HTTPException(422, "O endereço do contrato precisa ser atualizado antes da assinatura.")
+                raise HTTPException(422, "O endereço do pré-contrato precisa ser atualizado antes da assinatura.")
             estabelecimento.vrtaxaprod = item.vrtaxaprod
             estabelecimento.vrtaxaing = item.vrtaxaing
             estabelecimento.vrtaxaminimaingresso = item.vrtaxaminimaingresso
@@ -913,11 +922,11 @@ async def consultar_implantacao_portal(
         LeadEstabelecimento.leadparceiro_id == lead.leadparceiro_id,
     ).first()
     if not contrato or contrato.status != "ACEITO":
-        raise HTTPException(404, "Contrato aceito não encontrado")
+        raise HTTPException(404, "Pré-contrato aceito não encontrado")
     if contrato.tipoinstrumento == "RETIFICACAO":
         contrato = db.get(LeadEstabelecimentoContrato, contrato.contratoorigem_id)
         if contrato is None or contrato.status != "ACEITO":
-            raise HTTPException(409, "Contrato original aceito não encontrado.")
+            raise HTTPException(409, "Pré-contrato original aceito não encontrado.")
     raise HTTPException(410, "A taxa de implantação não é mais cobrada.")
 
 
@@ -966,7 +975,7 @@ async def isentar_implantacao_por_estabelecimento(
 ):
     contrato = _contrato_original_aceito(db, leadestabelecimento_id)
     if float(contrato.vrimplantacao or 0) <= 0:
-        raise HTTPException(409, "Este contrato não possui taxa de implantação.")
+        raise HTTPException(409, "Este pré-contrato não possui taxa de implantação.")
     cobranca = await _registrar_isencao_implantacao(
         db, contrato, dados, operador
     )
@@ -990,7 +999,7 @@ async def isentar_implantacao(
         cobranca.leadestabelecimentocontrato_id,
     )
     if contrato is None:
-        raise HTTPException(404, "Contrato da implantação não encontrado.")
+        raise HTTPException(404, "Pré-contrato da implantação não encontrado.")
     cobranca = await _registrar_isencao_implantacao(
         db, contrato, dados, operador
     )

@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 from hashlib import sha256
@@ -11,6 +12,8 @@ from starlette.requests import Request
 from app.models.titularfinanceiro import TitularFinanceiro
 from app.models.leadmensagem import LeadMensagem
 from app.models.loja import Loja
+from app.models.pagvenda import PagVenda
+from app.models.venda import Venda
 from app.models.usuario import Usuario
 from app.models.organizacao import Organizacao
 from app.models.taxapadrao import TaxaPadrao
@@ -34,7 +37,7 @@ def sqlite_integer(type_, compiler, **kw):
 class ContratoAutomaticoTest(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite://")
-        for model in [Estado, Cidade, LeadParceiro, Organizacao, TitularFinanceiro, LeadEstabelecimento, ContratoPadrao, TaxaPadrao, LeadEstabelecimentoContrato, LeadMensagem, Loja, Usuario]:
+        for model in [Estado, Cidade, LeadParceiro, Organizacao, TitularFinanceiro, LeadEstabelecimento, ContratoPadrao, TaxaPadrao, LeadEstabelecimentoContrato, LeadMensagem, Loja, Usuario, Venda, PagVenda]:
             model.__table__.create(self.engine)
         self.db = Session(self.engine)
         self.db.add_all([
@@ -184,11 +187,13 @@ class ContratoAutomaticoTest(unittest.TestCase):
         atualizar_contrato_pendente(self.db, self.est)
         preencher_contrato_portal(self.db, 1, contrato.leadestabelecimentocontrato_id, "12345678901", "Minha empresa")
         self.assertNotIn('primeiros três meses', contrato.conteudocontrato)
+        self.assertTrue(contrato.conteudocontrato.startswith("PRÉ-CONTRATO DE PARCERIA COMERCIAL CLUBBAR"))
         self.assertIn('Anuidade: R$ 690,00, sem prazo determinado', contrato.conteudocontrato)
         self.assertIn('Mensalidade: R$ 0,00 (isenção) durante 1 mês', contrato.conteudocontrato)
         self.assertIn('Taxa de produtos: 2,00% durante 1 mês', contrato.conteudocontrato)
-        self.assertIn('A partir do 2º mês, a mensalidade será negociada entre R$ 190,00 e R$ 390,00', contrato.conteudocontrato)
-        self.assertIn('ou ficar isenta, conforme o volume de vendas de ingressos', contrato.conteudocontrato)
+        self.assertIn('Mensalidade: entre R$ 190,00 e R$ 390,00', contrato.conteudocontrato)
+        self.assertIn('a partir do segundo mês', contrato.conteudocontrato)
+        self.assertIn('ou isenção, conforme o volume de vendas de ingressos', contrato.conteudocontrato)
         self.completar_endereco(contrato.leadestabelecimentocontrato_id)
         req = Request({"type": "http", "client": ("127.0.0.1", 123)})
         # Reproduz SessionLocal de produção, que desativa o autoflush.
@@ -302,8 +307,43 @@ class ContratoAutomaticoTest(unittest.TestCase):
         self.assertIn("Anuidade: R$ 0,00 (isenção) durante 4 meses", previa)
         self.assertIn("Mensalidade: R$ 0,00 (isenção) durante 2 meses", previa)
         self.assertIn("Taxa de produtos: 0,00% (isenção) durante 6 meses", previa)
-        self.assertIn("A partir do 3º mês, a mensalidade poderá ser negociada", previa)
+        self.assertIn("Mensalidade: R$ 190,00 ou isenção", previa)
+        self.assertIn("a partir do 3º mês", previa)
+        self.assertIn("a partir do 7º mês", previa)
         self.assertNotIn("volume de vendas de produtos", previa)
+
+    def test_resumo_usa_primeira_venda_confirmada_sem_alterar_contrato_assinado(self):
+        from app.routers.leadparceiro import _serializar_estabelecimento
+
+        self.est.prazo_mensalidade_meses = 1
+        self.est.prazo_taxa_produtos_meses = 1
+        contrato = garantir_contrato(self.db, self.est)
+        contrato.status = "ACEITO"
+        contrato.conteudocontrato = "Cláusula histórica assinada a partir da assinatura."
+        contrato.hashdocumento = sha256(contrato.conteudocontrato.encode()).hexdigest()
+        hash_assinado = contrato.hashdocumento
+        self.db.add(Loja(
+            loja_id=1, organizacao_id=1, leadestabelecimento_id=1,
+            nmloja="Teste", cpfcnpjloja=self.est.cpfcnpj,
+        ))
+        for venda_id, status, valor in (
+            (1, "CANCELADA", 25), (2, "PAGA", 0), (3, "PAGA", 25), (4, "PAGA", 50),
+        ):
+            self.db.add(Venda(
+                venda_id=venda_id, loja_id=1, organizacao_id=1, tipovenda="PRODUTO",
+                sitvenda=status, totalvenda=valor, dtcriacao=datetime(2026, 12, venda_id),
+            ))
+            self.db.add(PagVenda(
+                venda_id=venda_id, dsmetodopag="PIX", sitpagvenda="PAGO",
+                vrpagvenda=valor, dtconftranspagvenda=datetime(2026, 12, venda_id + 1),
+            ))
+        self.db.flush()
+
+        resumo = _serializar_estabelecimento(self.db, self.est)
+        self.assertEqual(date(2026, 12, 4), resumo["inicio_operacao"])
+        self.assertTrue(resumo["condicoes_posteriores_propostas"])
+        self.assertIn("de 3% a 6%", resumo["condicoes_posteriores"][1])
+        self.assertEqual(hash_assinado, contrato.hashdocumento)
 
     def test_migracao_atualiza_so_pendentes_e_e_idempotente(self):
         from scripts.database.seed.seed_contrato_padrao import CONTRATO_V1

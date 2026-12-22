@@ -134,10 +134,10 @@ def enviar_aviso_retificacao(destinatario: str, nome: str, estabelecimento: str,
     """
     _enviar_email(
         destinatario,
-        'Retificação de contrato disponível para assinatura',
+        'Retificação disponível para assinatura',
         template_email_clubbar(
             titulo='Retificação disponível',
-            subtitulo='Revise e assine a retificação do seu contrato.',
+            subtitulo='Revise e assine a retificação do seu pré-contrato.',
             conteudo_html=conteudo,
         ),
     )
