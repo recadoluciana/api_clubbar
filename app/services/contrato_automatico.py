@@ -64,6 +64,27 @@ def campos_endereco_pendentes(estabelecimento: LeadEstabelecimento) -> list[str]
     return [nome for nome, preenchido in campos.items() if not preenchido]
 
 
+def contrato_integral_vigente(db, estabelecimento_id: int):
+    return db.query(LeadEstabelecimentoContrato).filter(
+        LeadEstabelecimentoContrato.leadestabelecimento_id == estabelecimento_id,
+        LeadEstabelecimentoContrato.tipoinstrumento.in_(("ORIGINAL", "SUBSTITUICAO")),
+        LeadEstabelecimentoContrato.status == "ACEITO",
+    ).order_by(
+        LeadEstabelecimentoContrato.dtaceite.desc(),
+        LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc(),
+    ).first()
+
+
+def contrato_base(db, instrumento):
+    while instrumento.contratoorigem_id is not None:
+        origem = db.get(LeadEstabelecimentoContrato, instrumento.contratoorigem_id)
+        if (origem is None or origem.leadestabelecimento_id != instrumento.leadestabelecimento_id
+                or origem.leadestabelecimentocontrato_id >= instrumento.leadestabelecimentocontrato_id):
+            raise HTTPException(409, "O instrumento não possui um contrato de origem válido.")
+        instrumento = origem
+    return instrumento
+
+
 def _gerar_conteudo(
     estabelecimento: LeadEstabelecimento,
     lead: LeadParceiro,
@@ -229,7 +250,7 @@ def atualizar_contrato_pendente(db, estabelecimento: LeadEstabelecimento):
         (
             item
             for item in contratos
-            if (item.tipoinstrumento or "ORIGINAL") != "RETIFICACAO"
+            if (item.tipoinstrumento or "ORIGINAL") == "ORIGINAL"
         ),
         None,
     )

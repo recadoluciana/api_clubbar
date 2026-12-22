@@ -2,6 +2,7 @@ from app.services.lead_documento_service import tratar_integridade_documento
 from app.services.prazo_condicoes_comerciais import inicios_condicoes
 from app.services.contrato_automatico import (
     atualizar_contrato_pendente,
+    contrato_base,
     garantir_contrato,
 )
 from app.services.endereco_lead import validar_cep_lead
@@ -955,11 +956,11 @@ async def converter_lead_em_parceiro(
         raise HTTPException(409, "Contrato aceito não encontrado")
     if db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.leadestabelecimento_id == estabelecimento.leadestabelecimento_id,
-        LeadEstabelecimentoContrato.tipoinstrumento == "RETIFICACAO",
+        LeadEstabelecimentoContrato.tipoinstrumento.in_(("RETIFICACAO", "SUBSTITUICAO")),
         LeadEstabelecimentoContrato.status == "ENVIADO",
     ).first():
-        raise HTTPException(409, "Aguarde a assinatura ou cancele a retificação pendente antes de converter.")
-    contrato_cobranca_id = contrato_aceito.contratoorigem_id or contrato_aceito.leadestabelecimentocontrato_id
+        raise HTTPException(409, "Aguarde a assinatura do instrumento pendente antes de converter.")
+    contrato_cobranca_id = contrato_base(db, contrato_aceito).leadestabelecimentocontrato_id
     cobranca_implantacao = db.query(CobrancaImplantacao).filter(
         CobrancaImplantacao.leadestabelecimentocontrato_id
         == contrato_cobranca_id

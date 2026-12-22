@@ -13,7 +13,10 @@ from sqlalchemy.orm import Session
 from app.core.security import get_operador_logado
 from app.core.config import ASAAS_API_KEY
 from app.database import get_db
-from app.services.contrato_automatico import _gerar_conteudo, campos_endereco_pendentes, endereco_contrato, preencher_contrato_portal
+from app.services.contrato_automatico import (
+    _gerar_conteudo, campos_endereco_pendentes, contrato_integral_vigente,
+    endereco_contrato, preencher_contrato_portal,
+)
 from app.models.cidade import Cidade
 from app.models.estado import Estado
 from app.models.contratolead import LeadEstabelecimentoContrato
@@ -60,7 +63,7 @@ def _contrato_original_aceito(
     contrato = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.leadestabelecimento_id
         == leadestabelecimento_id,
-        LeadEstabelecimentoContrato.tipoinstrumento != "RETIFICACAO",
+        LeadEstabelecimentoContrato.tipoinstrumento == "ORIGINAL",
         LeadEstabelecimentoContrato.status == "ACEITO",
     ).order_by(
         LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc()
@@ -406,25 +409,82 @@ class RetificacaoContratoIn(BaseModel):
     confirma_mesma_parte: bool = False
 
 
+class ContratoSubstitutivoIn(BaseModel):
+    contrato_vigente_id: int = Field(gt=0)
+    conteudocontrato: str = Field(min_length=100)
+
+
+@router.post("/estabelecimento/{leadestabelecimento_id}/substituicoes", status_code=201)
+def disponibilizar_contrato_substitutivo(
+    leadestabelecimento_id: int,
+    dados: ContratoSubstitutivoIn,
+    _: dict = Depends(get_operador_logado),
+    db: Session = Depends(get_db),
+):
+    estabelecimento = db.get(LeadEstabelecimento, leadestabelecimento_id, with_for_update=True)
+    if estabelecimento is None:
+        raise HTTPException(404, "Estabelecimento não encontrado.")
+    if estabelecimento.status not in (StatusLeadEstabelecimento.ACEITOU_PARCERIA, StatusLeadEstabelecimento.CONVERTIDO):
+        raise HTTPException(409, "Só é possível substituir o contrato de uma parceria aceita.")
+    texto = dados.conteudocontrato.strip()
+    if len(texto) < 100 or len(texto.encode("utf-8")) > 65535 or "{{" in texto:
+        raise HTTPException(422, "Informe o texto completo do contrato, com os dados preenchidos.")
+    vigente = contrato_integral_vigente(db, leadestabelecimento_id)
+    if vigente is None or vigente.leadestabelecimentocontrato_id != dados.contrato_vigente_id:
+        raise HTTPException(409, "O contrato vigente mudou. Confira a versão antes de emitir a substituição.")
+
+    instrumentos = db.query(LeadEstabelecimentoContrato).filter_by(leadestabelecimento_id=leadestabelecimento_id)
+    pendente = instrumentos.filter(LeadEstabelecimentoContrato.status.in_(("RASCUNHO", "ENVIADO"))).first()
+    if pendente is not None:
+        if (pendente.tipoinstrumento == "SUBSTITUICAO" and pendente.status == "ENVIADO"
+                and pendente.contratoorigem_id == dados.contrato_vigente_id
+                and pendente.conteudocontrato == texto):
+            return _out(pendente)
+        raise HTTPException(409, "Já existe um instrumento pendente para este estabelecimento.")
+
+    condicoes = instrumentos.filter_by(
+        contratoorigem_id=dados.contrato_vigente_id, tipoinstrumento="RETIFICACAO", status="ACEITO",
+    ).order_by(LeadEstabelecimentoContrato.nrretificacao.desc()).first() or vigente
+    campos = (
+        "vrtaxaprod", "vrtaxaing", "vrtaxaminimaingresso", "vranuidade", "vrmensalidade",
+        "prazo_anuidade_meses", "prazo_mensalidade_meses", "prazo_taxa_produtos_meses",
+        "titularfinanceiro_id", "tipopessoa", "cpfcnpjcontratante", "nmrazaosocial",
+        "cepcontratante", "enderecocontratante", "numerocontratante", "complementocontratante",
+        "bairrocontratante", "estado_id_contratante", "cidade_id_contratante",
+    )
+    if not condicoes.cpfcnpjcontratante or not condicoes.nmrazaosocial:
+        raise HTTPException(422, "Os dados do contratante estão incompletos no instrumento vigente.")
+    item = LeadEstabelecimentoContrato(
+        tipoinstrumento="SUBSTITUICAO", status="ENVIADO",
+        contratoorigem_id=dados.contrato_vigente_id, leadestabelecimento_id=leadestabelecimento_id,
+        contratopadrao_id=vigente.contratopadrao_id, taxapadrao_id=vigente.taxapadrao_id,
+        versao=vigente.versao, vrimplantacao=vigente.vrimplantacao,
+        conteudocontrato=texto, hashdocumento=sha256(texto.encode("utf-8")).hexdigest(),
+        dtdisponibilizacao=datetime.now(),
+        **{campo: getattr(condicoes, campo) for campo in campos},
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return _out(item)
+
+
 def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: RetificacaoContratoIn):
     estabelecimento = db.get(LeadEstabelecimento, estabelecimento_id)
     if estabelecimento is None:
         raise HTTPException(404, "Estabelecimento não encontrado.")
-    original = db.query(LeadEstabelecimentoContrato).filter(
-        LeadEstabelecimentoContrato.leadestabelecimento_id == estabelecimento_id,
-        LeadEstabelecimentoContrato.tipoinstrumento == "ORIGINAL",
-        LeadEstabelecimentoContrato.status == "ACEITO",
-    ).order_by(LeadEstabelecimentoContrato.leadestabelecimentocontrato_id.desc()).first()
+    original = contrato_integral_vigente(db, estabelecimento_id)
     if original is None:
         raise HTTPException(409, "É necessário um contrato original aceito para emitir uma retificação.")
     pendente = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.contratoorigem_id == original.leadestabelecimentocontrato_id,
-        LeadEstabelecimentoContrato.status == "ENVIADO",
+        LeadEstabelecimentoContrato.status.in_(("RASCUNHO", "ENVIADO")),
     ).first()
     if pendente is not None:
-        raise HTTPException(409, "Já existe uma retificação aguardando assinatura. Cancele-a antes de emitir outra.")
+        raise HTTPException(409, "Já existe um instrumento pendente para este contrato.")
     anterior = db.query(LeadEstabelecimentoContrato).filter(
         LeadEstabelecimentoContrato.contratoorigem_id == original.leadestabelecimentocontrato_id,
+        LeadEstabelecimentoContrato.tipoinstrumento == "RETIFICACAO",
         LeadEstabelecimentoContrato.status == "ACEITO",
     ).order_by(LeadEstabelecimentoContrato.nrretificacao.desc()).first() or original
     cidade = db.get(Cidade, dados.cidade_id)
@@ -451,6 +511,7 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
         raise HTTPException(422, "Preencha os dados corrigidos e a justificativa.")
     numero = db.query(LeadEstabelecimentoContrato.nrretificacao).filter(
         LeadEstabelecimentoContrato.contratoorigem_id == original.leadestabelecimentocontrato_id,
+        LeadEstabelecimentoContrato.tipoinstrumento == "RETIFICACAO",
     ).order_by(LeadEstabelecimentoContrato.nrretificacao.desc()).first()
     nrretificacao = int(numero[0] or 0) + 1 if numero else 1
     complemento = f", {dados.complemento.strip()}" if dados.complemento and dados.complemento.strip() else ""
@@ -491,7 +552,7 @@ def _preparar_retificacao(db: Session, estabelecimento_id: int, dados: Retificac
         raise HTTPException(422, "Nenhum dado foi alterado em relação ao instrumento vigente.")
     texto = (
         f"{nrretificacao}º TERMO DE RETIFICAÇÃO E RATIFICAÇÃO DO CONTRATO CLUBBAR\n"
-        f"Contrato original nº {original.leadestabelecimentocontrato_id}, aceito em {formatar_data_br(original.dtaceite) if original.dtaceite else 'data não registrada'} e identificado pelo hash {original.hashdocumento or 'não registrado'}.\n"
+        f"Contrato nº {original.leadestabelecimentocontrato_id}, aceito em {formatar_data_br(original.dtaceite) if original.dtaceite else 'data não registrada'} e identificado pelo hash {original.hashdocumento or 'não registrado'}.\n"
         f"Estabelecimento: {estabelecimento.nmestabelecimento}.\n"
         f"Justificativa: {dados.motivo.strip()}\n"
         "As partes retificam os dados abaixo, com efeitos a partir do aceite deste termo:\n"
@@ -510,6 +571,7 @@ def previsualizar_retificacao(leadestabelecimento_id: int, dados: RetificacaoCon
 
 @router.post("/estabelecimento/{leadestabelecimento_id}/retificacoes", status_code=201)
 def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db)):
+    db.get(LeadEstabelecimento, leadestabelecimento_id, with_for_update=True)
     original, anterior, numero, documento, texto = _preparar_retificacao(db, leadestabelecimento_id, dados)
     def valor_novo(campo):
         return getattr(dados, campo) if campo in dados.model_fields_set else getattr(anterior, campo)
@@ -558,11 +620,25 @@ def criar_retificacao(leadestabelecimento_id: int, dados: RetificacaoContratoIn,
 
 @router.patch("/retificacoes/{retificacao_id}/cancelar")
 def cancelar_retificacao(retificacao_id: int, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db)):
-    item = db.get(LeadEstabelecimentoContrato, retificacao_id)
+    item = db.get(LeadEstabelecimentoContrato, retificacao_id, with_for_update=True)
     if item is None or item.tipoinstrumento != "RETIFICACAO":
         raise HTTPException(404, "Retificação não encontrada.")
     if item.status != "ENVIADO":
         raise HTTPException(409, "Somente uma retificação pendente pode ser cancelada.")
+    item.status = "CANCELADO"
+    db.commit()
+    return _out(item)
+
+
+@router.patch("/substituicoes/{contrato_id}/cancelar")
+def cancelar_contrato_substitutivo(
+    contrato_id: int, _: dict = Depends(get_operador_logado), db: Session = Depends(get_db),
+):
+    item = db.get(LeadEstabelecimentoContrato, contrato_id, with_for_update=True)
+    if item is None or item.tipoinstrumento != "SUBSTITUICAO":
+        raise HTTPException(404, "Contrato substitutivo não encontrado.")
+    if item.status != "ENVIADO":
+        raise HTTPException(409, "Somente um contrato pendente pode ser cancelado.")
     item.status = "CANCELADO"
     db.commit()
     return _out(item)
@@ -604,8 +680,8 @@ def atualizar_endereco_contrato_portal(
         raise HTTPException(404, "Contrato não encontrado.")
     if item.status not in ("RASCUNHO", "ENVIADO"):
         raise HTTPException(409, "O endereço de um contrato aceito não pode ser alterado.")
-    if item.tipoinstrumento == "RETIFICACAO":
-        raise HTTPException(409, "Peça à equipe Clubbar a correção e reemissão do termo de retificação.")
+    if item.tipoinstrumento != "ORIGINAL":
+        raise HTTPException(409, "Peça à equipe Clubbar a correção e reemissão do documento.")
     estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
     cidade = db.get(Cidade, dados.cidade_id)
     estado = db.get(Estado, dados.estado_id)
@@ -688,21 +764,27 @@ async def aceitar_contrato(
         raise HTTPException(422, "Selecione a modalidade comercial antes de assinar.")
     if item.status not in ("ENVIADO", "ACEITO"):
         raise HTTPException(409, "Este instrumento não está disponível para assinatura.")
+    contrato_inicial = item.tipoinstrumento not in ("RETIFICACAO", "SUBSTITUICAO")
+    if item.status == "ACEITO" and contrato_inicial:
+        vigente = contrato_integral_vigente(db, item.leadestabelecimento_id)
+        if vigente and vigente.leadestabelecimentocontrato_id != item.leadestabelecimentocontrato_id:
+            return _out(item)
     if item.status != "ACEITO":
         instante_aceite = datetime.now()
         estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
+        if not contrato_inicial:
+            vigente = contrato_integral_vigente(db, item.leadestabelecimento_id)
+            if vigente is None or vigente.leadestabelecimentocontrato_id != item.contratoorigem_id:
+                raise HTTPException(409, "Este instrumento precisa se referir ao contrato vigente.")
+            if item.hashdocumento != sha256(item.conteudocontrato.encode("utf-8")).hexdigest():
+                raise HTTPException(409, "A integridade do documento não confere.")
         if item.tipoinstrumento == "RETIFICACAO":
-            origem = db.get(LeadEstabelecimentoContrato, item.contratoorigem_id)
-            if origem is None or origem.status != "ACEITO" or origem.leadestabelecimento_id != item.leadestabelecimento_id:
-                raise HTTPException(409, "Contrato original aceito não encontrado para esta retificação.")
             cidade = db.get(Cidade, item.cidade_id_contratante)
             estado = db.get(Estado, item.estado_id_contratante)
             if (len("".join(c for c in (item.cepcontratante or "") if c.isdigit())) != 8
                 or not all((v or "").strip() for v in (item.enderecocontratante, item.numerocontratante, item.bairrocontratante, item.nmrazaosocial))
                 or cidade is None or estado is None or cidade.estado_id != estado.estado_id):
                 raise HTTPException(422, "O termo de retificação contém dados obrigatórios incompletos.")
-            if item.hashdocumento != sha256(item.conteudocontrato.encode("utf-8")).hexdigest():
-                raise HTTPException(409, "A integridade do termo de retificação não confere.")
             # O contratante pode ter documento diferente do estabelecimento.
             # A assinatura não altera a identidade fiscal do lead ou da loja.
             estabelecimento.cep = item.cepcontratante
@@ -743,7 +825,7 @@ async def aceitar_contrato(
                 if mudou_anuidade: loja.dtinicio_anuidade = instante_aceite
                 if mudou_mensalidade: loja.dtinicio_mensalidade = instante_aceite
                 if mudou_produtos: loja.dtinicio_taxa_produtos = instante_aceite
-        else:
+        elif contrato_inicial:
             pendentes = campos_endereco_pendentes(estabelecimento)
             if pendentes:
                 raise HTTPException(422, "Complete o endereço do estabelecimento antes de assinar: " + ", ".join(pendentes) + ".")
@@ -774,13 +856,13 @@ async def aceitar_contrato(
         item.cpfcnpjsignatario = item.cpfcnpjcontratante
         item.ipaceite = request.client.host if request.client else None
         item.dtaceite = instante_aceite
-        if item.tipoinstrumento != "RETIFICACAO":
+        if contrato_inicial:
             estabelecimento.status = StatusLeadEstabelecimento.ACEITOU_PARCERIA
             estabelecimento.dtaceite = item.dtaceite
-        if item.tipoinstrumento == "RETIFICACAO":
+        else:
             db.commit()
             db.refresh(item)
-    elif item.tipoinstrumento != "RETIFICACAO":
+    elif contrato_inicial:
         estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
         status_estabelecimento = (
             estabelecimento.status.value
@@ -795,7 +877,7 @@ async def aceitar_contrato(
             estabelecimento.status = StatusLeadEstabelecimento.ACEITOU_PARCERIA
             estabelecimento.dtaceite = item.dtaceite
     conversao_pendente = False
-    if item.tipoinstrumento != "RETIFICACAO":
+    if contrato_inicial:
         estabelecimento = db.get(LeadEstabelecimento, item.leadestabelecimento_id)
         status_atual = getattr(estabelecimento.status, "value", estabelecimento.status)
         if status_atual != StatusLeadEstabelecimento.CONVERTIDO.value:
