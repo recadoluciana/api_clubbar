@@ -1364,10 +1364,10 @@ def _programacao_valida(item: CardapioProgramacao, agora: datetime) -> bool:
     return programacao_vigente(item, agora)
 
 
-@router.get("/lojas/{loja_id}/cardapio-publicado")
-def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False, evento_id: int | None = None):
-    loja = _loja(db, loja_id)
-    agora = _agora_brasilia()
+def selecionar_cardapio_publicado(
+    db: Session, loja_id: int, agora: datetime, evento_id: int | None = None,
+) -> tuple[tuple[CardapioLoja, Cardapio, CardapioVersao], Evento | None]:
+    evento = None
     if evento_id is not None:
         evento = db.query(Evento).filter(Evento.evento_id == evento_id, Evento.loja_id == loja_id, Evento.statusevento == 'ATIVO').first()
         if not evento or evento.dtfimevento is None or agora >= evento.dtfimevento:
@@ -1407,12 +1407,19 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
                 (CardapioVersao.dtfimvigencia.is_(None)) | (CardapioVersao.dtfimvigencia >= agora),
             ).distinct().all()
             if len(eventos_vigentes) == 1:
-                return cardapio_publicado(loja_id, db, somente_disponibilidade, eventos_vigentes[0][0])
+                return selecionar_cardapio_publicado(db, loja_id, agora, eventos_vigentes[0][0])
         raise HTTPException(404, "Nenhum cardápio publicado para esta loja no momento.")
     # Um especial vigente substitui o único cardápio principal da loja.
     # A validação de períodos impede mais de um especial vigente por vez.
     sazonais = [item for item in candidatos if item[1].tipocardapio != "PRINCIPAL"]
-    selecionado = (sazonais or candidatos)[0]
+    return (sazonais or candidatos)[0], evento
+
+
+@router.get("/lojas/{loja_id}/cardapio-publicado")
+def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_disponibilidade: bool = False, evento_id: int | None = None):
+    loja = _loja(db, loja_id)
+    agora = _agora_brasilia()
+    selecionado, evento = selecionar_cardapio_publicado(db, loja_id, agora, evento_id)
     if somente_disponibilidade:
         # A tela da loja só precisa saber se há ao menos um produto ativo.
         # Evita montar todas as categorias, fotos e preços do cardápio.
@@ -1438,7 +1445,7 @@ def cardapio_publicado(loja_id: int, db: Session=Depends(get_db), somente_dispon
     conteudo["validade_padrao_fichas_dias"] = (
         max(0, loja.nrdiavalidade or 0) if (loja.idvalidadeprod or "S").upper() == "S" else 0
     )
-    if evento_id is not None:
+    if evento is not None:
         conteudo['evento_fim'] = evento.dtfimevento
         conteudo['evento_segundos_restantes'] = max(0, (evento.dtfimevento - _agora_brasilia()).total_seconds())
     conteudo["vendas_habilitadas"] = bool(

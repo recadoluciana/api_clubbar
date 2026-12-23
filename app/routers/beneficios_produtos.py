@@ -5,7 +5,7 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -736,6 +736,46 @@ def excluir_campanha(campanha_id: int, usuario: dict = Depends(get_usuario_logad
     db.delete(item); db.commit()
 
 
+def _usos_da_oferta(db: Session, campanha: BeneficioProdutoCampanha) -> int:
+    campanha_id = int(campanha.beneficioprodutocampanha_id)
+    if campanha.tipo == "COMPRE_GANHE":
+        return _total_reservas_compre_ganhe(db, campanha_id)
+    if campanha.tipo == "PACOTE":
+        return _total_pacotes_vendidos(db, campanha)
+    if campanha.tipo in ("PERCENTUAL", "VALOR"):
+        return _total_unidades_promocionais(db, campanha)
+    if campanha.tipo == "ROLETA":
+        return _total_roletas_utilizadas(db, campanha_id)
+    return _total_resgates_validos(db, campanha_id)
+
+
+@router.get("/home")
+def ofertas_home(
+    response: Response,
+    cliente_id: int | None = None,
+    usuario: dict | None = Depends(get_usuario_opcional),
+    db: Session = Depends(get_db),
+):
+    from app.services.ofertas_home import listar_ofertas_home
+
+    if cliente_id is not None:
+        if usuario is None:
+            raise HTTPException(403, "Não autenticado")
+        exigir_cliente_autenticado(usuario, cliente_id)
+    response.headers["Cache-Control"] = "private, no-store"
+
+    def campanha_elegivel(campanha: BeneficioProdutoCampanha) -> bool:
+        if campanha.tipo == "CORTESIA" and cliente_id is not None and _cortesia_bloqueada(
+            db, cliente_id=cliente_id, campanha=campanha,
+        ):
+            return False
+        if campanha.qtlimite is None:
+            return True
+        return _usos_da_oferta(db, campanha) < campanha.qtlimite
+
+    return listar_ofertas_home(db, _agora(), campanha_elegivel)
+
+
 @router.get("/lojas/{loja_id}/ofertas")
 def ofertas_ativas(
     loja_id: int,
@@ -775,17 +815,7 @@ def ofertas_ativas(
             ).first()
             if not brinde:
                 continue
-        usados = (
-            _total_reservas_compre_ganhe(db, int(item.beneficioprodutocampanha_id))
-            if item.tipo == "COMPRE_GANHE"
-            else _total_pacotes_vendidos(db, item)
-            if item.tipo == "PACOTE"
-            else _total_unidades_promocionais(db, item)
-            if item.tipo in ("PERCENTUAL", "VALOR")
-            else _total_roletas_utilizadas(db, int(item.beneficioprodutocampanha_id))
-            if item.tipo == "ROLETA"
-            else _total_resgates_validos(db, int(item.beneficioprodutocampanha_id))
-        )
+        usados = _usos_da_oferta(db, item)
         ja_resgatada = (
             item.tipo == "CORTESIA" and cliente_id is not None
             and _cortesia_bloqueada(db, cliente_id=cliente_id, campanha=item)

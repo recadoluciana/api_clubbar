@@ -242,3 +242,90 @@ def test_preco_da_loja_rejeita_desconto_maior(cenario):
     with pytest.raises(HTTPException, match='desconto fixo'):
         salvar_conteudo(20, dados, usuario, db)
     assert db.query(CardapioVersaoPrecoLoja).count() == 0
+
+def test_vitrine_home_consulta_so_lojas_com_ofertas(cenario, monkeypatch):
+    from fastapi import Response
+    from sqlalchemy import event
+    from app.models.beneficio_produto import BeneficioProdutoGrupo, BeneficioProdutoGrupoItem, BeneficioProdutoResgate
+
+    bd = cenario.get_bind()
+    for modelo in (BeneficioProdutoCampanha, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem, BeneficioProdutoResgate):
+        modelo.__table__.create(bd)
+    agora = datetime(2026, 12, 23, 12)
+    monkeypatch.setattr(beneficios_produtos, "_agora", lambda: agora)
+
+    def campanha(id, loja, tipo, **dados):
+        return BeneficioProdutoCampanha(
+            beneficioprodutocampanha_id=id, organizacao_id=1, loja_id=loja,
+            produto_id=3, tipo=tipo, nmcampanha=tipo,
+            dthrinicio=agora - timedelta(days=1), **dados,
+        )
+
+    cenario.add_all([
+        CardapioPrecoLoja(cardapioprecoloja_id=1, cardapioloja_id=11, produto_id=3, vrpreco=7),
+        CardapioVersaoPrecoLoja(id=1, cardapioversao_id=20, cardapioloja_id=11, produto_id=3, vrpreco=9),
+        campanha(101, 1, "VALOR", valor_desconto=8),
+        campanha(102, 1, "CORTESIA", cardapio_id=10),
+        campanha(103, 2, "PERCENTUAL", percentual_desconto=25, dthrfim=agora - timedelta(hours=1)),
+        campanha(104, 2, "CORTESIA", qtlimite=0),
+        BeneficioProdutoResgate(
+            beneficioprodutoresgate_id=1, campanha_id=102, cliente_id=77, produto_id=3,
+            venda_id=99, situacao="USADO",
+        ),
+        BeneficioProdutoGrupo(grupo_id=1, organizacao_id=1, loja_id=2, cardapio_id=10, nome="Grupo", inicio=agora),
+        BeneficioProdutoGrupoItem(grupoitem_id=1, grupo_id=1, produto_id=3, preco_promocional=4),
+    ])
+    cenario.commit()
+
+    def contar_consultas():
+        consultas = []
+
+        def registrar(_conn, _cursor, statement, _params, _context, _executemany):
+            consultas.append(statement)
+
+        event.listen(bd, "before_cursor_execute", registrar)
+        try:
+            resposta = Response()
+            resultado = beneficios_produtos.ofertas_home(resposta, None, None, cenario)
+            assert resposta.headers["cache-control"] == "private, no-store"
+        finally:
+            event.remove(bd, "before_cursor_execute", registrar)
+        return resultado, len(consultas)
+
+    resultado, consultas = contar_consultas()
+    assert [oferta["selecao"] for oferta in resultado["ofertas"]] == [
+        {"tipo": "campanha", "id": 101},
+        {"tipo": "campanha", "id": 102},
+        {"tipo": "grupo", "id": 1},
+    ]
+    assert resultado["lojas_com_cortesias"] == [1]
+    assert resultado["ofertas"][0]["valor_desconto"] == 8
+
+    cenario.add_all([
+        Loja(loja_id=i, organizacao_id=1, nmloja=f"Sem oferta {i}", cpfcnpjloja=str(i))
+        for i in range(10, 40)
+    ])
+    cenario.commit()
+    assert contar_consultas() == (resultado, consultas)
+
+    logado = beneficios_produtos.ofertas_home(
+        Response(), 77, {"sub": "77", "role": "cliente"}, cenario,
+    )
+    assert logado["lojas_com_cortesias"] == []
+    assert all(oferta["tipo"] != "CORTESIA" for oferta in logado["ofertas"])
+
+    with pytest.raises(HTTPException) as erro:
+        beneficios_produtos.ofertas_home(
+            Response(), 77, {"sub": "78", "role": "cliente"}, cenario,
+        )
+    assert erro.value.status_code == 403
+
+    cenario.query(BeneficioProdutoGrupo).update({"situacao": "INATIVA"})
+    cenario.query(CardapioItem).update({"tipodesconto": "PERCENTUAL", "vrdesconto": 20})
+    cenario.query(CardapioLoja).filter_by(loja_id=1).update({"vendas_habilitadas": False})
+    cenario.commit()
+    atualizado, _ = contar_consultas()
+    assert atualizado["lojas_com_cortesias"] == []
+    assert len(atualizado["ofertas"]) == 1
+    assert atualizado["ofertas"][0]["selecao"] == {"tipo": "produto", "id": 3}
+    assert atualizado["ofertas"][0]["preco"] == 4
