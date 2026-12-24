@@ -76,7 +76,7 @@ async def _confirmar(db, cfg, checkout):
         raise HTTPException(409, 'A resposta da Cielo sandbox divergiu do pedido. Confira a conciliação.')
     status = pagamento.get('Status')
     if status == 2:
-        if not cielo.split_confirmado(pagamento, seller=checkout.seller_id,
+        if not cielo.split_confirmado(pagamento, master=checkout.merchant_id, seller=checkout.seller_id,
                                     valor=checkout.valor_centavos, percentual=checkout.percentual):
             raise HTTPException(409, 'Pagamento confirmado no sandbox, aguardando conferência do split.')
         from app.services.venda_gateway_service import criar_venda_paga_por_carrinho_gateway

@@ -128,17 +128,26 @@ async def consultar(cfg, pedido, payment_id):
             return {}
 
 
-def split_confirmado(pagamento, *, seller, valor, percentual):
+def split_confirmado(pagamento, *, master, seller, valor, percentual):
     participantes = pagamento.get('SplitPayments')
     if not isinstance(participantes, list) or len(participantes) != 1 or not isinstance(participantes[0], dict):
         return False
     participante = participantes[0]
     tarifas = participante.get('Fares')
-    if not isinstance(tarifas, dict):
+    repasses = participante.get('Splits')
+    if not isinstance(tarifas, dict) or not isinstance(repasses, list) or len(repasses) != 2:
         return False
+    valores = {}
+    for repasse in repasses:
+        if not isinstance(repasse, dict) or type(repasse.get('Amount')) is not int or repasse['Amount'] < 0:
+            return False
+        valores[uuid_pagamento(repasse.get('MerchantId'))] = repasse['Amount']
     try:
         return (uuid_pagamento(participante.get('SubordinateMerchantId')) == seller
                 and participante.get('Amount') == valor
-                and Decimal(str(tarifas.get('Mdr'))) == percentual)
+                and Decimal(str(tarifas.get('Mdr'))) == percentual
+                and tarifas.get('Fee', 0) == 0
+                and valores.keys() == {master, seller}
+                and sum(valores.values()) == valor)
     except ArithmeticError:
         return False

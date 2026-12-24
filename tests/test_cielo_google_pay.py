@@ -58,7 +58,11 @@ def confirmacao(configuracao, monkeypatch):
                                percentual=Decimal('2.00'), valor_centavos=600, status='PENDENTE')
     resultado = {'MerchantOrderId': checkout.pedido, 'Payment': {
         'Status': 2, 'PaymentId': str(uuid4()), 'Amount': 600,
-        'SplitPayments': [{'Amount': 600, 'SubordinateMerchantId': checkout.seller_id, 'Fares': {'Mdr': 2}}],
+        'SplitPayments': [{
+            'Amount': 600, 'SubordinateMerchantId': checkout.seller_id, 'Fares': {'Mdr': 2, 'Fee': 0},
+            'Splits': [{'MerchantId': checkout.seller_id, 'Amount': 588},
+                       {'MerchantId': checkout.merchant_id, 'Amount': 12}],
+        }],
     }}
     consultar = AsyncMock(return_value=resultado)
     gerar_ficha = AsyncMock(return_value={'venda_id': 42})
@@ -77,7 +81,7 @@ def test_venda_so_e_criada_uma_vez(configuracao, confirmacao):
     assert gerar_ficha.call_args.kwargs['gateway'] == 'CIELO_SANDBOX'
 
 
-@pytest.mark.parametrize('alteracao', ['sem_split', 'outro_seller', 'valor_divergente'])
+@pytest.mark.parametrize('alteracao', ['sem_split', 'outro_seller', 'valor_divergente', 'sem_repasses'])
 def test_split_divergente_ou_ausente_nao_libera_ficha(configuracao, confirmacao, alteracao):
     checkout, resultado, db, gerar_ficha = confirmacao
     pagamento = resultado['Payment']
@@ -85,6 +89,8 @@ def test_split_divergente_ou_ausente_nao_libera_ficha(configuracao, confirmacao,
         pagamento.pop('SplitPayments')
     elif alteracao == 'outro_seller':
         pagamento['SplitPayments'][0]['SubordinateMerchantId'] = str(uuid4())
+    elif alteracao == 'sem_repasses':
+        pagamento['SplitPayments'][0].pop('Splits')
     else:
         pagamento['Amount'] = 599
     with pytest.raises(HTTPException, match='409'):
