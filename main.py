@@ -38,6 +38,7 @@ from app.routers import categorias_organizacao
 from app.routers import carrinho
 from app.routers import compras
 from app.routers import pagamentos
+from app.services.cielo_google_pay import somente_homologacao as cielo_somente_homologacao
 from app.routers import entregas
 from app.routers import eventos
 from app.routers import eventolotes
@@ -192,6 +193,15 @@ app.include_router(categorias_organizacao.router)
 app.include_router(carrinho.router)
 app.include_router(compras.router)
 app.include_router(pagamentos.router)
+if cielo_somente_homologacao():
+    from app.models.checkout_cielo_google_pay import CheckoutCieloGooglePay
+    from app.routers import cielo_google_pay
+
+    app.include_router(cielo_google_pay.router)
+
+    @app.on_event('startup')
+    def garantir_checkout_cielo_google_pay():
+        CheckoutCieloGooglePay.__table__.create(bind=engine, checkfirst=True)
 app.include_router(entregas.router)
 app.include_router(eventos.router)
 app.include_router(eventomodelos.router)

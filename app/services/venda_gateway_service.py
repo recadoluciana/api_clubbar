@@ -198,7 +198,7 @@ async def criar_venda_paga_por_carrinho_gateway(
         carrinho_db.cliente_id,
         carrinho_db.loja_id,
         carrinho_db.usuario_id,
-        **({'commit_revisao': False} if gateway in {'MERCADO_PAGO', 'STRIPE'} else {}),
+        **({'commit_revisao': False} if gateway in {'MERCADO_PAGO', 'STRIPE', 'CIELO_SANDBOX'} else {}),
     )
 
     if not carrinho:
@@ -233,7 +233,7 @@ async def criar_venda_paga_por_carrinho_gateway(
     fator_taxa = (valor_pago / valor_carrinho) if valor_carrinho else Decimal("1")
     # O carrinho reflete a taxa atual da loja. A confirmação, inclusive por
     # webhook após o fim do piloto, deve respeitar a isenção do checkout.
-    if gateway == 'STRIPE':
+    if gateway in {'STRIPE', 'CIELO_SANDBOX'}:
         from app.services.stripe_connect import comissao
 
         acumulado = Decimal('0')
