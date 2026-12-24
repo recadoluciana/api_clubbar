@@ -23,7 +23,6 @@ from app.models.venda import Venda
 from app.models.itvenda import ItVenda
 from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.services.stripe_connect import garantir_sem_captura_stripe
-from app.services.cielo_google_pay import exigir_sem_pagamento_cielo
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 
@@ -69,7 +68,6 @@ def revisar_precos(carrinho_id: int, payload: RevisarPrecosIn,
 
 def _verificar_carrinho_sem_pagamento_promocional(db, carrinho_id):
     db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().first()
-    exigir_sem_pagamento_cielo(db, carrinho_id)
     garantir_sem_captura_stripe(db, carrinho_id)
     pendente = db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho_id, situacao="RESERVADA").with_for_update().first()
     if pendente:

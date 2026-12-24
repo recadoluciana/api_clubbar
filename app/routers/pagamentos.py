@@ -90,7 +90,6 @@ from app.services.asaas_webhook_service import garantir_webhook_pagamentos_asaas
 from app.services import apple_pay_orders, stripe_apple_pay_piloto, stripe_pix
 from app.services.gateway_checkout import GatewayCheckout, exigir_gateway, gateway_ativo
 from app.services.stripe_connect import garantir_sem_captura_stripe
-from app.services.cielo_google_pay import exigir_sem_pagamento_cielo
 from app.services.mercado_pago_comprador import dados_basicos, dados_pagador_cartao
 from app.services.mercado_pago_service import (
     buscar_pagamento_por_id as buscar_pagamento_mercado_pago_por_id,
@@ -992,7 +991,6 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         # Serializa as tentativas do mesmo carrinho. Um Pix anterior pode
         # continuar pagável no provedor mesmo se cancelado apenas no Clubbar.
         carrinho_db = db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().one()
-        exigir_sem_pagamento_cielo(db, carrinho_id)
         garantir_sem_captura_stripe(db, carrinho_id)
         if carrinho_db.sitcarrinho == 'FECHADO':
             raise HTTPException(409, 'Carrinho indisponível para pagamento.')

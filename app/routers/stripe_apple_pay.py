@@ -107,9 +107,6 @@ def _carrinho_travado(db, referencia):
 
 
 def _verificar_pagamentos_pendentes(db, carrinho_id):
-    from app.services.cielo_google_pay import exigir_sem_pagamento_cielo
-
-    exigir_sem_pagamento_cielo(db, carrinho_id)
     for modelo in (CheckoutMercadoPago, CheckoutAsaas):
         if db.query(modelo).filter(modelo.carrinho_id == carrinho_id,
                                    modelo.status.in_(SITUACOES_PENDENTES)).with_for_update().first():
