@@ -530,7 +530,7 @@ def _recalcular_itens_carrinho(
     itens: list[Dict[str, Any]],
     loja_id: int,
     organizacao_id: int,
-    *, validar_grupo: bool = True, incluir_descricao: bool = False,
+    *, validar_grupo: bool = True, incluir_descricao: bool = False, incluir_foto: bool = False,
 ) -> tuple[list[Dict[str, Any]], float]:
     itens_recalculados = []
     total_geral = 0.0
@@ -650,6 +650,7 @@ def _recalcular_itens_carrinho(
                 "idtipoproduto"  : "P",
                 "nmproduto"      : produto.nmproduto,
                 **({"dsproduto": produto.dsproduto} if incluir_descricao else {}),
+                **({"urlfotoproduto": produto.urlfotoproduto} if incluir_foto else {}),
                 "qt_prod"        : qt_prod,
                 "qtitcarrinho"   : qt_prod,
                 "vrunitario"     : vrunitario,
@@ -977,7 +978,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             raise HTTPException(400, 'Carrinho inválido')
         itens, _ = _recalcular_itens_carrinho(
             db, carrinho['itens'], payload.loja_id, payload.organizacao_id,
-            **({'incluir_descricao': True} if metodo != 'PIX' else {}),
+            incluir_descricao=metodo != 'PIX', incluir_foto=usar_orders,
         )
         validar_itens_evento_para_compra(db, itens)
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)

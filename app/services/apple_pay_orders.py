@@ -19,6 +19,7 @@ from app.services.mercado_pago_diagnostico import (
     registrar_diagnostico_apple_pay,
     registrar_erro_mercado_pago,
 )
+from app.services.public_urls import url_api_publica, url_foto_produto
 from app.services.rateio_reembolso import ratear_cashback_por_item
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ def montar_itens(
     if sum(total for _, total in totais) - cashback != valor:
         raise HTTPException(409, "O total dos produtos diverge do pagamento.")
     descontos = ratear_cashback_por_item(totais, cashback)
+    base_url = url_api_publica()
     linhas = []
     for indice, total in totais:
         item = itens[indice]
@@ -85,6 +87,9 @@ def montar_itens(
         }
         descricao = " ".join((item.get("dsproduto") or "").split())
         produto["description"] = descricao[:256] or produto["title"]
+        foto = url_foto_produto(base_url, item.get("urlfotoproduto"))
+        if foto:
+            produto["picture_url"] = foto
         categoria = categorias.get(item.get("cardapioitem_id"))
         if categoria:
             produto["category_id"] = categoria
