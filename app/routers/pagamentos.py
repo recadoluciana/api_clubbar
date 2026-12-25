@@ -877,17 +877,22 @@ async def pagar_apple_pay_orders(
     return await _pagar_produtos_mp(payload, db, usuario, usar_orders=True)
 
 
-def _itens_cartao_mercado_pago(db: Session, itens: list[dict]) -> list[dict]:
+def _categorias_itens_cardapio(db: Session, itens: list[dict]) -> dict[int, str]:
     ids_cardapio = {item["cardapioitem_id"] for item in itens if item.get("cardapioitem_id")}
-    categorias = {}
-    if ids_cardapio:
-        categorias = dict(
-            db.query(CardapioItem.cardapioitem_id, Categoria.nmcategoria)
-            .join(CardapioVersaoCategoria, CardapioItem.cardapioversaocategoria_id == CardapioVersaoCategoria.cardapioversaocategoria_id)
-            .join(Categoria, Categoria.categoria_id == CardapioVersaoCategoria.categoria_id)
-            .filter(CardapioItem.cardapioitem_id.in_(ids_cardapio))
-            .all()
-        )
+    if not ids_cardapio:
+        return {}
+    categorias = (
+        db.query(CardapioItem.cardapioitem_id, Categoria.nmcategoria)
+        .join(CardapioVersaoCategoria, CardapioItem.cardapioversaocategoria_id == CardapioVersaoCategoria.cardapioversaocategoria_id)
+        .join(Categoria, Categoria.categoria_id == CardapioVersaoCategoria.categoria_id)
+        .filter(CardapioItem.cardapioitem_id.in_(ids_cardapio))
+        .all()
+    )
+    return {item_id: "-".join(nome.lower().split()) for item_id, nome in categorias}
+
+
+def _itens_cartao_mercado_pago(db: Session, itens: list[dict]) -> list[dict]:
+    categorias = _categorias_itens_cardapio(db, itens)
     return [
         item_pagamento_cartao(
             id_item=item["produto_id"],
@@ -895,7 +900,7 @@ def _itens_cartao_mercado_pago(db: Session, itens: list[dict]) -> list[dict]:
             descricao=item.get("dsproduto"),
             categoria=(
                 "tickets" if item.get("idtipoproduto") == "I" else
-                "-".join(categorias.get(item.get("cardapioitem_id"), "").lower().split()) or "others"
+                categorias.get(item.get("cardapioitem_id")) or "others"
             ),
             quantidade=item["qtitcarrinho"],
             valor_unitario=Decimal(str(item["vrunitario"])),
@@ -1062,7 +1067,10 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                     or loja.titularfinanceiro_id != conta_mp.titularfinanceiro_id
                     or loja.organizacao_id != payload.organizacao_id):
                 raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
-            itens_order = apple_pay_orders.montar_itens(itens, cashback=valor_cashback, valor=valor_cobrado)
+            itens_order = apple_pay_orders.montar_itens(
+                itens, categorias=_categorias_itens_cardapio(db, itens),
+                cashback=valor_cashback, valor=valor_cobrado,
+            )
             # Orders é enviado sem split. A isenção vale só para este checkout.
             valor_taxa_clubbar = Decimal('0.00')
         else:

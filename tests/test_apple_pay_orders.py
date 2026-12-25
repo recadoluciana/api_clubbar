@@ -285,7 +285,19 @@ def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_s
     assert item["subtotal"] == 10 and checkout.venda_id == 123
 
 
-def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
+@pytest.mark.parametrize("com_categoria", [False, True])
+def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto, monkeypatch, com_categoria):
+    if com_categoria:
+        for modelo in (Evento, Cardapio, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem):
+            db.execute(CreateTable(modelo.__table__, include_foreign_key_constraints=[]))
+        db.add(Categoria(categoria_id=15, organizacao_id=1, nmcategoria="Bebidas sem álcool"))
+        db.add(CardapioVersaoCategoria(cardapioversaocategoria_id=16, cardapioversao_id=9, categoria_id=15))
+        db.add(CardapioItem(cardapioitem_id=21, cardapioversao_id=9, cardapioversaocategoria_id=16,
+                           produto_id=71, vrpreco=5))
+        db.commit()
+        carrinho = pagamentos.get_carrinho()
+        carrinho["itens"][0]["cardapioitem_id"] = 21
+        monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: carrinho)
     assert piloto.pagar()["status"] == "APPROVED"
     piloto.post.assert_awaited_once()
     assert piloto.post.await_args.args[0].endswith("/v1/orders")
@@ -305,8 +317,11 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto):
     assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
     assert dados["payer"]["first_name"] == "Júlia"
     assert dados["payer"]["last_name"] == "de Araújo Silva"
-    assert dados["items"] == [{"external_code": "71", "title": "Água com gás",
-                               "description": "Garrafa de 500 ml", "quantity": 2, "unit_price": "5.00"}]
+    item = {"external_code": "71", "title": "Água com gás", "description": "Garrafa de 500 ml",
+            "quantity": 2, "unit_price": "5.00"}
+    if com_categoria:
+        item["category_id"] = "bebidas-sem-álcool"
+    assert dados["items"] == [item]
     assert "observação privada" not in str(dados)
     assert not {"application_fee", "marketplace_fee", "notification_url"} & dados.keys()
     assert dados["transactions"]["payments"] == [{"amount": "10.00", "payment_method": {
@@ -334,13 +349,18 @@ def test_nome_unico_e_produto_sem_descricao(db, piloto):
 
 def test_cashback_preserva_centavos_e_quantidades():
     itens = [
-        {"produto_id": 10, "nmproduto": "Água", "vrunitario": 1, "qtitcarrinho": 3},
-        {"produto_id": 20, "nmproduto": "Suco", "vrunitario": 3, "qtitcarrinho": 1},
+        {"produto_id": 10, "cardapioitem_id": 11, "nmproduto": "Água", "vrunitario": 1, "qtitcarrinho": 3},
+        {"produto_id": 20, "cardapioitem_id": 21, "nmproduto": "Sanduíche", "vrunitario": 3, "qtitcarrinho": 1},
         {"produto_id": 30, "nmproduto": "Brinde", "vrunitario": 0, "qtitcarrinho": 1},
     ]
-    linhas = orders.montar_itens(itens, cashback=Decimal("1.00"), valor=Decimal("5.00"))
-    assert [(i["external_code"], i["quantity"], i["unit_price"]) for i in linhas] == [
-        ("10", 2, "0.83"), ("10", 1, "0.84"), ("20", 1, "2.50"),
+    linhas = orders.montar_itens(
+        itens, categorias={11: "bebidas-sem-álcool", 21: "sanduíches"},
+        cashback=Decimal("1.00"), valor=Decimal("5.00"),
+    )
+    assert [(i["external_code"], i["category_id"], i["quantity"], i["unit_price"]) for i in linhas] == [
+        ("10", "bebidas-sem-álcool", 2, "0.83"),
+        ("10", "bebidas-sem-álcool", 1, "0.84"),
+        ("20", "sanduíches", 1, "2.50"),
     ]
     assert sum(Decimal(i["unit_price"]) * i["quantity"] for i in linhas) == Decimal("5.00")
 
