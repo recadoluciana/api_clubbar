@@ -84,8 +84,7 @@ def montar_itens(
             "title": " ".join(item["nmproduto"].split())[:256],
         }
         descricao = " ".join((item.get("dsproduto") or "").split())
-        if descricao:
-            produto["description"] = descricao[:256]
+        produto["description"] = descricao[:256] or produto["title"]
         categoria = categorias.get(item.get("cardapioitem_id"))
         if categoria:
             produto["category_id"] = categoria
