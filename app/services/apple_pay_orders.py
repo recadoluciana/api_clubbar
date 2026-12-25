@@ -62,7 +62,9 @@ def _pagador(cliente, documento_informado: str | None) -> dict:
     return pagador
 
 
-def montar_itens(itens: list[dict], *, cashback: Decimal, valor: Decimal) -> list[dict]:
+def montar_itens(
+    itens: list[dict], *, categorias: dict[int, str], cashback: Decimal, valor: Decimal,
+) -> list[dict]:
     """Converte as linhas recalculadas pela API em itens pelo valor efetivamente pago."""
     totais = []
     for indice, item in enumerate(itens):
@@ -84,6 +86,9 @@ def montar_itens(itens: list[dict], *, cashback: Decimal, valor: Decimal) -> lis
         descricao = " ".join((item.get("dsproduto") or "").split())
         if descricao:
             produto["description"] = descricao[:256]
+        categoria = categorias.get(item.get("cardapioitem_id"))
+        if categoria:
+            produto["category_id"] = categoria
         # Se o desconto não divide por igual, as unidades restantes recebem
         # um centavo a mais. Itens totalmente gratuitos ficam fora da cobrança.
         centavos = int((total - descontos[indice]) * 100)
