@@ -350,6 +350,26 @@ def test_nome_unico_e_produto_sem_descricao(db, piloto, descricao):
     assert dados["items"][0]["description"] == dados["items"][0]["title"] == "Água com gás"
 
 
+@pytest.mark.parametrize("foto, esperada", [
+    ("/uploads/produtos/agua.png", "https://api.example.com/uploads/produtos/agua.png"),
+    ("https://img.example.com/agua.png", "https://img.example.com/agua.png"),
+    (None, None),
+    ("   ", None),
+    ("https://[", None),
+])
+def test_apple_pay_envia_a_url_publica_da_foto_cadastrada(db, piloto, monkeypatch, foto, esperada):
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://api.example.com")
+    db.query(Produto).one().urlfotoproduto = foto
+    db.commit()
+
+    assert piloto.pagar()["status"] == "APPROVED"
+    item, = piloto.post.await_args.kwargs["json"]["items"]
+    if esperada is None:
+        assert "picture_url" not in item
+    else:
+        assert item["picture_url"] == esperada
+
+
 def test_cashback_preserva_centavos_e_quantidades():
     itens = [
         {"produto_id": 10, "cardapioitem_id": 11, "nmproduto": "Água", "vrunitario": 1, "qtitcarrinho": 3},
@@ -457,6 +477,7 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja, monkeypatch):
     db.add(CardapioVersaoCategoria(cardapioversaocategoria_id=16, cardapioversao_id=9, categoria_id=15))
     db.add(CardapioItem(cardapioitem_id=21, cardapioversao_id=9, cardapioversaocategoria_id=16,
                        produto_id=71, vrpreco=5))
+    db.query(Produto).one().urlfotoproduto = "/uploads/produtos/agua.png"
     db.commit()
     monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
         "produto_id": 71, "cardapioitem_id": 21, "qtitcarrinho": 2, "vrprecoprod": 5,

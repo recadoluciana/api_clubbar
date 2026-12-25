@@ -1,7 +1,6 @@
 """Notificações de produto enviadas após a confirmação da venda."""
 
 import logging
-from urllib.parse import urljoin, urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -13,17 +12,9 @@ from app.models.venda import Venda
 from app.services.email_service import enviar_produtos_confirmados
 from app.services.ingresso_qrcode_service import dados_qr_produto
 from app.services.public_urls import url_api_publica
+from app.services.public_urls import url_foto_produto as _url_foto_produto
 
 logger = logging.getLogger(__name__)
-
-
-def _url_foto_produto(base_url: str, caminho: str | None) -> str:
-    caminho = (caminho or "").strip()
-    if not caminho:
-        return ""
-    url = urljoin(f"{base_url}/", caminho)
-    partes = urlsplit(url)
-    return url if partes.scheme in {"http", "https"} and partes.netloc else ""
 
 
 def enviar_confirmacao_produtos_sem_bloquear(db: Session, venda_id: int) -> None:
