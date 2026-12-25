@@ -335,16 +335,19 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto, monkeypatch, co
     piloto.get.assert_not_awaited()
 
 
-def test_nome_unico_e_produto_sem_descricao(db, piloto):
+@pytest.mark.parametrize("descricao", [None, "", "  \n\t "])
+def test_nome_unico_e_produto_sem_descricao(db, piloto, descricao):
     db.query(Cliente).one().nmcliente = "José"
-    db.query(Produto).one().dsproduto = None
+    produto = db.query(Produto).one()
+    produto.nmproduto = "  Água   com gás  "
+    produto.dsproduto = descricao
     db.commit()
     piloto.pagar()
     dados = piloto.post.await_args.kwargs["json"]
     assert dados["payer"]["first_name"] == "José"
     assert "last_name" not in dados["payer"]
     assert dados["description"] == "Água com gás"
-    assert "description" not in dados["items"][0]
+    assert dados["items"][0]["description"] == dados["items"][0]["title"] == "Água com gás"
 
 
 def test_cashback_preserva_centavos_e_quantidades():
