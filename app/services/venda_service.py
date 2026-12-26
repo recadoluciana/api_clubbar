@@ -344,6 +344,7 @@ async def criar_ou_obter_venda_idempotente(
     chave: Optional[str] = None,
     plataforma: str = "ANDROID",
     metodo_pagamento: str = "CREDITO",  # PIX, CREDITO, DEBITO
+    provedor: str = "ASAAS",
 ) -> Dict[str, Any]:
 
     carrinho_id = int(carrinho.get("carrinho_id") or 0)
@@ -441,7 +442,7 @@ async def criar_ou_obter_venda_idempotente(
                 vrpagvenda=float(total),
                 sitpagvenda="PENDENTE",
                 reference_id=f"VENDA-{venda.venda_id}",
-                provedor="ASAAS",
+                provedor=provedor,
             )
             db.add(pag)
             db.flush()
@@ -452,8 +453,8 @@ async def criar_ou_obter_venda_idempotente(
             if not getattr(pag, "reference_id", None):
                 pag.reference_id = f"VENDA-{venda.venda_id}"
 
-            if not getattr(pag, "provedor", None):
-                pag.provedor = "ASAAS"
+            if provedor != "ASAAS" or not getattr(pag, "provedor", None):
+                pag.provedor = provedor
 
         return {
             "venda_id": int(venda.venda_id),
@@ -491,7 +492,7 @@ async def criar_ou_obter_venda_idempotente(
         vrpagvenda=float(total),
         sitpagvenda="PENDENTE",
         reference_id=reference_id,
-        provedor="ASAAS",
+        provedor=provedor,
     )
 
     db.add(pag)
