@@ -83,7 +83,8 @@ def _contexto_caixa(payload: dict, db: Session) -> tuple[Loja, Cliente]:
 @router.get("/contexto")
 def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_caixa(payload, db)
-    terminal = db.get(CaixaTerminalPoint, loja.loja_id)
+    estrutura_disponivel = point.estrutura_disponivel(db)
+    terminal = db.get(CaixaTerminalPoint, loja.loja_id) if estrutura_disponivel else None
     return {
         "cliente_id": cliente.cliente_id,
         "cliente_nome": cliente.nmcliente,
@@ -97,6 +98,7 @@ def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(
             and gateway_ativo() == GatewayCheckout.MERCADO_PAGO
         ),
         "terminal_vinculado": terminal is not None,
+        "estoque_disponivel": estrutura_disponivel,
     }
 
 
@@ -206,9 +208,11 @@ def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
         if erro.status_code != 404:
             raise
         return []
-    estoque = {
-        linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()
-    }
+    estoque = {}
+    if point.estrutura_disponivel(db):
+        estoque = {
+            linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()
+        }
     produtos = {}
     for categoria in cardapio["categorias"]:
         for item in categoria["itens"]:
@@ -238,6 +242,8 @@ def produtos_caixa(payload: dict = Depends(get_usuario_logado), db: Session = De
 @router.get("/checkout/point/ultimo")
 def ultimo_point(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_cashier(payload, db)
+    if not point.estrutura_disponivel(db):
+        return {}
     registro = point.pedidos_point(db, loja.loja_id).filter(
         CheckoutMercadoPago.cliente_id == cliente.cliente_id,
         CaixaPagamentoPoint.usuario_id == int(payload["sub"]),
@@ -253,6 +259,7 @@ async def checkout_point(
     if not point.point_habilitada():
         raise HTTPException(409, "Cobranças pela Point estão desativadas neste ambiente.")
     exigir_gateway(GatewayCheckout.MERCADO_PAGO)
+    point.exigir_estrutura(db)
     pendente = point.pedido_pendente(db, loja.loja_id, int(payload["sub"]))
     conta_id = pendente[0].lojamercadopago_id if pendente else None
     token, conta = await point.credencial_point(db, loja.loja_id, conta_id)
@@ -270,6 +277,8 @@ async def consultar_point(
     checkout_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
     loja, cliente = _contexto_cashier(payload, db)
+    if not point.estrutura_disponivel(db):
+        raise HTTPException(404, "Cobrança Point não encontrada.")
     registro = point.pedidos_point(db, loja.loja_id).filter(
         CheckoutMercadoPago.checkout_mercadopago_id == checkout_id,
         CheckoutMercadoPago.cliente_id == cliente.cliente_id,
@@ -294,6 +303,7 @@ def _autorizar_configuracao(db: Session, loja_id: int, payload: dict):
 @router.get("/lojas/{loja_id}/configuracao")
 def configuracao_caixa(loja_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
     terminal = db.get(CaixaTerminalPoint, loja_id)
     return {"terminal_id": terminal.terminal_id if terminal else None, "produtos": _produtos_caixa(db, loja_id)}
 
@@ -301,6 +311,7 @@ def configuracao_caixa(loja_id: int, payload: dict = Depends(get_usuario_logado)
 @router.get("/lojas/{loja_id}/terminais-point")
 async def terminais_point(loja_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
     token, _ = await point.credencial_point(db, loja_id)
     return await mp.listar_terminais(token)
 
@@ -310,6 +321,7 @@ async def configurar_terminal(
     loja_id: int, dados: CaixaTerminalIn, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
     _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
     token, conta = await point.credencial_point(db, loja_id)
     terminal = next((t for t in await mp.listar_terminais(token) if t.get("id") == dados.terminal_id), None)
     if not terminal or terminal.get("operating_mode") != "PDV" or not terminal.get("store_id") or not terminal.get("pos_id"):
@@ -339,6 +351,7 @@ def ajustar_estoque(
     payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
     _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
     point.travar_loja(db, loja_id)
     if produto_id not in {item["produto_id"] for item in _produtos_caixa(db, loja_id)}:
         raise HTTPException(404, "Produto não encontrado no cardápio publicado da loja.")

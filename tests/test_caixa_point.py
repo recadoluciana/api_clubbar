@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+import main  # Registra os modelos usados na API.
 from app.models.caixa_point import CaixaEstoque
 from app.routers import caixa
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
@@ -35,6 +36,32 @@ def _ordem(status):
             "payment_method": {"type": "credit_card"},
         }]},
     }
+
+
+def test_cashier_carrega_catalogo_sem_migracao_da_point(monkeypatch):
+    loja = SimpleNamespace(
+        loja_id=1, organizacao_id=3, nmloja="Loja de teste", vrtaxaprod=0, vrtaxaing=0,
+    )
+    cliente = SimpleNamespace(cliente_id=4, nmcliente="Cliente de teste")
+    monkeypatch.setattr(caixa, "_contexto_caixa", lambda *_: (loja, cliente))
+    monkeypatch.setattr(caixa, "cardapio_publicado", lambda *_: {
+        "categorias": [{"itens": [{
+            "produto_id": 9, "cardapioitem_id": 5, "sitproduto": "ATIVO",
+            "nmproduto": "Água", "vrprecofinal": 6,
+        }]}],
+    })
+    engine = create_engine("sqlite://")
+    with Session(engine) as db:
+        usuario = {"role": "usuario", "dscargo": "CASHIER", "sub": "7"}
+        contexto = caixa.contexto(usuario, db)
+        assert contexto["point_habilitada"] is False
+        assert contexto["estoque_disponivel"] is False
+        assert caixa.ultimo_point(usuario, db) == {}
+        assert caixa.produtos_caixa(usuario, db) == [{
+            "produto_id": 9, "cardapioitem_id": 5, "nome": "Água",
+            "preco": 6, "saldo": None, "reservado": 0,
+        }]
+    engine.dispose()
 
 
 @pytest.fixture
