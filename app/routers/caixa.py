@@ -1,46 +1,30 @@
 import uuid
-from datetime import datetime, timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import (
-    APP_ENV,
-    ASAAS_API_KEY,
-    ASAAS_PIX_ADDRESS_KEY,
-    ASAAS_SANDBOX_PAYER_API_KEY,
-)
+from app.core.permissoes_loja import validar_mutacao_loja
 from app.core.security import get_usuario_logado, hash_senha
 from app.database import get_db
+from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint
 from app.models.carrinho import Carrinho
-from app.models.checkout_asaas import CheckoutAsaas
-from app.models.checkout_asaas_item import CheckoutAsaasItem
+from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.itcarrinho import ItCarrinho
 from app.models.cliente import Cliente
 from app.models.itvenda import ItVenda
 from app.models.loja import Loja
 from app.models.produto import Produto
-from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
 from app.models.venda import Venda
-from app.routers.carrinho import adicionar_item
-from app.routers.pagamentos import (
-    _montar_itens_asaas,
-    _recalcular_itens_carrinho,
-    _cancelar_tentativas_anteriores,
-    pagar_asaas,
-    status_checkout_asaas,
-)
+from app.routers.cardapios import cardapio_publicado
+from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
-from app.schemas.pagamentos import PagarNovoIn
+from app.services import caixa_point_service as point
+from app.services import mercado_pago_point as mp
 from app.services.carrinho_service import get_carrinho
-from app.services.gateway_checkout import GatewayCheckout, exigir_gateway
-from app.services.titular_financeiro_service import ambiente_asaas
-from app.services.asaas_service import (
-    criar_qrcode_pix_estatico_asaas,
-    excluir_qrcode_pix_estatico_asaas,
-    pagar_qrcode_pix_sandbox_asaas,
-)
+from app.services.gateway_checkout import GatewayCheckout, exigir_gateway, gateway_ativo
 
 
 router = APIRouter(prefix="/caixa", tags=["Frente de caixa"])
@@ -49,8 +33,21 @@ EMAIL_CLIENTE_PADRAO = "consumidor.nao.identificado@clubbar.app"
 
 class CaixaItemIn(BaseModel):
     produto_id: int
-    quantidade: int = Field(default=1, ge=1)
+    cardapioitem_id: int | None = None
+    quantidade: int = Field(default=1, ge=1, le=200)
     observacao: str | None = None
+
+
+class CaixaCobrancaIn(BaseModel):
+    valor: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+
+
+class CaixaTerminalIn(BaseModel):
+    terminal_id: str = Field(min_length=1, max_length=120)
+
+
+class CaixaEstoqueIn(BaseModel):
+    saldo: int = Field(ge=0, le=2147483647)
 
 
 def _contexto_caixa(payload: dict, db: Session) -> tuple[Loja, Cliente]:
@@ -86,6 +83,7 @@ def _contexto_caixa(payload: dict, db: Session) -> tuple[Loja, Cliente]:
 @router.get("/contexto")
 def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_caixa(payload, db)
+    terminal = db.get(CaixaTerminalPoint, loja.loja_id)
     return {
         "cliente_id": cliente.cliente_id,
         "cliente_nome": cliente.nmcliente,
@@ -94,12 +92,18 @@ def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(
         "nmloja": loja.nmloja,
         "vrtaxaprod": float(loja.vrtaxaprod or 0),
         "vrtaxaing": float(loja.vrtaxaing or 0),
+        "point_habilitada": (
+            point.point_habilitada() and terminal is not None
+            and gateway_ativo() == GatewayCheckout.MERCADO_PAGO
+        ),
+        "terminal_vinculado": terminal is not None,
     }
 
 
 @router.post("/carrinho/itens")
 def adicionar_item_caixa(dados: CaixaItemIn, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, cliente = _contexto_caixa(payload, db)
+    point.exigir_caixa_livre(db, loja.loja_id, int(payload["sub"]))
     produto = db.query(Produto).filter(
         Produto.produto_id == dados.produto_id,
         Produto.organizacao_id == loja.organizacao_id,
@@ -107,22 +111,16 @@ def adicionar_item_caixa(dados: CaixaItemIn, payload: dict = Depends(get_usuario
     ).first()
     if not produto:
         raise HTTPException(404, "Produto não encontrado nesta loja.")
-    resultado = None
-    for _ in range(dados.quantidade):
-        resultado = adicionar_item(
-            AddItemIn(
-                cliente_id=cliente.cliente_id,
-                usuario_id=int(payload["sub"]),
-                organizacao_id=loja.organizacao_id,
-                loja_id=loja.loja_id,
-                idtipoproduto="P",
-                produto_id=produto.produto_id,
-                qt=1,
-                obs=dados.observacao,
-            ),
-            db,
-        )
-    return resultado
+    return _adicionar_item(
+        AddItemIn(
+            cliente_id=cliente.cliente_id, usuario_id=int(payload["sub"]),
+            organizacao_id=loja.organizacao_id, loja_id=loja.loja_id, idtipoproduto="P",
+            produto_id=produto.produto_id, cardapioitem_id=dados.cardapioitem_id,
+            qt=dados.quantidade, obs=dados.observacao,
+            ignorar_beneficio_automatico=True,
+        ),
+        db,
+    )
 
 
 @router.delete("/carrinho/itens/{produto_id}/um")
@@ -133,6 +131,7 @@ def remover_uma_unidade_caixa(
     db: Session = Depends(get_db),
 ):
     loja, cliente = _contexto_caixa(payload, db)
+    point.exigir_caixa_livre(db, loja.loja_id, int(payload["sub"]))
     carrinho = db.query(Carrinho).filter(
         Carrinho.cliente_id == cliente.cliente_id,
         Carrinho.loja_id == loja.loja_id,
@@ -184,6 +183,7 @@ def limpar_carrinho_caixa(
     db: Session = Depends(get_db),
 ):
     loja, cliente = _contexto_caixa(payload, db)
+    point.exigir_caixa_livre(db, loja.loja_id, int(payload["sub"]))
     carrinho = db.query(Carrinho).filter(
         Carrinho.cliente_id == cliente.cliente_id,
         Carrinho.loja_id == loja.loja_id,
@@ -199,203 +199,159 @@ def limpar_carrinho_caixa(
     return {"ok": True, "itens_removidos": removidos}
 
 
-@router.post("/checkout/cartao")
-async def checkout_cartao(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
-    loja, cliente = _contexto_caixa(payload, db)
-    exigir_gateway(GatewayCheckout.ASAAS)
-    retorno = await pagar_asaas(
-        PagarNovoIn(
-            cliente_id=cliente.cliente_id,
-            usuario_id=int(payload["sub"]),
-            organizacao_id=loja.organizacao_id,
-            loja_id=loja.loja_id,
-            dsmetodopag="CREDIT_CARD",
-            percentual_taxa_ingresso=float(loja.vrtaxaing or 0),
-            percentual_taxa_produto=float(loja.vrtaxaprod or 0),
-            origem_checkout="PARTNER",
-        ),
-        db,
-    )
-    return retorno
-
-
-@router.post("/checkout/pix")
-async def checkout_pix(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
-    loja, cliente = _contexto_caixa(payload, db)
-    exigir_gateway(GatewayCheckout.ASAAS)
-    if not ASAAS_API_KEY:
-        raise HTTPException(503, "Conta global Asaas nao configurada")
-
-    carrinho = get_carrinho(db, cliente.cliente_id, loja.loja_id, int(payload["sub"]))
-    itens = carrinho.get("itens") or []
-    if not itens:
-        raise HTTPException(400, "Carrinho vazio")
-
-    itens_recalculados, _ = _recalcular_itens_carrinho(db, itens)
-    if any(item.get('produto_brinde_id') for item in itens_recalculados):
-        raise HTTPException(409, 'A promoção Compre e ganhe deve ser paga pelo aplicativo do cliente.')
-    _, valor_total, valor_taxa = _montar_itens_asaas(itens_recalculados)
-    carrinho_id = int(carrinho["carrinho_id"])
-
-    await _cancelar_tentativas_anteriores(db, carrinho_id)
-
-    external_reference = (
-        f"PIX-{APP_ENV.upper()}-CAIXA-{carrinho_id}-{uuid.uuid4().hex[:12]}"
-    )
-    qr = await criar_qrcode_pix_estatico_asaas(
-        address_key=ASAAS_PIX_ADDRESS_KEY,
-        valor=valor_total,
-        descricao=f"Clubbar carrinho {carrinho_id}",
-        api_key=ASAAS_API_KEY,
-        external_reference=external_reference,
-    )
-    pix_qr_code_id = str(qr["id"])
-    registro = CheckoutAsaas(
-        carrinho_id=carrinho_id,
-        cliente_id=cliente.cliente_id,
-        loja_id=loja.loja_id,
-        venda_id=None,
-        checkout_id=pix_qr_code_id,
-        pix_qr_code_id=pix_qr_code_id,
-        pix_payload=str(qr["payload"]),
-        pix_encoded_image=str(qr.get("encodedImage") or ""),
-        pix_expiration_date=datetime.now() + timedelta(minutes=10),
-        external_reference=external_reference,
-        status="PENDING",
-        valor=valor_total,
-        vrtaxaclubbar=valor_taxa,
-    )
-    db.add(registro)
-    db.commit()
-    return {
-        'venda_id': None,
-        'pagamento_id': pix_qr_code_id,
-        'pix_qr_code_id': pix_qr_code_id,
-        'encoded_image': qr.get('encodedImage'),
-        'payload': qr['payload'],
-        'expiration_date': qr.get('expirationDate'),
-        'status': 'PENDENTE',
-        'reutilizado': False,
-        'simulacao_sandbox_disponivel': bool(
-            APP_ENV not in {'production', 'prod'} and ASAAS_SANDBOX_PAYER_API_KEY and ambiente_asaas() == 'sandbox'
-        ),
+def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
+    try:
+        cardapio = cardapio_publicado(loja_id, db)
+    except HTTPException as erro:
+        if erro.status_code != 404:
+            raise
+        return []
+    estoque = {
+        linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()
     }
-@router.post("/checkout/{checkout_id}/cancelar-pix")
-async def cancelar_pix(
-    checkout_id: str,
-    payload: dict = Depends(get_usuario_logado),
-    db: Session = Depends(get_db),
+    produtos = {}
+    for categoria in cardapio["categorias"]:
+        for item in categoria["itens"]:
+            if item["sitproduto"] == "ATIVO":
+                linha = estoque.get(item["produto_id"])
+                produtos.setdefault(item["produto_id"], {
+                    "produto_id": item["produto_id"], "nome": item["nmproduto"],
+                    "cardapioitem_id": item["cardapioitem_id"],
+                    "preco": item["vrprecofinal"], "saldo": linha.saldo if linha else None,
+                    "reservado": linha.reservado if linha else 0,
+                })
+    return list(produtos.values())
+
+
+def _contexto_cashier(payload: dict, db: Session) -> tuple[Loja, Cliente]:
+    if str(payload.get("dscargo") or "").upper() != "CASHIER":
+        raise HTTPException(403, "Acesso exclusivo para usuários Cashier.")
+    return _contexto_caixa(payload, db)
+
+
+@router.get("/produtos")
+def produtos_caixa(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    loja, _ = _contexto_cashier(payload, db)
+    return _produtos_caixa(db, loja.loja_id)
+
+
+@router.get("/checkout/point/ultimo")
+def ultimo_point(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    loja, cliente = _contexto_cashier(payload, db)
+    registro = point.pedidos_point(db, loja.loja_id).filter(
+        CheckoutMercadoPago.cliente_id == cliente.cliente_id,
+        CaixaPagamentoPoint.usuario_id == int(payload["sub"]),
+    ).order_by(CheckoutMercadoPago.checkout_mercadopago_id.desc()).first()
+    return point.resumo(registro[0]) if registro else {}
+
+
+@router.post("/checkout/point")
+async def checkout_point(
+    dados: CaixaCobrancaIn, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
 ):
-    loja, cliente = _contexto_caixa(payload, db)
-    checkout = db.query(CheckoutAsaas).filter(
-        CheckoutAsaas.checkout_id == checkout_id,
-        CheckoutAsaas.loja_id == loja.loja_id,
-        CheckoutAsaas.cliente_id == cliente.cliente_id,
-        CheckoutAsaas.status == "PENDING",
-    ).first()
-    if not checkout or not checkout.pix_qr_code_id:
-        raise HTTPException(404, "PIX pendente nao encontrado")
-    await excluir_qrcode_pix_estatico_asaas(
-        checkout.pix_qr_code_id, ASAAS_API_KEY
+    loja, cliente = _contexto_cashier(payload, db)
+    if not point.point_habilitada():
+        raise HTTPException(409, "Cobranças pela Point estão desativadas neste ambiente.")
+    exigir_gateway(GatewayCheckout.MERCADO_PAGO)
+    pendente = point.pedido_pendente(db, loja.loja_id, int(payload["sub"]))
+    conta_id = pendente[0].lojamercadopago_id if pendente else None
+    token, conta = await point.credencial_point(db, loja.loja_id, conta_id)
+    checkout, tentativa, nova = point.preparar(
+        db, loja_id=loja.loja_id, cliente_id=cliente.cliente_id, usuario_id=int(payload["sub"]),
+        conta_id=conta.lojamercadopago_id, valor=dados.valor,
     )
-    carrinho_origem = db.query(Carrinho).filter(
-        Carrinho.carrinho_id == checkout.carrinho_id
-    ).with_for_update().first()
-    carrinho_novo = None
-    if carrinho_origem:
-        carrinho_novo = db.query(Carrinho).filter(
-            Carrinho.usuario_id == carrinho_origem.usuario_id,
-            Carrinho.loja_id == carrinho_origem.loja_id,
-            Carrinho.sitcarrinho == "ABERTO",
-            Carrinho.carrinho_id != carrinho_origem.carrinho_id,
-        ).first()
+    if checkout.lojamercadopago_id != conta.lojamercadopago_id:
+        raise HTTPException(409, "A cobrança em andamento pertence a outra conta da loja.")
+    return await point.despachar(db, checkout, tentativa, token, inicial=nova)
 
-    restaurado = False
-    if carrinho_origem and not carrinho_novo:
-        snapshots = db.query(CheckoutAsaasItem).filter(
-            CheckoutAsaasItem.checkout_asaas_id == checkout.checkout_asaas_id
-        ).all()
-        carrinho_origem.sitcarrinho = "ABERTO"
-        for item in snapshots:
-            item_cardapio = (
-                db.query(CardapioItem)
-                .join(
-                    CardapioVersao,
-                    CardapioVersao.cardapioversao_id
-                    == CardapioItem.cardapioversao_id,
-                )
-                .join(
-                    Cardapio,
-                    Cardapio.cardapio_id == CardapioVersao.cardapio_id,
-                )
-                .join(CardapioLoja, CardapioLoja.cardapio_id == Cardapio.cardapio_id)
-                .filter(
-                    CardapioItem.produto_id == item.produto_id,
-                    CardapioItem.sititem == "ATIVO",
-                    CardapioLoja.loja_id == checkout.loja_id,
-                    CardapioLoja.sitassociacao == "ATIVA",
-                    Cardapio.sitcardapio == "ATIVO",
-                    CardapioVersao.statusversao.in_(["PUBLICADA", "PROGRAMADA"]),
-                )
-                .order_by(
-                    CardapioVersao.nrversao.desc(),
-                )
-                .first()
-            )
-            if not item_cardapio:
-                continue
-            for _ in range(int(item.quantidade or 1)):
-                db.add(ItCarrinho(
-                    carrinho_id=checkout.carrinho_id,
-                    produto_id=item.produto_id,
-                    cardapioitem_id=item_cardapio.cardapioitem_id,
-                    vrunitario=item.vrunitario,
-                    lote_id=item.lote_id,
-                    qtitcarrinho=1,
-                    dsobsitcar=item.dsobsitem,
-                    nmparticipante=item.nmparticipante,
-                    cpfparticipante=item.cpfparticipante,
-                ))
-        restaurado = True
 
-    checkout.status = "CANCELLED"
-    checkout.pix_expiration_date = datetime.now()
+@router.get("/checkout/point/{checkout_id}")
+async def consultar_point(
+    checkout_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    loja, cliente = _contexto_cashier(payload, db)
+    registro = point.pedidos_point(db, loja.loja_id).filter(
+        CheckoutMercadoPago.checkout_mercadopago_id == checkout_id,
+        CheckoutMercadoPago.cliente_id == cliente.cliente_id,
+        CaixaPagamentoPoint.usuario_id == int(payload["sub"]),
+    ).first()
+    if not registro:
+        raise HTTPException(404, "Cobrança Point não encontrada.")
+    checkout, _ = registro
+    if checkout.status not in point.EM_ABERTO:
+        return point.resumo(checkout)
+    token, _ = await point.credencial_point(db, loja.loja_id, checkout.lojamercadopago_id)
+    return await point.consultar(db, checkout, token)
+
+
+def _autorizar_configuracao(db: Session, loja_id: int, payload: dict):
+    validar_mutacao_loja(payload, int(payload.get("organizacao_id") or 0), loja_id)
+    loja = db.query(Loja).filter_by(loja_id=loja_id, organizacao_id=payload["organizacao_id"]).first()
+    if not loja:
+        raise HTTPException(404, "Loja não encontrada na organização.")
+
+
+@router.get("/lojas/{loja_id}/configuracao")
+def configuracao_caixa(loja_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    _autorizar_configuracao(db, loja_id, payload)
+    terminal = db.get(CaixaTerminalPoint, loja_id)
+    return {"terminal_id": terminal.terminal_id if terminal else None, "produtos": _produtos_caixa(db, loja_id)}
+
+
+@router.get("/lojas/{loja_id}/terminais-point")
+async def terminais_point(loja_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    _autorizar_configuracao(db, loja_id, payload)
+    token, _ = await point.credencial_point(db, loja_id)
+    return await mp.listar_terminais(token)
+
+
+@router.put("/lojas/{loja_id}/terminal-point")
+async def configurar_terminal(
+    loja_id: int, dados: CaixaTerminalIn, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    _autorizar_configuracao(db, loja_id, payload)
+    token, conta = await point.credencial_point(db, loja_id)
+    terminal = next((t for t in await mp.listar_terminais(token) if t.get("id") == dados.terminal_id), None)
+    if not terminal or terminal.get("operating_mode") != "PDV" or not terminal.get("store_id") or not terminal.get("pos_id"):
+        raise HTTPException(409, "Escolha uma Point em modo PDV, vinculada ao caixa da conta Mercado Pago da loja.")
+    point.travar_loja(db, loja_id)
+    if point.pedido_pendente(db, loja_id):
+        raise HTTPException(409, "Aguarde o resultado da cobrança antes de trocar a Point.")
+    config = db.get(CaixaTerminalPoint, loja_id)
+    if not config:
+        config = CaixaTerminalPoint(loja_id=loja_id)
+        db.add(config)
+    config.terminal_id = dados.terminal_id
+    config.lojamercadopago_id = conta.lojamercadopago_id
+    config.mp_store_id = str(terminal["store_id"])
+    config.mp_pos_id = str(terminal["pos_id"])
+    try:
+        db.commit()
+    except IntegrityError as erro:
+        db.rollback()
+        raise HTTPException(409, "Este terminal já está vinculado a outra loja.") from erro
+    return {"terminal_id": config.terminal_id}
+
+
+@router.put("/lojas/{loja_id}/estoque/{produto_id}")
+def ajustar_estoque(
+    loja_id: int, produto_id: int, dados: CaixaEstoqueIn,
+    payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    _autorizar_configuracao(db, loja_id, payload)
+    point.travar_loja(db, loja_id)
+    if produto_id not in {item["produto_id"] for item in _produtos_caixa(db, loja_id)}:
+        raise HTTPException(404, "Produto não encontrado no cardápio publicado da loja.")
+    linha = db.get(CaixaEstoque, (loja_id, produto_id))
+    if linha and dados.saldo < linha.reservado:
+        raise HTTPException(409, "O saldo deve cobrir as unidades reservadas em pagamentos pendentes.")
+    if linha:
+        linha.saldo = dados.saldo
+    else:
+        linha = CaixaEstoque(loja_id=loja_id, produto_id=produto_id, saldo=dados.saldo)
+        db.add(linha)
     db.commit()
-    return {"status": "CANCELADO", "carrinho_restaurado": restaurado}
-
-
-@router.post("/checkout/{checkout_id}/simular-pagamento-pix")
-async def simular_pagamento_pix(
-    checkout_id: str,
-    payload: dict = Depends(get_usuario_logado),
-    db: Session = Depends(get_db),
-):
-    loja, cliente = _contexto_caixa(payload, db)
-    if APP_ENV in {"production", "prod"} or ambiente_asaas() != "sandbox" or not ASAAS_SANDBOX_PAYER_API_KEY:
-        raise HTTPException(404, "Simulacao PIX nao disponivel")
-    checkout = db.query(CheckoutAsaas).filter(
-        CheckoutAsaas.checkout_id == checkout_id,
-        CheckoutAsaas.loja_id == loja.loja_id,
-        CheckoutAsaas.cliente_id == cliente.cliente_id,
-        CheckoutAsaas.status == "PENDING",
-    ).first()
-    if not checkout or not checkout.pix_payload:
-        raise HTTPException(404, "PIX pendente nao encontrado")
-    if checkout.pix_expiration_date and checkout.pix_expiration_date <= datetime.now():
-        raise HTTPException(410, "QR Code PIX expirado")
-    resultado = await pagar_qrcode_pix_sandbox_asaas(
-        payload=checkout.pix_payload,
-        valor=float(checkout.valor or 0),
-        api_key_pagador=ASAAS_SANDBOX_PAYER_API_KEY,
-    )
-    return {
-        "id": resultado.get("id"),
-        "status": resultado.get("status"),
-        "mensagem": (
-            "Pagamento Sandbox enviado. Autorize a acao critica na conta "
-            "pagadora, se solicitado."
-        ),
-    }
+    return {"produto_id": produto_id, "saldo": linha.saldo, "reservado": linha.reservado}
 
 
 def _tickets_da_venda(venda: Venda, loja: Loja, db: Session) -> dict:
@@ -435,27 +391,4 @@ def tickets_ultima_venda(
     ).order_by(Venda.venda_id.desc()).first()
     if not venda:
         raise HTTPException(404, "Nenhuma venda paga encontrada para este caixa")
-    return _tickets_da_venda(venda, loja, db)
-
-
-@router.get("/checkout/{checkout_id}/tickets")
-async def tickets(checkout_id: str, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
-    loja, cliente = _contexto_caixa(payload, db)
-    status_checkout = await status_checkout_asaas(checkout_id, db)
-    checkout_db = db.query(CheckoutAsaas).filter(
-        CheckoutAsaas.checkout_id == checkout_id,
-        CheckoutAsaas.loja_id == loja.loja_id,
-        CheckoutAsaas.cliente_id == cliente.cliente_id,
-    ).first()
-    if not checkout_db:
-        raise HTTPException(404, "Checkout não encontrado.")
-    venda = None
-    if checkout_db.venda_id:
-        venda = db.query(Venda).filter(
-            Venda.venda_id == checkout_db.venda_id,
-            Venda.loja_id == loja.loja_id,
-            Venda.cliente_id == cliente.cliente_id,
-        ).first()
-    if not venda or venda.sitvenda != "PAGA":
-        return {"status": status_checkout.get("status", "PENDENTE"), "tickets": []}
     return _tickets_da_venda(venda, loja, db)

@@ -24,6 +24,7 @@ from app.services.reserva_mercado_pago_service import confirmar_pagamento_reserv
 from app.services.cashback_service import cancelar_uso_pendente
 from app.services.compre_ganhe_reserva_service import liberar_reserva
 from app.services import apple_pay_orders
+from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
 from app.routers.pagamentos import _aplicar_order_apple_pay, _notificar_confirmacao_mercado_pago
 
 
@@ -112,6 +113,28 @@ async def receber_webhook_mercado_pago(request: Request):
     db: Session = SessionLocal()
     try:
         if eh_order:
+            dados = corpo.get('data') or {}
+            ref_point = str(dados.get('external_reference') or '')
+            eh_point = dados.get('type') == 'point' or ref_point.startswith(point.PREFIXO_REFERENCIA)
+            checkout_point = None
+            if point.ORDER_ID.fullmatch(payment_id):
+                consulta_point = db.query(CheckoutMercadoPago).filter_by(metodo_solicitado=point.PAGAMENTO)
+                if eh_point and ref_point:
+                    checkout_point = consulta_point.filter_by(external_reference=ref_point).first()
+                else:
+                    checkout_point = consulta_point.filter_by(preference_id=payment_id).first()
+            if checkout_point or eh_point:
+                if not checkout_point:
+                    return {'ok': True, 'ignorado': True}
+                token, conta = await caixa_point.credencial_point(
+                    db, checkout_point.loja_id, checkout_point.lojamercadopago_id,
+                )
+                if user_id and str(conta.mercadopago_user_id) != user_id:
+                    return {'ok': True, 'ignorado': True}
+                resultado = await caixa_point.consultar(
+                    db, checkout_point, token, payment_id, origem='WEBHOOK',
+                )
+                return {'ok': True, 'status': resultado['status']}
             if not apple_pay_orders.id_valido(payment_id):
                 return {'ok': True, 'ignorado': True}
             referencia = str((corpo.get('data') or {}).get('external_reference') or '')

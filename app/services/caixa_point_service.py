@@ -1,0 +1,296 @@
+import os
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.core.config import APP_ENV, MERCADO_PAGO_OAUTH_TEST_TOKEN
+from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint
+from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.loja import Loja
+from app.models.pagvenda import PagVenda
+from app.routers.pagamentos import _recalcular_itens_carrinho
+from app.services import mercado_pago_point as mp
+from app.services.carrinho_service import get_carrinho
+from app.services.mercado_pago_service import obter_token_loja
+from app.services.pagamento_status_service import set_venda_como_paga
+from app.services.venda_service import criar_ou_obter_venda_idempotente
+
+
+EM_ABERTO = ("ENVIANDO", "INCERTO", "PENDENTE", "PAGAR_NO_TERMINAL", "EM_ANALISE")
+ESTADOS_TERMINAIS = {
+    "failed": "RECUSADO", "canceled": "CANCELADO", "expired": "EXPIRADO", "refunded": "REEMBOLSADO",
+}
+
+
+def _agora_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def point_habilitada() -> bool:
+    ativada = os.getenv("MERCADO_PAGO_POINT_ENABLED", "").strip().lower() in {"1", "true"}
+    return bool(ativada and (APP_ENV in {"production", "prod"} or MERCADO_PAGO_OAUTH_TEST_TOKEN))
+
+
+async def credencial_point(db: Session, loja_id: int, conta_id: int | None = None):
+    if APP_ENV not in {"production", "prod"} and not MERCADO_PAGO_OAUTH_TEST_TOKEN:
+        raise HTTPException(409, "Autorize a conta Mercado Pago em modo de teste para usar a Point neste ambiente.")
+    return await obter_token_loja(db, loja_id, conta_id)
+
+
+def travar_loja(db: Session, loja_id: int) -> Loja:
+    return db.query(Loja).filter_by(loja_id=loja_id).with_for_update().one()
+
+
+def pedidos_point(db: Session, loja_id: int):
+    return (
+        db.query(CheckoutMercadoPago, CaixaPagamentoPoint)
+        .join(CaixaPagamentoPoint, CaixaPagamentoPoint.checkout_id == CheckoutMercadoPago.checkout_mercadopago_id)
+        .filter(CheckoutMercadoPago.loja_id == loja_id)
+    )
+
+
+def pedido_pendente(db: Session, loja_id: int, usuario_id: int | None = None):
+    consulta = pedidos_point(db, loja_id).filter(CheckoutMercadoPago.status.in_(EM_ABERTO))
+    if usuario_id is not None:
+        consulta = consulta.filter(CaixaPagamentoPoint.usuario_id == usuario_id)
+    return consulta.order_by(CheckoutMercadoPago.checkout_mercadopago_id.desc()).first()
+
+
+def exigir_caixa_livre(db: Session, loja_id: int, usuario_id: int) -> None:
+    travar_loja(db, loja_id)
+    if pedido_pendente(db, loja_id, usuario_id):
+        raise HTTPException(409, "Aguarde o resultado da cobrança na Point antes de editar o pedido.")
+
+
+def resumo(checkout: CheckoutMercadoPago) -> dict:
+    return {
+        "id": checkout.checkout_mercadopago_id,
+        "status": checkout.status,
+        "valor": checkout.valor,
+        "venda_id": checkout.venda_id,
+    }
+
+
+def _quantidades(itens: list[dict]) -> Counter:
+    quantidades = Counter()
+    for item in itens:
+        quantidades[item["produto_id"]] += item["qtitcarrinho"]
+    return quantidades
+
+
+def _estoque(db: Session, loja_id: int, quantidades: Counter) -> dict:
+    linhas = (
+        db.query(CaixaEstoque)
+        .filter(CaixaEstoque.loja_id == loja_id, CaixaEstoque.produto_id.in_(quantidades.keys()))
+        .order_by(CaixaEstoque.produto_id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    return {linha.produto_id: linha for linha in linhas}
+
+
+def preparar(db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, conta_id: int, valor: Decimal):
+    loja = travar_loja(db, loja_id)
+    pendente = pedido_pendente(db, loja_id)
+    if pendente:
+        checkout, tentativa = pendente
+        if tentativa.usuario_id == usuario_id and checkout.cliente_id == cliente_id:
+            db.commit()
+            return checkout, tentativa, False
+        raise HTTPException(409, "A Point da loja já está atendendo outro pedido.")
+    terminal = db.get(CaixaTerminalPoint, loja_id)
+    if not terminal or terminal.lojamercadopago_id != conta_id:
+        raise HTTPException(409, "Vincule uma Point em modo PDV à conta Mercado Pago da loja.")
+
+    carrinho = get_carrinho(db, cliente_id, loja_id, usuario_id, commit_revisao=False)
+    itens, total = _recalcular_itens_carrinho(db, carrinho["itens"], loja_id, loja.organizacao_id)
+    total = Decimal(str(total)).quantize(Decimal("0.01"))
+    if total != valor or total <= 0:
+        raise HTTPException(409, "O total do pedido mudou. Atualize o carrinho antes de cobrar.")
+    if any(item.get("campanha_id") or item.get("grupoitem_id") or item.get("beneficio_resgate_id") for item in itens):
+        raise HTTPException(409, "Retire os itens com benefícios exclusivos do app do cliente.")
+    quantidades = _quantidades(itens)
+    estoque = _estoque(db, loja_id, quantidades)
+    for produto_id, quantidade in quantidades.items():
+        linha = estoque.get(produto_id)
+        if not linha or linha.saldo - linha.reservado < quantidade:
+            nome = next(item["nmproduto"] for item in itens if item["produto_id"] == produto_id)
+            raise HTTPException(409, f"Estoque insuficiente para {nome}.")
+        linha.reservado += quantidade
+
+    # A Point liquida na conta da loja. O snapshot não atribui comissão ao Clubbar.
+    snapshot = [{
+        **item, "pctaxaitvenda": 0, "vrtaxaitvenda": 0,
+    } for item in itens]
+    referencia = f"{mp.PREFIXO_REFERENCIA}{uuid4().hex}"
+    agora = _agora_utc()
+    checkout = CheckoutMercadoPago(
+        carrinho_id=carrinho["carrinho_id"], loja_id=loja_id, cliente_id=cliente_id,
+        lojamercadopago_id=conta_id, preference_id=referencia, external_reference=referencia,
+        metodo_solicitado=mp.PAGAMENTO, status="ENVIANDO", valor=total,
+        dtcriacao=agora,
+    )
+    db.add(checkout)
+    db.flush()
+    tentativa = CaixaPagamentoPoint(
+        checkout_id=checkout.checkout_mercadopago_id, usuario_id=usuario_id,
+        terminal_id=terminal.terminal_id, itens=snapshot, ultimo_envio=agora,
+    )
+    db.add(tentativa)
+    db.commit()
+    return checkout, tentativa, True
+
+
+def _travar_pedido(db: Session, loja_id: int, checkout_id: int):
+    loja = travar_loja(db, loja_id)
+    checkout, tentativa = pedidos_point(db, loja_id).filter(
+        CheckoutMercadoPago.checkout_mercadopago_id == checkout_id,
+    ).populate_existing().with_for_update().one()
+    return loja, checkout, tentativa
+
+
+def _concluir_estoque(db: Session, checkout, tentativa, *, baixar: bool) -> None:
+    quantidades = _quantidades(tentativa.itens)
+    estoque = _estoque(db, checkout.loja_id, quantidades)
+    for produto_id, quantidade in quantidades.items():
+        linha = estoque.get(produto_id)
+        if not linha or linha.reservado < quantidade or linha.saldo < linha.reservado:
+            raise HTTPException(409, "A reserva de estoque diverge do pedido. É necessária a conciliação.")
+        linha.reservado -= quantidade
+        if baixar:
+            linha.saldo -= quantidade
+
+
+def _validar_order(checkout, tentativa, ordem: dict) -> tuple[str, dict | None]:
+    order_id = str(ordem.get("id") or "")
+    status = ordem.get("status")
+    if (
+        ordem.get("type") != "point" or not mp.ORDER_ID.fullmatch(order_id)
+        or ordem.get("external_reference") != checkout.external_reference
+        or ordem.get("currency", "BRL") != "BRL"
+        or checkout.preference_id not in {checkout.external_reference, order_id}
+        or ((ordem.get("config") or {}).get("point") or {}).get("terminal_id") != tentativa.terminal_id
+        or not status
+    ):
+        raise HTTPException(409, "Identificação da ordem Point divergente do pedido.")
+    if status == "processed":
+        pagamentos = (ordem.get("transactions") or {}).get("payments") or []
+        pagamento = pagamentos[0] if len(pagamentos) == 1 else {}
+        try:
+            validado = (
+                ordem.get("status_detail") == "accredited"
+                and pagamento.get("status") == "processed"
+                and pagamento.get("status_detail") == "accredited"
+                and bool(pagamento.get("id"))
+                and Decimal(str(pagamento.get("paid_amount"))) == checkout.valor
+                and Decimal(str(ordem.get("total_paid_amount", pagamento["paid_amount"]))) == checkout.valor
+            )
+        except InvalidOperation:
+            validado = False
+        if not validado:
+            raise HTTPException(409, "O Mercado Pago não confirmou o valor integral deste pedido.")
+        return order_id, pagamento
+    return order_id, None
+
+
+async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict, *, origem: str) -> dict:
+    loja, atual, tentativa = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
+    order_id, pagamento = _validar_order(atual, tentativa, ordem)
+    if atual.status not in EM_ABERTO:
+        if pagamento and atual.payment_id != pagamento["id"]:
+            raise HTTPException(409, "A ordem aprovada diverge do fechamento. É necessária a conciliação.")
+        return resumo(atual)
+
+    atual.preference_id = order_id
+    novo_status = str(ordem["status"])
+    if pagamento:
+        metodo = pagamento.get("payment_method") or {}
+        tipo = str(metodo.get("type") or "")
+        forma = "PIX" if metodo.get("id") == "pix" else {
+            "credit_card": "CREDITO", "debit_card": "DEBITO", "bank_transfer": "PIX",
+        }.get(tipo, "OUTRO")
+        venda = await criar_ou_obter_venda_idempotente(
+            db, loja_id=loja.loja_id, organizacao_id=loja.organizacao_id,
+            cliente_id=atual.cliente_id, usuario_id=tentativa.usuario_id,
+            carrinho={"carrinho_id": atual.carrinho_id, "itens": tentativa.itens, "total": atual.valor},
+            plataforma="OUTROS", metodo_pagamento=forma, provedor="MERCADO_PAGO",
+        )
+        if venda.get("already_paid"):
+            raise HTTPException(409, "Este carrinho já foi pago. É necessária a conciliação.")
+        pag = db.get(PagVenda, venda["pagvenda_id"])
+        pag.lojamercadopago_id = atual.lojamercadopago_id
+        pag.checkout_id = order_id
+        pag.reference_id = atual.external_reference
+        set_venda_como_paga(db, venda_id=venda["venda_id"], gateway="MERCADO_PAGO", payload=pagamento)
+        _concluir_estoque(db, atual, tentativa, baixar=True)
+        atual.status = "PAGO"
+        atual.venda_id = venda["venda_id"]
+        atual.payment_id = pagamento["id"]
+        atual.dtconfirmacao = _agora_utc()
+        atual.dsorigemconfirmacao = origem
+    elif novo_status in ESTADOS_TERMINAIS and ordem.get("status_detail") != "cancellation_requested":
+        _concluir_estoque(db, atual, tentativa, baixar=False)
+        atual.status = ESTADOS_TERMINAIS[novo_status]
+    else:
+        atual.status = {
+            "at_terminal": "PAGAR_NO_TERMINAL", "action_required": "EM_ANALISE",
+        }.get(novo_status, "PENDENTE")
+    db.commit()
+    return resumo(atual)
+
+
+async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bool) -> dict:
+    agora = _agora_utc()
+    if agora - checkout.dtcriacao >= timedelta(minutes=5):
+        return await consultar(db, checkout, token)
+    if not inicial:
+        _, atual, pedido = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
+        habilitado = atual.status == "INCERTO" or (
+            atual.status == "ENVIANDO" and agora - pedido.ultimo_envio > timedelta(seconds=30)
+        )
+        if habilitado:
+            atual.status = "ENVIANDO"
+            pedido.ultimo_envio = agora
+        db.commit()
+        if not habilitado:
+            return await consultar(db, atual, token)
+    try:
+        ordem = await mp.criar_order(
+            token, referencia=checkout.external_reference, terminal_id=tentativa.terminal_id,
+            valor=checkout.valor,
+        )
+    except mp.OrdemPointRecusada:
+        # Rejeições de reenvio podem ocorrer depois de o primeiro POST chegar à Point.
+        if inicial:
+            _, atual, pedido = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
+            if atual.status == "ENVIANDO" and atual.preference_id == atual.external_reference:
+                _concluir_estoque(db, atual, pedido, baixar=False)
+                atual.status = "RECUSADO"
+            db.commit()
+            return resumo(atual)
+        ordem = None
+    except HTTPException:
+        ordem = None
+    if ordem:
+        return await aplicar_order(db, checkout, ordem, origem="ENVIO")
+    _, atual, _ = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
+    if atual.status == "ENVIANDO":
+        atual.status = "INCERTO"
+    db.commit()
+    return resumo(atual)
+
+
+async def consultar(db: Session, checkout, token: str, order_id: str | None = None, *, origem="CONSULTA") -> dict:
+    if checkout.status not in EM_ABERTO:
+        return resumo(checkout)
+    if not order_id and checkout.preference_id != checkout.external_reference:
+        order_id = checkout.preference_id
+    ordem = await mp.consultar_order(token, order_id) if order_id else await mp.recuperar_order(
+        token, checkout.external_reference, checkout.dtcriacao,
+    )
+    return await aplicar_order(db, checkout, ordem, origem=origem) if ordem else resumo(checkout)
