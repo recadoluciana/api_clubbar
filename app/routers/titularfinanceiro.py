@@ -16,6 +16,7 @@ from app.core.permissoes_loja import validar_gerenciamento_organizacao
 from app.core.security import get_usuario_logado
 from app.database import get_db
 from app.models.loja import Loja
+from app.models.cliente import Cliente
 from app.models.checkout_asaas import CheckoutAsaas
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.itvenda import ItVenda
@@ -898,6 +899,17 @@ async def extrato_mercado_pago(
     pagina = pagamentos_loja[offset:offset + 50]
     vendas = {c.venda_id for _, _, c in pagina if c.venda_id}
     reservas = {c.reserva_ingresso_id for _, _, c in pagina if c.reserva_ingresso_id}
+    clientes = {c.cliente_id for _, _, c in pagina if c.cliente_id}
+    nomes_clientes = {}
+    if clientes:
+        nomes_clientes = {
+            cliente_id: nome.strip()
+            for cliente_id, nome in db.query(Cliente.cliente_id, Cliente.nmcliente).filter(
+                Cliente.cliente_id.in_(clientes),
+                Cliente.cliente_padrao != 'S',
+            ).all()
+            if nome and nome.strip()
+        }
     produtos_por_venda = {}
     vendas_aptas_conciliacao = set()
     if vendas:
@@ -921,6 +933,7 @@ async def extrato_mercado_pago(
         'loja_id': getattr(checkout, 'loja_id', None),
         'tipo_venda': tipo,
         'itens': eventos_por_reserva.get(checkout.reserva_ingresso_id, []) if tipo == 'INGRESSO' else produtos_por_venda.get(checkout.venda_id, []),
+        'nome_cliente_cadastrado': nomes_clientes.get(checkout.cliente_id),
         'nome_cliente': ' '.join(
             str(parte).strip()
             for parte in (

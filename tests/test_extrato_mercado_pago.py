@@ -4,7 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 
+from app.models.cliente import Cliente
 from app.routers.titularfinanceiro import extrato_mercado_pago
 from app.services.extrato_mercado_pago_service import resumir_vendas_pagamentos
 
@@ -39,15 +42,44 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
     async def test_retorna_pagamentos_e_indica_paginacao(self, resolver, token, cliente):
         resolver.return_value = (None, SimpleNamespace(loja_id=2))
         token.return_value = ('segredo', SimpleNamespace(lojamercadopago_id=10, mercadopago_user_id=None))
-        resposta = SimpleNamespace(is_error=False, json=lambda: {'paging': {'total': 2}, 'results': [{'id': 123, 'transaction_amount': 5, 'status': 'approved'}, {'id': 456, 'transaction_amount': 8, 'status': 'approved'}]})
+        resposta = SimpleNamespace(is_error=False, json=lambda: {
+            'paging': {'total': 3},
+            'results': [
+                {'id': 123, 'transaction_amount': 5, 'status': 'approved'},
+                {'id': 345, 'transaction_amount': 4, 'status': 'approved', 'payer': {'first_name': 'Pessoa', 'last_name': 'Pagadora'}},
+                {'id': 456, 'transaction_amount': 8, 'status': 'approved'},
+            ],
+        })
         cliente.return_value.__aenter__.return_value.get = AsyncMock(return_value=resposta)
         db = unittest.mock.MagicMock()
-        db.query.return_value.filter.return_value.all.return_value = [SimpleNamespace(payment_id='123', external_reference='ref', carrinho_id=5, reserva_ingresso_id=None, venda_id=None)]
-        resultado = await extrato_mercado_pago(1, 2, date(2026, 11, 1), date(2026, 11, 7), 0, db, {'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 1})
+        checkouts = [
+            SimpleNamespace(payment_id=str(pagamento), external_reference=None, carrinho_id=5,
+                            reserva_ingresso_id=None, venda_id=None, cliente_id=cliente_id)
+            for pagamento, cliente_id in [(123, 7), (345, 8)]
+        ]
+        consulta_extrato = db.query.return_value
+        consulta_extrato.filter.return_value.all.return_value = checkouts
+        colunas_cliente = SimpleNamespace(**{
+            campo: Cliente.__table__.c[campo]
+            for campo in ('cliente_id', 'nmcliente', 'cliente_padrao')
+        })
+        engine = create_engine('sqlite://')
+        with Session(engine) as sessao, patch('app.routers.titularfinanceiro.Cliente', colunas_cliente):
+            sessao.execute(text('CREATE TABLE cliente (cliente_id INTEGER, nmcliente TEXT, cliente_padrao TEXT)'))
+            sessao.execute(text("INSERT INTO cliente VALUES (7, ' Cliente Cadastrada ', 'N'), (8, 'Consumidor não identificado', 'S')"))
+            db.query.side_effect = lambda *colunas: (
+                sessao.query(*colunas) if colunas[0] is colunas_cliente.cliente_id else consulta_extrato
+            )
+            resultado = await extrato_mercado_pago(1, 2, date(2026, 11, 1), date(2026, 11, 7), 0, db, {'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 1})
+        engine.dispose()
         self.assertEqual(resultado['pagamentos'][0]['id'], '123')
+        self.assertEqual(resultado['pagamentos'][0]['nome_cliente_cadastrado'], 'Cliente Cadastrada')
+        self.assertIsNone(resultado['pagamentos'][0]['nome_cliente'])
+        self.assertIsNone(resultado['pagamentos'][1]['nome_cliente_cadastrado'])
+        self.assertEqual(resultado['pagamentos'][1]['nome_cliente'], 'Pessoa Pagadora')
         self.assertEqual(resultado['conta_extrato']['id'], 10)
         self.assertEqual(resultado['pagamentos'][0]['tipo_venda'], 'PRODUTO')
-        self.assertEqual(len(resultado['pagamentos']), 1)
+        self.assertEqual(len(resultado['pagamentos']), 2)
         self.assertFalse(resultado['possui_mais'])
         self.assertNotIn('segredo', str(resultado))
 
@@ -61,7 +93,7 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         respostas = [SimpleNamespace(is_error=False, json=lambda parte=parte: {'paging': {'total': 51}, 'results': parte}) for parte in (itens[:50], itens[50:])]
         cliente.return_value.__aenter__.return_value.get = AsyncMock(side_effect=respostas)
         db = unittest.mock.MagicMock()
-        db.query.return_value.filter.return_value.all.return_value = [SimpleNamespace(payment_id=str(i), external_reference=None, carrinho_id=5, reserva_ingresso_id=None, venda_id=None) for i in range(1, 52)]
+        db.query.return_value.filter.return_value.all.return_value = [SimpleNamespace(payment_id=str(i), external_reference=None, carrinho_id=5, reserva_ingresso_id=None, venda_id=None, cliente_id=None) for i in range(1, 52)]
         resultado = await extrato_mercado_pago(1, 2, date(2026, 11, 1), date(2026, 11, 7), 50, db, {'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 1})
         self.assertEqual(len(resultado['pagamentos']), 1)
         self.assertEqual(resultado['resumo']['bruto'], 102)
