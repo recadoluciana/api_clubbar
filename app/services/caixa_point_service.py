@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from fastapi import HTTPException
+from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from app.core.config import APP_ENV, MERCADO_PAGO_OAUTH_TEST_TOKEN
@@ -45,6 +46,18 @@ def travar_loja(db: Session, loja_id: int) -> Loja:
     return db.query(Loja).filter_by(loja_id=loja_id).with_for_update().one()
 
 
+def estrutura_disponivel(db: Session) -> bool:
+    esquema = inspect(db.connection())
+    return all(esquema.has_table(modelo.__tablename__) for modelo in (
+        CaixaTerminalPoint, CaixaEstoque, CaixaPagamentoPoint,
+    ))
+
+
+def exigir_estrutura(db: Session) -> None:
+    if not estrutura_disponivel(db):
+        raise HTTPException(409, "O estoque e a Point da Frente de Caixa ainda precisam ser configurados neste ambiente.")
+
+
 def pedidos_point(db: Session, loja_id: int):
     return (
         db.query(CheckoutMercadoPago, CaixaPagamentoPoint)
@@ -62,7 +75,7 @@ def pedido_pendente(db: Session, loja_id: int, usuario_id: int | None = None):
 
 def exigir_caixa_livre(db: Session, loja_id: int, usuario_id: int) -> None:
     travar_loja(db, loja_id)
-    if pedido_pendente(db, loja_id, usuario_id):
+    if inspect(db.connection()).has_table(CaixaPagamentoPoint.__tablename__) and pedido_pendente(db, loja_id, usuario_id):
         raise HTTPException(409, "Aguarde o resultado da cobrança na Point antes de editar o pedido.")
 
 
