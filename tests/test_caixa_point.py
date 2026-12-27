@@ -1,20 +1,26 @@
 import json
+from base64 import b64decode
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import BigInteger, create_engine
+from PIL import Image
+from sqlalchemy import BigInteger, create_engine, inspect
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 import main  # Registra os modelos usados na API.
 from app.database import Base
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
-from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico
+from app.models.caixa_point import (
+    CaixaEstoque, CaixaImpressaoPoint, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico,
+)
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.itcarrinho import ItCarrinho
@@ -25,7 +31,9 @@ from app.models.pagvenda import PagVenda
 from app.models.venda import Venda
 from app.routers import caixa, mercado_pago_webhook as webhook
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
+from app.services import caixa_impressao_point as impressao
 from app.services.extrato_mercado_pago_point import caixas_point_da_conta, pagamentos_presenciais_sem_checkout
+from app.services.ingresso_qrcode_service import dados_qr_produto, gerar_qr_png
 
 
 @compiles(BigInteger, "sqlite")
@@ -128,6 +136,139 @@ def _ordem(status):
     }
 
 
+def test_fila_de_impressao_e_criada_no_startup_da_api(monkeypatch, request):
+    engine = create_engine("sqlite://")
+    request.addfinalizer(engine.dispose)
+    CaixaPagamentoPoint.__table__.create(engine)
+    thread = Mock()
+    monkeypatch.setattr(impressao, "engine", engine)
+    monkeypatch.setattr(impressao, "_thread", None)
+    monkeypatch.setattr(impressao, "threading", SimpleNamespace(Thread=Mock(return_value=thread)))
+    impressao.iniciar()
+    assert inspect(engine).has_table(CaixaImpressaoPoint.__tablename__)
+    thread.start.assert_called_once_with()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("loja_id, status_final, trocar_vinculo", [
+    (10, "processed", False),
+    (20, "processed", False),
+    (20, "failed", False),
+    (20, "processed", True),
+])
+async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_final, trocar_vinculo):
+    engine = create_engine("sqlite://")
+    request.addfinalizer(engine.dispose)
+    modelos = (
+        Loja, Carrinho, ItCarrinho, CheckoutMercadoPago, CaixaEstoque, CaixaPagamentoPoint,
+        CaixaTerminalPoint, Venda, PagVenda, ItVenda, BeneficioProdutoCampanha,
+        BeneficioProdutoResgate, CaixaImpressaoPoint,
+    )
+    Base.metadata.create_all(engine, tables=[modelo.__table__ for modelo in modelos])
+    terminal_id = f"NEWLAND_N950__TEST{loja_id}"
+    outra_loja_id = 20 if loja_id == 10 else 10
+    requisicoes = []
+    cliente_real = httpx.AsyncClient
+
+    def responder(requisicao):
+        assert requisicao.method == "POST"
+        assert requisicao.url.path == "/terminals/v1/actions"
+        requisicoes.append(requisicao)
+        if len(requisicoes) == 1:
+            raise httpx.ReadTimeout("Resposta simulada perdida", request=requisicao)
+        return httpx.Response(201, json={"id": f"ACAO-{len(requisicoes)}", "status": "created"})
+
+    monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
+        **kw, transport=httpx.MockTransport(responder),
+    ))
+    monkeypatch.setattr(impressao, "SessionLocal", nullcontext)
+    credencial = AsyncMock(return_value=("token-teste", None))
+    monkeypatch.setattr(impressao, "obter_token_loja", credencial)
+
+    with Session(engine) as db:
+        checkout = CheckoutMercadoPago(
+            checkout_mercadopago_id=1, loja_id=loja_id, carrinho_id=5, cliente_id=4, lojamercadopago_id=2,
+            external_reference="CBPOINTfixture", preference_id="CBPOINTfixture", metodo_solicitado=point.PAGAMENTO,
+            status="ENVIANDO", valor=Decimal("50.00"),
+        )
+        terminal = CaixaTerminalPoint(loja_id=loja_id, lojamercadopago_id=2, terminal_id=terminal_id,
+                                      mp_store_id="50", mp_pos_id="51")
+        db.add_all([
+            checkout, terminal,
+            Loja(loja_id=10, organizacao_id=3, nmloja="Oh! Madalena", cpfcnpjloja="123"),
+            Loja(loja_id=20, organizacao_id=3, nmloja="Outra loja", cpfcnpjloja="456"),
+            CaixaTerminalPoint(loja_id=outra_loja_id, lojamercadopago_id=2,
+                               terminal_id=f"NEWLAND_N950__TEST{outra_loja_id}", mp_store_id="60", mp_pos_id="61"),
+            Carrinho(carrinho_id=5, organizacao_id=3, loja_id=loja_id, cliente_id=4),
+            CaixaPagamentoPoint(checkout_id=1, usuario_id=7, terminal_id=terminal_id,
+                                ultimo_envio=caixa_point._agora_utc(), itens=[
+                                    {"produto_id": 9, "qtitcarrinho": 2, "vrunitario": 15, "nmproduto": "Heineken lata"},
+                                    {"produto_id": 10, "qtitcarrinho": 1, "vrunitario": 20, "nmproduto": "Michelob long neck"},
+                                ]),
+            CaixaEstoque(loja_id=loja_id, produto_id=9, saldo=10, reservado=2),
+            CaixaEstoque(loja_id=loja_id, produto_id=10, saldo=10, reservado=1),
+        ])
+        db.commit()
+
+        ordem_pendente = _ordem("at_terminal")
+        ordem_pendente["config"]["point"]["terminal_id"] = terminal_id
+        await caixa_point.aplicar_order(db, checkout, ordem_pendente, origem="ENVIO")
+        assert db.query(CaixaImpressaoPoint).count() == 0
+        ordem = _ordem(status_final)
+        ordem["config"]["point"]["terminal_id"] = terminal_id
+        ordem["transactions"]["payments"][0]["paid_amount"] = "50.00"
+        for origem in ("WEBHOOK", "CONSULTA"):
+            resultado = await caixa_point.aplicar_order(db, checkout, ordem, origem=origem)
+        esperado = status_final == "processed"
+        tarefas = db.query(CaixaImpressaoPoint).order_by(CaixaImpressaoPoint.itvenda_id).all()
+        assert len(tarefas) == (3 if esperado else 0)
+        assert not requisicoes
+        if not esperado:
+            return
+        assert resultado["status"] == "PAGO"
+        assert [t.nome_produto for t in tarefas] == ["Heineken lata", "Heineken lata", "Michelob long neck"]
+        assert len({db.get(ItVenda, t.itvenda_id).qrtokenitvenda for t in tarefas}) == 3
+        agora = checkout.dtconfirmacao
+        if trocar_vinculo:
+            terminal.terminal_id = "OUTRA_POINT"
+            db.commit()
+        while await impressao._processar_uma(db, agora):
+            db.commit()
+        if trocar_vinculo:
+            assert not requisicoes
+            credencial.assert_not_awaited()
+            assert all(t.tentar_em is None and t.acao_id is None for t in tarefas)
+            return
+        assert len(requisicoes) == 3
+        assert sorted(t.tentativas for t in tarefas) == [0, 0, 1]
+        agora += timedelta(seconds=16)
+        assert await impressao._processar_uma(db, agora)
+        db.commit()
+        assert not await impressao._processar_uma(db, agora)
+        assert len(requisicoes) == 4
+        assert [chamada.args[1:] for chamada in credencial.await_args_list] == [(loja_id, 2)] * 4
+        assert requisicoes[0].content == requisicoes[-1].content
+        assert requisicoes[0].headers["x-idempotency-key"] == requisicoes[-1].headers["x-idempotency-key"]
+
+        for tarefa, requisicao in zip(tarefas, requisicoes[:3]):
+            body = json.loads(requisicao.content)
+            assert body["type"] == "print"
+            assert body["config"]["point"] == {"terminal_id": terminal_id, "subtype": "image"}
+            assert body["external_reference"] == requisicao.headers["x-idempotency-key"]
+            token = db.get(ItVenda, tarefa.itvenda_id).qrtokenitvenda
+            with (
+                Image.open(BytesIO(gerar_qr_png(dados_qr_produto(token)))) as qr,
+                Image.open(BytesIO(b64decode(body["content"]))) as papel,
+            ):
+                assert papel.width == 384
+                assert papel.crop((0, 0, papel.width, 75)).getextrema() == (0, 255)
+                x = (papel.width - qr.width) // 2
+                y = papel.height - qr.height - 32
+                assert papel.crop((x, y, x + qr.width, y + qr.height)).tobytes() == qr.convert("1").tobytes()
+        assert len({r.headers["x-idempotency-key"] for r in requisicoes}) == 3
+        assert all(t.acao_id and t.tentar_em is None for t in tarefas)
+
+
 def test_cashier_carrega_catalogo_sem_migracao_da_point(monkeypatch):
     loja = SimpleNamespace(
         loja_id=1, organizacao_id=3, nmloja="Loja de teste", vrtaxaprod=0, vrtaxaing=0,
@@ -202,6 +343,7 @@ def caixa_local(monkeypatch):
         )
         loja = SimpleNamespace(loja_id=1, organizacao_id=3)
         monkeypatch.setattr(caixa_point, "_travar_pedido", lambda *_: (loja, checkout, tentativa))
+        monkeypatch.setattr(impressao, "enfileirar_fichas", Mock())
         yield db, checkout, tentativa
     engine.dispose()
 
@@ -302,7 +444,7 @@ async def test_envio_e_reenvio_identificam_os_produtos_na_point(monkeypatch, ref
 async def test_webhook_pix_da_point_grava_venda_com_itens_uma_vez(monkeypatch):
     engine = create_engine("sqlite://")
     modelos = (Loja, LojaMercadoPago, Carrinho, ItCarrinho, CheckoutMercadoPago, CaixaEstoque, CaixaPagamentoPoint,
-               Venda, PagVenda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate)
+               Venda, PagVenda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate, CaixaImpressaoPoint)
     Base.metadata.create_all(engine, tables=[modelo.__table__ for modelo in modelos])
     referencia = "CBPOINT-PIX-fixture"
     itens = [
@@ -371,6 +513,7 @@ async def test_webhook_pix_da_point_grava_venda_com_itens_uma_vez(monkeypatch):
         assert (checkout.venda_id, checkout.payment_id) == (venda.venda_id, "123456789")
         assert db.get(Carrinho, 5).sitcarrinho == "FECHADO"
         assert [(e.saldo, e.reservado) for e in db.query(CaixaEstoque)] == [(199, 0), (199, 0)]
+        assert db.query(CaixaImpressaoPoint).count() == 2
     engine.dispose()
 
 

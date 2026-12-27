@@ -78,6 +78,23 @@ async def consultar_order(token: str, order_id: str) -> dict:
     return await _requisicao(token, "GET", f"/v1/orders/{order_id}")
 
 
+async def enviar_impressao(token: str, *, terminal_id: str, referencia: str, imagem_base64: str) -> str:
+    dados = await _requisicao(
+        token, "POST", "/terminals/v1/actions",
+        headers={"X-Idempotency-Key": referencia},
+        json={
+            "type": "print",
+            "external_reference": referencia,
+            "config": {"point": {"terminal_id": terminal_id, "subtype": "image"}},
+            "content": imagem_base64,
+        },
+    )
+    acao_id = dados.get("id")
+    if not isinstance(acao_id, str) or not acao_id or len(acao_id) > 120:
+        raise HTTPException(503, "O Mercado Pago não confirmou a solicitação de impressão.")
+    return acao_id
+
+
 async def recuperar_order(token: str, referencia: str, criada_em: datetime) -> dict | None:
     inicio = criada_em.replace(tzinfo=timezone.utc) - timedelta(minutes=10)
     agora = datetime.now(timezone.utc)
