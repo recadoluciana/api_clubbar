@@ -63,6 +63,12 @@ def detalhes_financeiros_pagamento(pagamento: dict) -> dict:
     }
 
 
+def valores_liquido_e_estorno(pagamento: dict) -> tuple[float | None, float | None]:
+    detalhes = pagamento.get('transaction_details')
+    detalhes = detalhes if isinstance(detalhes, dict) else {}
+    return _valor(detalhes.get('net_received_amount')), _valor(pagamento.get('transaction_amount_refunded'))
+
+
 def resumir_vendas_pagamentos(pagamentos) -> dict:
     """Totais dos pagamentos aprovados identificados para a loja e conta."""
     bruto = Decimal('0')
@@ -74,10 +80,7 @@ def resumir_vendas_pagamentos(pagamentos) -> dict:
         if str(pagamento.get('status') or '').lower() != 'approved':
             continue
         valor = _valor(pagamento.get('transaction_amount'))
-        detalhes = pagamento.get('transaction_details')
-        detalhes = detalhes if isinstance(detalhes, dict) else {}
-        valor_liquido = _valor(detalhes.get('net_received_amount'))
-        reembolso = _valor(pagamento.get('transaction_amount_refunded'))
+        valor_liquido, reembolso = valores_liquido_e_estorno(pagamento)
         if valor is None:
             bruto_disponivel = False
         else:
