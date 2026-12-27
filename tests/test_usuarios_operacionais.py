@@ -2,42 +2,30 @@ import unittest
 
 from app.services.usuarios_operacionais import (
     PERFIS_CONVERSAO,
-    dominio_disponivel,
+    gerar_identificacao_operacional,
     iniciais_loja,
 )
 
 
 class UsuariosOperacionaisTest(unittest.TestCase):
+    def test_conversao_cria_um_bartender_e_um_server_por_loja(self):
+        self.assertEqual(
+            [(cargo, nome) for cargo, nome in PERFIS_CONVERSAO if cargo in {"BARMAN", "WAITER"}],
+            [("BARMAN", "Bartender 1"), ("WAITER", "Server 1")],
+        )
+
     def test_iniciais_sem_acentos_e_preposicoes(self):
         self.assertEqual(iniciais_loja("Motor Rock"), "mr")
         self.assertEqual(iniciais_loja("Forró do X"), "fx")
 
-    def test_colisao_usa_identificador_da_loja(self):
-        self.assertEqual(dominio_disponivel("Motor Rock", 7, lambda email: email == "b1@mr.com"), "mr7.com")
-        self.assertEqual(dominio_disponivel("Motor Rock", 7, lambda email: False), "mr.com")
-
-    def test_caixa_reutiliza_o_dominio_operacional_da_loja(self):
-        dominio = dominio_disponivel("Oh! Madalena", 10, lambda email: False)
-        emails = {cargo: f"{prefixo}@{dominio}" for prefixo, cargo, _ in PERFIS_CONVERSAO}
-        self.assertEqual(emails["CASHIER"], "caixa1@om.com")
+    def test_identificacao_usa_cargo_iniciais_e_usuario_id(self):
         self.assertEqual(
-            dominio_disponivel("Oh! Madalena", 10, lambda email: email == "caixa1@om.com"),
-            "om10.com",
-        )
-
-    def test_conversao_tem_um_bartender_e_um_server_com_logins_distintos(self):
-        perfis_atendimento = [
-            (prefixo, cargo, nome)
-            for prefixo, cargo, nome in PERFIS_CONVERSAO
-            if cargo in {"BARMAN", "WAITER"}
-        ]
-        self.assertEqual(
-            [("b1", "BARMAN", "Bartender 1"), ("s1", "WAITER", "Server 1")],
-            perfis_atendimento,
+            gerar_identificacao_operacional("CASHIER", "Oh! Madalena", 123),
+            "cashier-om-123",
         )
         self.assertEqual(
-            dominio_disponivel("Motor Rock", 7, lambda email: email == "s1@mr.com"),
-            "mr7.com",
+            gerar_identificacao_operacional("BARMAN", "Outro Madalena", 124),
+            "barman-om-124",
         )
 
 

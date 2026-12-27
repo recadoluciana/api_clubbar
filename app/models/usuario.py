@@ -32,10 +32,11 @@ class Usuario(Base):
 
     emailuser = Column(
         String(200),
-        nullable=False,
+        nullable=True,
         unique=True,
         index=True,
     )
+    identificacao = Column(String(64), nullable=True, unique=True)
 
     senhahashuser = Column(String(255), nullable=False)
 

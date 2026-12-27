@@ -47,6 +47,7 @@ class ControleUsuariosAdminTest(unittest.TestCase):
             usuario_id=27,
             nmusuario="Usuária de teste",
             emailuser="teste@clubbar.com.br",
+            identificacao=None,
             senhahashuser="hash-antigo",
         )
         banco = _BancoFake(usuario)

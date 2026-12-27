@@ -855,7 +855,8 @@ CREATE TABLE usuario (
   organizacao_id  BIGINT NOT NULL,
   loja_id         BIGINT NULL,
   nmusuario       VARCHAR(200) NOT NULL,
-  emailuser       VARCHAR(200) NOT NULL,
+  emailuser       VARCHAR(200) NULL,
+  identificacao  VARCHAR(64) NULL,
   senhahashuser   VARCHAR(255) NOT NULL,
   dscargo         ENUM(
     'SUPERADMIN',
@@ -883,6 +884,7 @@ CREATE TABLE usuario (
     ON DELETE RESTRICT ON UPDATE RESTRICT,
 
   UNIQUE KEY uk_usuario_email (emailuser),
+  UNIQUE KEY uk_usuario_identificacao (identificacao),
   INDEX idx_usuario_loja (loja_id)
 ) ENGINE=InnoDB DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
