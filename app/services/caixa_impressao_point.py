@@ -31,6 +31,8 @@ from app.utils.datetime_utils import FUSO_BRASIL
 logger = logging.getLogger(__name__)
 _parar = threading.Event()
 _thread: threading.Thread | None = None
+INTERVALO_CONSULTA = timedelta(seconds=8)
+INTERVALO_FILA_OCUPADA = timedelta(seconds=15)
 
 
 @lru_cache(maxsize=1)
@@ -129,17 +131,56 @@ async def _processar_uma(db: Session, agora: datetime) -> bool:
         logger.warning("Ficha %s não enviada porque o vínculo da Point mudou", tarefa.itvenda_id)
         return True
 
+    if not tarefa.acao_id:
+        consulta_pendente = (
+            db.query(CaixaImpressaoPoint.tentar_em)
+            .join(CaixaPagamentoPoint, CaixaPagamentoPoint.checkout_id == CaixaImpressaoPoint.checkout_id)
+            .filter(
+                CaixaPagamentoPoint.terminal_id == terminal.terminal_id,
+                CaixaImpressaoPoint.acao_id.is_not(None),
+                CaixaImpressaoPoint.tentar_em.is_not(None),
+            )
+            .order_by(CaixaImpressaoPoint.tentar_em)
+            .limit(1)
+            .scalar()
+        )
+        if consulta_pendente is not None:
+            tarefa.tentar_em = max(agora + INTERVALO_CONSULTA, consulta_pendente)
+            return True
+
     try:
         # A renovação OAuth pode fazer commit. Usa outra sessão para preservar
         # os bloqueios da ficha e do vínculo até o retorno do Mercado Pago.
         with SessionLocal() as credenciais:
             token, _ = await obter_token_loja(credenciais, loja_id, checkout.lojamercadopago_id)
-        referencia = str(uuid5(NAMESPACE_URL, f"{checkout.external_reference}/fichas/{tarefa.itvenda_id}"))
+        referencia_base = f"{checkout.external_reference}/fichas/{tarefa.itvenda_id}"
+        if tarefa.acao_id:
+            status = await mp.consultar_impressao(
+                token, acao_id=tarefa.acao_id, terminal_id=terminal.terminal_id,
+            )
+            if status in {"processed", "failed", "canceled"}:
+                tarefa.tentar_em = None
+                if status != "processed":
+                    logger.warning("Impressão da ficha %s encerrada com status %s", tarefa.itvenda_id, status)
+                return True
+            if status != "expired":
+                tarefa.tentar_em = agora + INTERVALO_CONSULTA
+                return True
+            # A ação anterior expirou. A próxima chave permanece estável
+            # mesmo se o retorno desse novo envio se perder.
+            referencia_base += f"/{tarefa.acao_id}"
+        referencia = str(uuid5(NAMESPACE_URL, referencia_base))
         imagem = gerar_ficha_png(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
         tarefa.acao_id = await mp.enviar_impressao(
             token, terminal_id=terminal.terminal_id, referencia=referencia,
             imagem_base64=b64encode(imagem).decode("ascii"),
         )
+        tarefa.tentativas = 0
+        tarefa.tentar_em = agora + INTERVALO_CONSULTA
+        return True
+    except mp.FilaPointOcupada:
+        tarefa.tentar_em = agora + INTERVALO_FILA_OCUPADA
+        return True
     except mp.OrdemPointRecusada:
         logger.warning("Mercado Pago recusou a impressão da ficha %s", tarefa.itvenda_id)
     except (HTTPException, OSError, ValueError):
