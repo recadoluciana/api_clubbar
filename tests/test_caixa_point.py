@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 import main  # Registra os modelos usados na API.
 from app.database import Base
 from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
-from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint
+from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.itcarrinho import ItCarrinho
@@ -25,6 +25,7 @@ from app.models.pagvenda import PagVenda
 from app.models.venda import Venda
 from app.routers import caixa, mercado_pago_webhook as webhook
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
+from app.services.extrato_mercado_pago_point import caixas_point_da_conta, pagamentos_presenciais_sem_checkout
 
 
 @compiles(BigInteger, "sqlite")
@@ -35,6 +36,78 @@ def _bigint_sqlite(_tipo, _compiler, **_kwargs):
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_terminal_desassocia_e_preserva_o_historico_ao_mudar_de_loja(monkeypatch):
+    engine = create_engine("sqlite://")
+    modelos = (Loja, LojaMercadoPago, CheckoutMercadoPago, CaixaPagamentoPoint, CaixaEstoque,
+               CaixaTerminalPoint, CaixaTerminalPointHistorico)
+    Base.metadata.create_all(engine, tables=[modelo.__table__ for modelo in modelos])
+    usuario = {"role": "usuario", "dscargo": "ADMIN", "organizacao_id": 1}
+    terminal = {"id": "POINT_TESTE", "operating_mode": "PDV", "store_id": "50", "pos_id": "51"}
+    encerramento = datetime(2026, 12, 27, 11, 0)
+    with Session(engine) as db:
+        conta = LojaMercadoPago(lojamercadopago_id=3, organizacao_id=1, mercadopago_user_id="777",
+                              ambiente="production", statusintegracao="ATIVA")
+        checkout = CheckoutMercadoPago(
+            checkout_mercadopago_id=11, loja_id=10, cliente_id=1, lojamercadopago_id=3,
+            preference_id="point-11", external_reference="point-11", status="PENDENTE", valor=35,
+        )
+        db.add_all([
+            conta, checkout,
+            Loja(loja_id=10, organizacao_id=1, nmloja="Loja A", cpfcnpjloja="a"),
+            Loja(loja_id=12, organizacao_id=1, nmloja="Loja B", cpfcnpjloja="b"),
+            CaixaTerminalPoint(loja_id=10, lojamercadopago_id=3, terminal_id=terminal["id"],
+                               mp_store_id="50", mp_pos_id="51"),
+            CaixaPagamentoPoint(checkout_id=11, usuario_id=5, terminal_id=terminal["id"],
+                                itens=[], ultimo_envio=encerramento),
+            CaixaEstoque(loja_id=10, produto_id=5, saldo=7, reservado=0),
+        ])
+        db.commit()
+        credencial = AsyncMock(return_value=("token-ficticio", conta))
+        monkeypatch.setattr(caixa_point, "credencial_point", credencial)
+        monkeypatch.setattr(point, "listar_terminais", AsyncMock(return_value=[terminal]))
+        monkeypatch.setattr(caixa_point, "_agora_utc", lambda: encerramento)
+        assert caixa.obter_terminal(10, usuario, db) == {"terminal_id": terminal["id"]}
+        with pytest.raises(HTTPException, match="resultado da cobrança"):
+            caixa.desassociar_terminal(10, terminal["id"], usuario, db)
+        db.rollback()
+        checkout.status = "PAGO"
+        db.commit()
+        with pytest.raises(HTTPException, match="terminal da loja mudou"):
+            caixa.desassociar_terminal(10, "OUTRO_TERMINAL", usuario, db)
+        db.rollback()
+        with pytest.raises(HTTPException) as erro:
+            caixa.desassociar_terminal(10, terminal["id"], dict(usuario, loja_id=12), db)
+        assert erro.value.status_code == 403
+
+        for _ in range(2):
+            assert caixa.desassociar_terminal(10, terminal["id"], usuario, db) == {"terminal_id": None}
+        db.rollback()
+        assert caixa.obter_terminal(10, usuario, db) == {"terminal_id": None}
+        assert db.get(CaixaEstoque, (10, 5)).saldo == 7
+        assert db.get(CheckoutMercadoPago, 11).status == "PAGO"
+        credencial.assert_not_awaited()
+        anterior = db.query(CaixaTerminalPointHistorico).one()
+        assert (anterior.loja_id, anterior.dtinicio, anterior.dtfim) == (10, None, encerramento)
+
+        monkeypatch.setattr(caixa_point, "_agora_utc", lambda: encerramento + timedelta(hours=1))
+        novo = caixa.CaixaTerminalIn(terminal_id=terminal["id"])
+        for _ in range(2):
+            assert await caixa.configurar_terminal(12, novo, usuario, db) == {"terminal_id": terminal["id"]}
+        assert db.query(CaixaTerminalPointHistorico).count() == 2
+        vinculos = caixas_point_da_conta(db, conta)
+        pagamentos = [
+            {"id": numero, "collector_id": 777, "store_id": "50", "pos_id": "51",
+             "date_created": data, "status": "approved", "point_of_interaction": {"type": "INSTORE"}}
+            for numero, data in enumerate([
+                "2026-12-27T10:59:00Z", "2026-12-27T11:30:00Z", "2026-12-27T12:01:00Z",
+            ], start=1)
+        ]
+        linhas = pagamentos_presenciais_sem_checkout(db, pagamentos, conta, vinculos, {10, 12})
+        assert [(linha.pagamento["id"], linha.loja_id) for linha in linhas] == [(1, 10), (3, 12)]
+    engine.dispose()
 
 
 def _ordem(status):

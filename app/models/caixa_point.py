@@ -1,4 +1,5 @@
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Index, Integer, JSON, String
+from sqlalchemy.dialects.mysql import DATETIME
 
 from app.database import Base
 
@@ -11,6 +12,24 @@ class CaixaTerminalPoint(Base):
     terminal_id = Column(String(120), unique=True, nullable=False)
     mp_store_id = Column(String(40), nullable=False)
     mp_pos_id = Column(String(40), nullable=False)
+
+
+class CaixaTerminalPointHistorico(Base):
+    __tablename__ = "caixa_terminal_point_historico"
+    __table_args__ = (
+        Index("ix_point_historico_loja_fim", "loja_id", "dtfim"),
+        Index("ix_point_historico_conta_fim", "lojamercadopago_id", "dtfim"),
+        {"mysql_engine": "InnoDB"},
+    )
+
+    historico_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    loja_id = Column(BigInteger, ForeignKey("loja.loja_id"), nullable=False)
+    lojamercadopago_id = Column(BigInteger, ForeignKey("lojamercadopago.lojamercadopago_id"), nullable=False)
+    terminal_id = Column(String(120), nullable=False)
+    mp_store_id = Column(String(40), nullable=False)
+    mp_pos_id = Column(String(40), nullable=False)
+    dtinicio = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
+    dtfim = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
 
 
 class CaixaEstoque(Base):
