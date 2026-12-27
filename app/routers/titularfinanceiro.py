@@ -9,8 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import or_, exists
 from sqlalchemy.orm import Session
 
-from app.core.config import APP_ENV, ASAAS_API_KEY, MERCADO_PAGO_API_BASE_URL
-from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
+from app.core.config import APP_ENV, ASAAS_API_KEY
 from app.core.credential_crypto import criptografar_credencial, descriptografar_credencial
 from app.core.permissoes_loja import validar_gerenciamento_organizacao
 from app.core.security import get_usuario_logado
@@ -27,13 +26,10 @@ from app.models.contratolead import LeadEstabelecimentoContrato
 from app.services.publicacao_pendente_service import publicar_conteudos_aguardando_asaas
 from app.services.titular_financeiro_service import sincronizar_integracao_asaas_da_loja, ambiente_asaas
 from app.services.mercado_pago_service import obter_token_loja, buscar_pagamento_por_id, cancelar_pagamento_por_id
-from app.services.extrato_mercado_pago_point import (
-    CLIENTE_BALCAO, LinhaExtrato, caixas_point_da_conta,
-    completar_dados_financeiros_point, pagamentos_presenciais_sem_checkout, vendas_point_confirmadas,
-)
+from app.services.extrato_mercado_pago_consulta import buscar_linhas_extrato
+from app.services.extrato_mercado_pago_point import CLIENTE_BALCAO, LinhaExtrato, caixas_point_da_conta
 from app.services.extrato_mercado_pago_service import detalhes_financeiros_pagamento, comparar_repasse_ingresso, resumir_vendas_pagamentos
 from app.services.mercado_pago_oauth_service import obter_dados_titular
-from app.services.mercado_pago_point import ORDER_ID, PAGAMENTO
 from app.models.titularfinanceiro import TitularFinanceiro
 from app.models.lojamercadopago import LojaMercadoPago
 from app.utils.documento import normalizar_cpf_cnpj
@@ -863,82 +859,10 @@ async def extrato_mercado_pago(
     lojas_permitidas = {loja.loja_id}
     if caixas and titularfinanceiro_id is not None and loja_escopo is None:
         lojas_permitidas = {loja_id for loja_id, in _lojas_do_titular_extrato(db, organizacao_id, titularfinanceiro_id).all()}
-    pagamentos_loja = []
-    ids_exibidos = set()
-    checkouts_exibidos = set()
-    try:
-        cursor = 0
-        async with httpx.AsyncClient(timeout=25) as cliente:
-          while True:
-            resposta = await cliente.get(
-                f'{MERCADO_PAGO_API_BASE_URL}/v1/payments/search',
-                headers={'Authorization': f'Bearer {token}'},
-                params={'sort': 'date_created', 'criteria': 'desc', 'range': 'date_created',
-                        'begin_date': f'{inicio.isoformat()}T00:00:00.000-03:00',
-                        'end_date': f'{fim.isoformat()}T23:59:59.999-03:00',
-                        'limit': 50, 'offset': cursor},
-            )
-            if resposta.is_error:
-                registrar_erro_mercado_pago('extrato_mercado_pago', resposta)
-                raise HTTPException(502, 'Não foi possível consultar os pagamentos no Mercado Pago.')
-            dados = resposta.json()
-            itens = [item for item in dados.get('results', []) if isinstance(item, dict)]
-            ids = [str(item.get('id')) for item in itens if item.get('id')]
-            refs = [str(item.get('external_reference')) for item in itens if item.get('external_reference')]
-            ordens = [str((item.get('order') or {}).get('id') or '') for item in itens if isinstance(item.get('order'), dict)]
-            ordens_point = [ordem for ordem in ordens if ORDER_ID.fullmatch(ordem)]
-            if ids or refs or ordens_point:
-                condicoes = []
-                if ids:
-                    condicoes.append(CheckoutMercadoPago.payment_id.in_(ids))
-                if refs:
-                    condicoes.append(CheckoutMercadoPago.external_reference.in_(refs))
-                if ordens_point:
-                    condicoes.append(CheckoutMercadoPago.preference_id.in_(ordens_point))
-                checkouts = db.query(CheckoutMercadoPago).filter(
-                    filtro_lojas, CheckoutMercadoPago.lojamercadopago_id == conta.lojamercadopago_id, or_(*condicoes),
-                ).all()
-                por_id = {str(c.payment_id): c for c in checkouts if c.payment_id}
-                por_ref = {str(c.external_reference): c for c in checkouts if c.external_reference}
-                por_ordem = {c.preference_id: c for c in checkouts if getattr(c, 'preference_id', None) in ordens_point}
-                nao_vinculados = []
-                for item in itens:
-                    pagamento_id = str(item.get('id') or '')
-                    if pagamento_id in ids_exibidos:
-                        continue
-                    ordem = item.get('order') if isinstance(item.get('order'), dict) else {}
-                    checkout = (por_id.get(pagamento_id) or por_ref.get(str(item.get('external_reference') or ''))
-                                or por_ordem.get(str(ordem.get('id') or '')))
-                    if checkout:
-                        tipo = 'INGRESSO' if checkout.reserva_ingresso_id and not checkout.carrinho_id else 'PRODUTO' if checkout.carrinho_id and not checkout.reserva_ingresso_id else None
-                        pagamentos_loja.append(LinhaExtrato(
-                            item, getattr(checkout, 'loja_id', None), tipo, checkout,
-                            presencial=getattr(checkout, 'metodo_solicitado', None) == PAGAMENTO,
-                        ))
-                        if pagamento_id:
-                            ids_exibidos.add(pagamento_id)
-                        checkouts_exibidos.add(getattr(checkout, 'checkout_mercadopago_id', None))
-                    elif caixas:
-                        nao_vinculados.append(item)
-                for linha in pagamentos_presenciais_sem_checkout(db, nao_vinculados, conta, caixas, lojas_permitidas):
-                    pagamento_id = str(linha.pagamento['id'])
-                    if pagamento_id not in ids_exibidos:
-                        pagamentos_loja.append(linha)
-                        ids_exibidos.add(pagamento_id)
-            cursor += len(itens)
-            if not itens or cursor >= int((dados.get('paging') or {}).get('total') or 0):
-                break
-            if cursor >= 10000:
-                raise HTTPException(422, 'O período possui muitos pagamentos. Selecione um período menor.')
-    except (httpx.RequestError, ValueError) as exc:
-        raise HTTPException(502, 'Não foi possível consultar os pagamentos no Mercado Pago.') from exc
-    if conta.mercadopago_user_id:
-        pagamentos_loja.extend(vendas_point_confirmadas(
-            db, conta.lojamercadopago_id, filtro_lojas, inicio, fim, checkouts_exibidos,
-        ))
-        pagamentos_loja = await completar_dados_financeiros_point(
-            pagamentos_loja, token=token, recebedor=str(conta.mercadopago_user_id),
-        )
+    pagamentos_loja = await buscar_linhas_extrato(
+        db, token=token, conta=conta, inicio=inicio, fim=fim, filtro_lojas=filtro_lojas,
+        caixas=caixas, lojas_permitidas=lojas_permitidas,
+    )
     pagamentos_loja.sort(key=LinhaExtrato.data_ordenacao, reverse=True)
     pagina = pagamentos_loja[offset:offset + 50]
     checkouts_pagina = [linha.checkout for linha in pagina if linha.checkout is not None]
