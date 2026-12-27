@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -25,6 +28,39 @@ from app.services.rateio_reembolso import ratear_cashback_por_item
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
+
+
+@dataclass(frozen=True)
+class PilotoPayments:
+    vendedor_id: str
+    produto_id: int
+    valor: Decimal
+
+
+def piloto_payments(ambiente: str, *, loja_id: int, cliente_id: int, carrinho_id: int) -> PilotoPayments | None:
+    bruto = os.getenv("MERCADO_PAGO_APPLE_PAY_PILOTO_PAYMENTS", "")
+    if ambiente not in {"prod", "production"} or not bruto:
+        return None
+    try:
+        config = json.loads(bruto)
+    except ValueError:
+        return None
+    if not isinstance(config, dict) or (
+        config.get("loja_id"), config.get("cliente_id"), config.get("carrinho_id")
+    ) != (loja_id, cliente_id, carrinho_id):
+        return None
+    try:
+        vendedor_id = str(config["vendedor_id"])
+        produto_id = int(config["produto_id"])
+        valor = Decimal(str(config["valor"]))
+        expira_em = int(config["expira_em"])
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
+        raise HTTPException(409, "Configuração da compra de teste inválida.") from None
+    if not vendedor_id.isdecimal() or produto_id <= 0 or not valor.is_finite() or valor < Decimal("0.01"):
+        raise HTTPException(409, "Configuração da compra de teste inválida.")
+    if expira_em <= datetime.now(timezone.utc).timestamp():
+        raise HTTPException(409, "A autorização para esta compra de teste expirou.")
+    return PilotoPayments(vendedor_id=vendedor_id, produto_id=produto_id, valor=valor)
 
 
 def loja_elegivel(loja, ambiente: str, usuario: dict) -> bool:

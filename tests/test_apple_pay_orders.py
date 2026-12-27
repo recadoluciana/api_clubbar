@@ -109,6 +109,51 @@ def test_produtos_em_outra_loja_sem_comissao(db, piloto, monkeypatch, valor):
     piloto.venda.assert_awaited_once()
 
 
+@pytest.mark.parametrize("carrinho_id, valor, endpoint", [
+    (3, "10.00", "payments"),
+    (4, "10.00", "orders"),
+    (3, "6.00", None),
+])
+def test_piloto_payments_limita_a_compra_e_envia_comissao(db, piloto, monkeypatch, carrinho_id, valor, endpoint):
+    piloto.loja.vrtaxaprod = Decimal("2.00")
+    db.commit()
+    monkeypatch.setenv("MERCADO_PAGO_APPLE_PAY_PILOTO_PAYMENTS", json.dumps({
+        "loja_id": 2, "cliente_id": 2, "carrinho_id": carrinho_id,
+        "produto_id": 71, "vendedor_id": "456", "valor": valor, "expira_em": 4_000_000_000,
+    }))
+    monkeypatch.setattr(pagamentos, "obter_token_mercado_pago_loja", AsyncMock(return_value=(
+        "token", SimpleNamespace(lojamercadopago_id=9, titularfinanceiro_id=8, mercadopago_user_id="456"),
+    )))
+    if endpoint == "orders":
+        assert piloto.pagar()["status"] == "APPROVED"
+        assert piloto.post.await_args.args[0].endswith("/v1/orders")
+        assert "application_fee" not in piloto.post.await_args.kwargs["json"]
+        return
+
+    # O piloto só aceita uma unidade do produto aprovado.
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [
+        {"produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": 10},
+    ]})
+    if endpoint is None:
+        with pytest.raises(HTTPException, match="compra de teste autorizada"):
+            piloto.pagar()
+        piloto.post.assert_not_awaited()
+        return
+    piloto.post.return_value = httpx.Response(201, json={"id": 123, "status": "approved"})
+
+    assert piloto.pagar()["status"] == "APPROVED"
+    assert piloto.post.await_args.args[0].endswith("/v1/payments")
+    corpo = piloto.post.await_args.kwargs["json"]
+    assert corpo["token"] == piloto.payload.card_token
+    assert corpo["application_fee"] == 0.20
+    checkout = db.query(CheckoutMercadoPago).one()
+    assert checkout.metodo_solicitado == "CREDIT_CARD"
+    assert checkout.external_reference == "MP-AP-PAYMENTS-PILOTO-3"
+    with pytest.raises(HTTPException):
+        piloto.pagar()
+    piloto.post.assert_awaited_once()
+
+
 def test_provedor_exige_chave_e_revalida_elegibilidade_antes_de_cobrar(db, piloto, monkeypatch):
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
     db.add(LojaMercadoPago(organizacao_id=1, titularfinanceiro_id=8, ambiente="production",
