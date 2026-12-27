@@ -7,11 +7,13 @@ from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
 
 import app.models as app_models
 from app.core.config import APP_ENV, UPLOAD_DIR
 from app.core.responses import ClubbarJSONResponse
 from app.database import SessionLocal, engine
+from app.models.caixa_point import CaixaTerminalPoint, CaixaTerminalPointHistorico
 from app.models.contratopadrao import ContratoPadrao
 from app.models.campanha_doacao import CampanhaDoacao
 from app.models.checkout_asaas_doacao import CheckoutAsaasDoacao
@@ -1625,6 +1627,16 @@ def garantir_preferencia_mensagem_cashback() -> None:
             conexao.execute(text(
                 "ALTER TABLE cashback_config ADD COLUMN exibemensagemcompra BOOLEAN NOT NULL DEFAULT 0"
             ))
+
+
+@app.on_event("startup")
+def garantir_historico_terminal_point() -> None:
+    if not inspect(engine).has_table(CaixaTerminalPoint.__tablename__):
+        return
+    try:
+        CaixaTerminalPointHistorico.__table__.create(bind=engine, checkfirst=True)
+    except SQLAlchemyError:
+        logger.exception("Não foi possível criar a tabela de histórico do terminal Point")
 
 
 _startup_handlers_originais = list(app.router.on_startup)

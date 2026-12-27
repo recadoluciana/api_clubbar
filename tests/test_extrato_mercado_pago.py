@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models.cliente import Cliente
 from app.routers.titularfinanceiro import extrato_mercado_pago
-from app.services.extrato_mercado_pago_point import vendas_point_confirmadas
+from app.services.extrato_mercado_pago_point import VinculoCaixa, vendas_point_confirmadas
 from app.services.extrato_mercado_pago_service import resumir_vendas_pagamentos
 
 
@@ -121,7 +121,8 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         db = unittest.mock.MagicMock()
         db.query.return_value.filter.return_value.all.return_value = []
         with (
-            patch('app.routers.titularfinanceiro.caixas_point_da_conta', return_value={('50', '51'): 10}),
+            patch('app.routers.titularfinanceiro.caixas_point_da_conta',
+                  return_value={('50', '51'): [VinculoCaixa(10, 14)]}),
             patch('app.routers.titularfinanceiro.vendas_point_confirmadas', return_value=[]),
             patch('app.routers.titularfinanceiro.obter_dados_titular', new=AsyncMock(return_value={})),
         ):

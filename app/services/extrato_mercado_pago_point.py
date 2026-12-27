@@ -3,10 +3,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, inspect, or_
+from sqlalchemy import and_, inspect, literal, or_
 from sqlalchemy.orm import Session
 
-from app.models.caixa_point import CaixaTerminalPoint
+from app.models.caixa_point import CaixaTerminalPoint, CaixaTerminalPointHistorico
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.pagvenda import PagVenda
@@ -40,31 +40,65 @@ class LinhaExtrato:
         return instante if instante.tzinfo else instante.replace(tzinfo=BRASILIA)
 
 
-def caixas_point_da_conta(db: Session, conta: LojaMercadoPago) -> dict[tuple[str, str], int]:
-    if not conta.mercadopago_user_id or not inspect(db.connection()).has_table(CaixaTerminalPoint.__tablename__):
+@dataclass(frozen=True)
+class VinculoCaixa:
+    loja_id: int
+    conta_id: int
+    inicio: datetime | None = None
+    fim: datetime | None = None
+
+    def vigente_em(self, instante: datetime) -> bool:
+        if instante.year == datetime.min.year:
+            return self.inicio is None and self.fim is None
+        return (
+            (self.inicio is None or self.inicio.replace(tzinfo=timezone.utc) <= instante)
+            and (self.fim is None or instante < self.fim.replace(tzinfo=timezone.utc))
+        )
+
+
+def caixas_point_da_conta(db: Session, conta: LojaMercadoPago) -> dict[tuple[str, str], list[VinculoCaixa]]:
+    if not conta.mercadopago_user_id:
+        return {}
+    esquema = inspect(db.connection())
+    if not esquema.has_table(CaixaTerminalPoint.__tablename__):
         return {}
 
-    # Uma conta Mercado Pago pode atender a organizações diferentes. Um caixa
-    # ambíguo entre os vínculos da conta não pode ser atribuído por aproximação.
+    atual, historico = CaixaTerminalPoint, CaixaTerminalPointHistorico
+    tem_historico = esquema.has_table(historico.__tablename__)
+    mesma_conta = (
+        LojaMercadoPago.ambiente == conta.ambiente,
+        LojaMercadoPago.mercadopago_user_id == conta.mercadopago_user_id,
+    )
+    vigentes = db.query(
+        atual.mp_store_id, atual.mp_pos_id, atual.loja_id, atual.lojamercadopago_id,
+        historico.dtinicio if tem_historico else literal(None), literal(None),
+    ).join(LojaMercadoPago, LojaMercadoPago.lojamercadopago_id == atual.lojamercadopago_id).filter(*mesma_conta)
+    encerrados = []
+    if tem_historico:
+        vigentes = vigentes.outerjoin(historico, and_(
+            historico.loja_id == atual.loja_id,
+            historico.lojamercadopago_id == atual.lojamercadopago_id,
+            historico.terminal_id == atual.terminal_id,
+            historico.mp_store_id == atual.mp_store_id,
+            historico.mp_pos_id == atual.mp_pos_id,
+            historico.dtfim.is_(None),
+        ))
+        encerrados = db.query(
+            historico.mp_store_id, historico.mp_pos_id, historico.loja_id,
+            historico.lojamercadopago_id, historico.dtinicio, historico.dtfim,
+        ).join(LojaMercadoPago, LojaMercadoPago.lojamercadopago_id == historico.lojamercadopago_id).filter(
+            *mesma_conta, historico.dtfim.is_not(None),
+        ).all()
+
     candidatos = defaultdict(list)
-    for store_id, pos_id, loja_id, conta_id in (
-        db.query(CaixaTerminalPoint.mp_store_id, CaixaTerminalPoint.mp_pos_id,
-                 CaixaTerminalPoint.loja_id, CaixaTerminalPoint.lojamercadopago_id)
-        .join(LojaMercadoPago, LojaMercadoPago.lojamercadopago_id == CaixaTerminalPoint.lojamercadopago_id)
-        .filter(LojaMercadoPago.ambiente == conta.ambiente,
-                LojaMercadoPago.mercadopago_user_id == conta.mercadopago_user_id)
-        .all()
-    ):
-        candidatos[(store_id, pos_id)].append((loja_id, conta_id))
-    return {
-        chave: vinculos[0][0] for chave, vinculos in candidatos.items()
-        if len(vinculos) == 1 and vinculos[0][1] == conta.lojamercadopago_id
-    }
+    for store_id, pos_id, loja_id, conta_id, inicio, fim in [*vigentes.all(), *encerrados]:
+        candidatos[(store_id, pos_id)].append(VinculoCaixa(loja_id, conta_id, inicio, fim))
+    return dict(candidatos)
 
 
 def pagamentos_presenciais_sem_checkout(
     db: Session, itens: list[dict], conta: LojaMercadoPago,
-    caixas: dict[tuple[str, str], int], lojas_permitidas: set[int],
+    caixas: dict[tuple[str, str], list[VinculoCaixa]], lojas_permitidas: set[int],
 ) -> list[LinhaExtrato]:
     candidatos = []
     for item in itens:
@@ -73,9 +107,16 @@ def pagamentos_presenciais_sem_checkout(
                 or not isinstance(interacao, dict) or interacao.get('type') not in {'INSTORE', 'POS', 'POINT'}
                 or item.get('status') not in {'approved', 'refunded', 'charged_back', 'in_mediation'}):
             continue
-        loja_id = caixas.get((str(item.get('store_id')), str(item.get('pos_id'))))
-        if loja_id in lojas_permitidas:
-            candidatos.append(LinhaExtrato(item, loja_id, presencial=True))
+        linha = LinhaExtrato(item, None, presencial=True)
+        instante = linha.data_ordenacao()
+        chave = str(item.get("store_id")), str(item.get("pos_id"))
+        vinculos = [vinculo for vinculo in caixas.get(chave, ()) if vinculo.vigente_em(instante)]
+        if len(vinculos) != 1:
+            continue
+        vinculo = vinculos[0]
+        if vinculo.conta_id == conta.lojamercadopago_id and vinculo.loja_id in lojas_permitidas:
+            linha.loja_id = vinculo.loja_id
+            candidatos.append(linha)
     if not candidatos:
         return []
 

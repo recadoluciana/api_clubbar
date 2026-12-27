@@ -2,7 +2,7 @@ import uuid
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -322,6 +322,14 @@ async def terminais_point(loja_id: int, payload: dict = Depends(get_usuario_loga
     return await mp.listar_terminais(token)
 
 
+@router.get("/lojas/{loja_id}/terminal-point")
+def obter_terminal(loja_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
+    terminal = db.get(CaixaTerminalPoint, loja_id)
+    return {"terminal_id": terminal.terminal_id if terminal else None}
+
+
 @router.put("/lojas/{loja_id}/terminal-point")
 async def configurar_terminal(
     loja_id: int, dados: CaixaTerminalIn, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
@@ -332,23 +340,48 @@ async def configurar_terminal(
     terminal = next((t for t in await mp.listar_terminais(token) if t.get("id") == dados.terminal_id), None)
     if not terminal or terminal.get("operating_mode") != "PDV" or not terminal.get("store_id") or not terminal.get("pos_id"):
         raise HTTPException(409, "Escolha uma Point em modo PDV, vinculada ao caixa da conta Mercado Pago da loja.")
-    point.travar_loja(db, loja_id)
-    if point.pedido_pendente(db, loja_id):
-        raise HTTPException(409, "Aguarde o resultado da cobrança antes de trocar a Point.")
-    config = db.get(CaixaTerminalPoint, loja_id)
+    config = point.travar_vinculo_terminal(db, loja_id)
+    novo_vinculo = {
+        "terminal_id": dados.terminal_id,
+        "lojamercadopago_id": conta.lojamercadopago_id,
+        "mp_store_id": str(terminal["store_id"]),
+        "mp_pos_id": str(terminal["pos_id"]),
+    }
+    if config and all(getattr(config, campo) == valor for campo, valor in novo_vinculo.items()):
+        return {"terminal_id": config.terminal_id}
+
+    agora = point._agora_utc()
     if not config:
         config = CaixaTerminalPoint(loja_id=loja_id)
         db.add(config)
-    config.terminal_id = dados.terminal_id
-    config.lojamercadopago_id = conta.lojamercadopago_id
-    config.mp_store_id = str(terminal["store_id"])
-    config.mp_pos_id = str(terminal["pos_id"])
+    else:
+        point.registrar_periodo_terminal(db, config, agora, encerrar=True)
+    for campo, valor in novo_vinculo.items():
+        setattr(config, campo, valor)
+    point.registrar_periodo_terminal(db, config, agora)
     try:
         db.commit()
     except IntegrityError as erro:
         db.rollback()
         raise HTTPException(409, "Este terminal já está vinculado a outra loja.") from erro
     return {"terminal_id": config.terminal_id}
+
+
+@router.delete("/lojas/{loja_id}/terminal-point")
+def desassociar_terminal(
+    loja_id: int, terminal_id: str = Query(min_length=1, max_length=120),
+    payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    _autorizar_configuracao(db, loja_id, payload)
+    point.exigir_estrutura(db)
+    config = point.travar_vinculo_terminal(db, loja_id)
+    if config is not None:
+        if config.terminal_id != terminal_id:
+            raise HTTPException(409, "O terminal da loja mudou. Atualize a tela antes de desassociar.")
+        point.registrar_periodo_terminal(db, config, point._agora_utc(), encerrar=True)
+        db.delete(config)
+        db.commit()
+    return {"terminal_id": None}
 
 
 @router.put("/lojas/{loja_id}/estoque/{produto_id}")

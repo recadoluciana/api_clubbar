@@ -10,7 +10,7 @@ from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from app.core.config import APP_ENV, MERCADO_PAGO_OAUTH_TEST_TOKEN
-from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint
+from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.pagvenda import PagVenda
@@ -67,11 +67,45 @@ def pedidos_point(db: Session, loja_id: int):
     )
 
 
-def pedido_pendente(db: Session, loja_id: int, usuario_id: int | None = None):
+def pedido_pendente(db: Session, loja_id: int, usuario_id: int | None = None, *, bloquear: bool = False):
     consulta = pedidos_point(db, loja_id).filter(CheckoutMercadoPago.status.in_(EM_ABERTO))
     if usuario_id is not None:
         consulta = consulta.filter(CaixaPagamentoPoint.usuario_id == usuario_id)
+    if bloquear:
+        consulta = consulta.with_for_update()
     return consulta.order_by(CheckoutMercadoPago.checkout_mercadopago_id.desc()).first()
+
+
+def travar_vinculo_terminal(db: Session, loja_id: int) -> CaixaTerminalPoint | None:
+    if not inspect(db.connection()).has_table(CaixaTerminalPointHistorico.__tablename__):
+        raise HTTPException(503, "O histórico de vínculos da Point ainda precisa ser configurado neste ambiente.")
+    travar_loja(db, loja_id)
+    if pedido_pendente(db, loja_id, bloquear=True):
+        raise HTTPException(409, "Aguarde o resultado da cobrança antes de alterar o vínculo da Point.")
+    return db.get(CaixaTerminalPoint, loja_id, populate_existing=True, with_for_update=True)
+
+
+def registrar_periodo_terminal(
+    db: Session, terminal: CaixaTerminalPoint, agora: datetime, *, encerrar: bool = False,
+) -> None:
+    dados = {
+        "loja_id": terminal.loja_id,
+        "lojamercadopago_id": terminal.lojamercadopago_id,
+        "terminal_id": terminal.terminal_id,
+        "mp_store_id": terminal.mp_store_id,
+        "mp_pos_id": terminal.mp_pos_id,
+    }
+    if not encerrar:
+        db.add(CaixaTerminalPointHistorico(**dados, dtinicio=agora))
+        return
+    periodo = db.query(CaixaTerminalPointHistorico).filter_by(
+        **dados, dtfim=None,
+    ).with_for_update().one_or_none()
+    if periodo is not None:
+        periodo.dtfim = agora
+    else:
+        # Vínculos anteriores ao histórico não têm uma data inicial registrada.
+        db.add(CaixaTerminalPointHistorico(**dados, dtfim=agora))
 
 
 def exigir_caixa_livre(db: Session, loja_id: int, usuario_id: int) -> None:
@@ -133,14 +167,14 @@ def preparar(
     valor: Decimal, pix: bool = False,
 ):
     loja = travar_loja(db, loja_id)
-    pendente = pedido_pendente(db, loja_id)
+    pendente = pedido_pendente(db, loja_id, bloquear=True)
     if pendente:
         checkout, tentativa = pendente
         if tentativa.usuario_id == usuario_id and checkout.cliente_id == cliente_id:
             db.commit()
             return checkout, tentativa, False
         raise HTTPException(409, "A Point da loja já está atendendo outro pedido.")
-    terminal = db.get(CaixaTerminalPoint, loja_id)
+    terminal = db.get(CaixaTerminalPoint, loja_id, populate_existing=True, with_for_update=True)
     if not terminal or terminal.lojamercadopago_id != conta_id:
         raise HTTPException(409, "Vincule uma Point em modo PDV à conta Mercado Pago da loja.")
 
