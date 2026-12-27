@@ -330,6 +330,8 @@ async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict,
         if novo_status == "action_required" and ordem.get("status_detail") == "waiting_payment":
             atual.status = "PAGAR_NO_TERMINAL"
     db.commit()
+    if pagamento:
+        impressao.notificar_fichas_disponiveis()
     return resumo(atual)
 
 
