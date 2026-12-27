@@ -13,6 +13,7 @@ PREFIXO_REFERENCIA = "CBPOINT"
 PREFIXO_PEDIDO = f"{PREFIXO_REFERENCIA}-"
 PREFIXO_PIX = f"{PREFIXO_PEDIDO}PIX-"
 PAGAMENTO = "POINT"
+PRAZO_ORDEM_MINUTOS = 5
 
 
 class OrdemPointRecusada(HTTPException):
@@ -63,7 +64,7 @@ async def criar_order(
         json={
             "type": "point",
             "external_reference": referencia,
-            "expiration_time": "PT5M",
+            "expiration_time": f"PT{PRAZO_ORDEM_MINUTOS}M",
             "transactions": {"payments": [{"amount": f"{valor:.2f}"}]},
             "config": config,
             "description": descricao,

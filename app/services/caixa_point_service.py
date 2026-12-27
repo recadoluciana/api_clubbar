@@ -2,6 +2,7 @@ import os
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from math import ceil
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -87,6 +88,25 @@ def resumo(checkout: CheckoutMercadoPago) -> dict:
         "venda_id": checkout.venda_id,
         "meio": "PIX" if checkout.external_reference.startswith(mp.PREFIXO_PIX) else None,
     }
+
+
+def resumo_para_caixa(
+    checkout: CheckoutMercadoPago, tentativa: CaixaPagamentoPoint, *, resultado: dict | None = None,
+) -> dict:
+    dados = resultado if resultado is not None else resumo(checkout)
+    segundos_restantes = None
+    if dados["status"] in EM_ABERTO:
+        limite = checkout.dtcriacao + timedelta(minutes=mp.PRAZO_ORDEM_MINUTOS)
+        segundos_restantes = max(0, ceil((limite - _agora_utc()).total_seconds()))
+    itens = [
+        {
+            "nome": item["nmproduto"],
+            "quantidade": item["qtitcarrinho"],
+            "subtotal": Decimal(str(item["vrunitario"])) * item["qtitcarrinho"],
+        }
+        for item in tentativa.itens
+    ]
+    return {**dados, "segundos_restantes": segundos_restantes, "itens": itens}
 
 
 def _quantidades(itens: list[dict]) -> Counter:
@@ -292,7 +312,7 @@ def _descricao_do_pedido(checkout, tentativa) -> str:
 
 async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bool) -> dict:
     agora = _agora_utc()
-    if agora - checkout.dtcriacao >= timedelta(minutes=5):
+    if agora - checkout.dtcriacao >= timedelta(minutes=mp.PRAZO_ORDEM_MINUTOS):
         return await consultar(db, checkout, token)
     if not inicial:
         _, atual, pedido = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
