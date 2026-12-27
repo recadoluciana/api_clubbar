@@ -353,16 +353,20 @@ async def vendas_produtos_no_periodo(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     usuario: dict = Depends(get_usuario_logado),
+    somente_conta_atual: bool = False,
 ):
     organizacao_id, loja_escopo = _escopo(usuario)
     acesso_loja = loja_escopo or usuario.get('loja_id')
     _validar_loja(db, organizacao_id, int(acesso_loja) if acesso_loja else None, loja_id)
     if inicio > fim:
         raise HTTPException(422, "A data inicial não pode ser posterior à final")
+    pode_ver_liquido = str(usuario.get('dscargo') or '').upper() in {'ADMIN', 'SUPERADMIN'}
+    if somente_conta_atual and not pode_ver_liquido:
+        raise HTTPException(403, 'Somente administradores podem consultar a conta Mercado Pago.')
     return await consultar_vendas_produtos(
         db, organizacao_id=organizacao_id, loja_id=loja_id, inicio=inicio, fim=fim,
-        limite=limite, offset=offset,
-        pode_ver_liquido=str(usuario.get('dscargo') or '').upper() in {'ADMIN', 'SUPERADMIN'},
+        limite=limite, offset=offset, pode_ver_liquido=pode_ver_liquido,
+        somente_conta_atual=somente_conta_atual,
     )
 
 
