@@ -252,7 +252,7 @@ def ultimo_point(payload: dict = Depends(get_usuario_logado), db: Session = Depe
         CheckoutMercadoPago.cliente_id == cliente.cliente_id,
         CaixaPagamentoPoint.usuario_id == int(payload["sub"]),
     ).order_by(CheckoutMercadoPago.checkout_mercadopago_id.desc()).first()
-    return point.resumo(registro[0]) if registro else {}
+    return point.resumo_para_caixa(*registro) if registro else {}
 
 
 @router.post("/checkout/point")
@@ -273,7 +273,8 @@ async def checkout_point(
     )
     if checkout.lojamercadopago_id != conta.lojamercadopago_id:
         raise HTTPException(409, "A cobrança em andamento pertence a outra conta da loja.")
-    return await point.despachar(db, checkout, tentativa, token, inicial=nova)
+    resultado = await point.despachar(db, checkout, tentativa, token, inicial=nova)
+    return point.resumo_para_caixa(checkout, tentativa, resultado=resultado)
 
 
 @router.get("/checkout/point/{checkout_id}")
@@ -290,11 +291,12 @@ async def consultar_point(
     ).first()
     if not registro:
         raise HTTPException(404, "Cobrança Point não encontrada.")
-    checkout, _ = registro
+    checkout, tentativa = registro
     if checkout.status not in point.EM_ABERTO:
-        return point.resumo(checkout)
+        return point.resumo_para_caixa(checkout, tentativa)
     token, _ = await point.credencial_point(db, loja.loja_id, checkout.lojamercadopago_id)
-    return await point.consultar(db, checkout, token)
+    resultado = await point.consultar(db, checkout, token)
+    return point.resumo_para_caixa(checkout, tentativa, resultado=resultado)
 
 
 def _autorizar_configuracao(db: Session, loja_id: int, payload: dict):

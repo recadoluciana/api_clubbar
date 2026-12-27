@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -78,6 +79,35 @@ def test_cashier_carrega_catalogo_sem_migracao_da_point(monkeypatch):
             "preco": 6, "saldo": None, "reservado": 0,
         }]
     engine.dispose()
+
+
+def test_resumo_do_caixa_preserva_itens_e_calcula_tempo_da_cobranca(monkeypatch):
+    agora = datetime(2026, 12, 26, 21, 0)
+    monkeypatch.setattr(caixa_point, "_agora_utc", lambda: agora)
+    checkout = SimpleNamespace(
+        checkout_mercadopago_id=1, dtcriacao=agora - timedelta(seconds=138),
+        status="PAGAR_NO_TERMINAL", venda_id=None, valor=Decimal("35.00"),
+        external_reference="CBPOINT-PIX-fixture",
+    )
+    tentativa = SimpleNamespace(itens=[
+        {"nmproduto": "Heineken lata", "qtitcarrinho": 1, "vrunitario": 15, "dsobsitcar": "Interno"},
+        {"nmproduto": "Michelob long neck", "qtitcarrinho": 2, "vrunitario": 10},
+    ])
+    pendente = caixa_point.resumo_para_caixa(checkout, tentativa)
+    assert pendente["segundos_restantes"] == 162
+    assert pendente["itens"] == [
+        {"nome": "Heineken lata", "quantidade": 1, "subtotal": Decimal("15.00")},
+        {"nome": "Michelob long neck", "quantidade": 2, "subtotal": Decimal("20.00")},
+    ]
+    checkout.dtcriacao = agora - timedelta(minutes=6)
+    atrasado = caixa_point.resumo_para_caixa(checkout, tentativa)
+    assert (atrasado["segundos_restantes"], atrasado["status"]) == (0, "PAGAR_NO_TERMINAL")
+    checkout.status = "PAGO"
+    checkout.venda_id = 34
+    pago = caixa_point.resumo_para_caixa(checkout, tentativa)
+    assert pago["segundos_restantes"] is None
+    assert pago["venda_id"] == 34
+    assert pago["itens"] == pendente["itens"]
 
 
 @pytest.fixture
