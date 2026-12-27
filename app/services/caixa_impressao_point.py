@@ -29,6 +29,7 @@ from app.utils.datetime_utils import FUSO_BRASIL
 
 logger = logging.getLogger(__name__)
 _parar = threading.Event()
+_fichas_disponiveis = threading.Event()
 _thread: threading.Thread | None = None
 INTERVALO_CONSULTA = timedelta(seconds=8)
 INTERVALO_FILA_OCUPADA = timedelta(seconds=15)
@@ -208,6 +209,8 @@ async def _processar_uma(db: Session, agora: datetime) -> bool:
 
 async def _executar() -> None:
     while not _parar.is_set():
+        # Limpa antes da consulta para preservar o sinal de um commit concorrente.
+        _fichas_disponiveis.clear()
         try:
             with SessionLocal.begin() as db:
                 agora = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -216,7 +219,12 @@ async def _executar() -> None:
                 continue
         except Exception:
             logger.exception("Falha no processamento da fila de impressão Point")
-        _parar.wait(2)
+        if not _parar.is_set():
+            _fichas_disponiveis.wait(2)
+
+
+def notificar_fichas_disponiveis() -> None:
+    _fichas_disponiveis.set()
 
 
 def iniciar() -> None:
@@ -240,3 +248,4 @@ def iniciar() -> None:
 
 def encerrar() -> None:
     _parar.set()
+    _fichas_disponiveis.set()

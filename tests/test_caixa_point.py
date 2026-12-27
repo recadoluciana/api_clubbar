@@ -482,25 +482,34 @@ async def test_fila_ocupada_libera_apenas_a_primeira_tentativa(caixa_local, monk
 
 @pytest.mark.anyio
 async def test_baixa_so_na_aprovacao_e_uma_vez(caixa_local, monkeypatch):
-    db, checkout, _ = caixa_local
+    db, checkout, tentativa = caixa_local
     criar_venda = AsyncMock(return_value={"venda_id": 34, "pagvenda_id": 38})
     confirmar = Mock()
     pagamento = SimpleNamespace()
     obter = db.get
+
+    def notificar_fichas():
+        assert not db.in_transaction()
+        impressao.enfileirar_fichas.assert_called_once_with(db, checkout, tentativa)
+
+    notificar = Mock(side_effect=notificar_fichas)
     monkeypatch.setattr(caixa_point, "criar_ou_obter_venda_idempotente", criar_venda)
     monkeypatch.setattr(caixa_point, "set_venda_como_paga", confirmar)
+    monkeypatch.setattr(impressao, "notificar_fichas_disponiveis", notificar)
     monkeypatch.setattr(db, "get", lambda modelo, id: pagamento if modelo is caixa_point.PagVenda else obter(modelo, id))
 
     assert (await caixa_point.aplicar_order(db, checkout, _ordem("at_terminal"), origem="ENVIO"))["status"] == "PAGAR_NO_TERMINAL"
     linha = db.get(CaixaEstoque, (1, 9))
     assert (linha.saldo, linha.reservado) == (6, 2)
     criar_venda.assert_not_called()
+    notificar.assert_not_called()
     confirmada = _ordem("processed")
     for origem in ("WEBHOOK", "CONSULTA", "WEBHOOK"):
         assert (await caixa_point.aplicar_order(db, checkout, confirmada, origem=origem))["status"] == "PAGO"
     assert (linha.saldo, linha.reservado) == (4, 0)
     criar_venda.assert_awaited_once()
     confirmar.assert_called_once()
+    notificar.assert_called_once_with()
     assert pagamento.lojamercadopago_id == 2
     assert pagamento.checkout_id == confirmada["id"]
 
