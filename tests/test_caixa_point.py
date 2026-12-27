@@ -375,6 +375,99 @@ def caixa_local(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_libera_reserva_de_ordem_incerta_so_apos_prazo_e_busca_completa(caixa_local, monkeypatch):
+    db, checkout, tentativa = caixa_local
+    agora = caixa_point._agora_utc()
+    checkout.dtcriacao = agora - timedelta(minutes=6)
+    checkout.status = "INCERTO"
+    tentativa.ultimo_envio = agora - timedelta(minutes=4)
+    monkeypatch.setattr(caixa_point, "_agora_utc", lambda: agora)
+    cliente_real = httpx.AsyncClient
+    total = "0"
+
+    def responder(req):
+        assert req.method == "GET" and req.url.path == "/v1/orders"
+        assert req.url.params["external_reference"] == checkout.external_reference
+        return httpx.Response(200, json={"data": [], "paging": {"total": total}})
+
+    monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
+        **kw, transport=httpx.MockTransport(responder),
+    ))
+    linha = db.get(CaixaEstoque, (1, 9))
+    assert (await caixa_point.consultar(db, checkout, "token"))["status"] == "INCERTO"
+    assert (linha.saldo, linha.reservado) == (6, 2)
+
+    agora += timedelta(minutes=2)
+    total = "1"
+    with pytest.raises(HTTPException, match="incompleto"):
+        await caixa_point.consultar(db, checkout, "token")
+    assert (linha.saldo, linha.reservado) == (6, 2)
+
+    total = "0"
+    for _ in range(2):
+        assert (await caixa_point.consultar(db, checkout, "token"))["status"] == "EXPIRADO"
+    assert (linha.saldo, linha.reservado) == (6, 0)
+    assert checkout.venda_id is None
+
+
+@pytest.mark.anyio
+async def test_recupera_ordem_existente_na_busca_em_vez_de_liberar_reserva(caixa_local, monkeypatch):
+    db, checkout, tentativa = caixa_local
+    agora = caixa_point._agora_utc()
+    checkout.dtcriacao = tentativa.ultimo_envio = agora - timedelta(minutes=10)
+    checkout.status = "INCERTO"
+    ordem = _ordem("at_terminal")
+    cliente_real = httpx.AsyncClient
+    caminhos = []
+
+    def responder(req):
+        assert req.method == "GET"
+        caminhos.append(req.url.path)
+        if req.url.path == "/v1/orders":
+            return httpx.Response(200, json={
+                "data": [{"id": ordem["id"], "external_reference": checkout.external_reference}],
+                "paging": {"total": "1"},
+            })
+        return httpx.Response(200, json=ordem)
+
+    monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
+        **kw, transport=httpx.MockTransport(responder),
+    ))
+    assert (await caixa_point.consultar(db, checkout, "token"))["status"] == "PAGAR_NO_TERMINAL"
+    assert caminhos == ["/v1/orders", f"/v1/orders/{ordem['id']}"]
+    linha = db.get(CaixaEstoque, (1, 9))
+    assert (linha.saldo, linha.reservado) == (6, 2)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("inicial", [True, False])
+async def test_fila_ocupada_libera_apenas_a_primeira_tentativa(caixa_local, monkeypatch, inicial):
+    db, checkout, tentativa = caixa_local
+    checkout.dtcriacao = tentativa.ultimo_envio = caixa_point._agora_utc() - timedelta(seconds=10)
+    if not inicial:
+        checkout.status = "INCERTO"
+    cliente_real = httpx.AsyncClient
+
+    def responder(req):
+        assert req.method == "POST" and req.url.path == "/v1/orders"
+        assert req.headers["x-idempotency-key"] == checkout.external_reference
+        return httpx.Response(409, json={"errors": [{"code": "already_queued_order_on_terminal"}]})
+
+    monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
+        **kw, transport=httpx.MockTransport(responder),
+    ))
+    if inicial:
+        with pytest.raises(point.FilaPointOcupada, match="ordem em espera"):
+            await caixa_point.despachar(db, checkout, tentativa, "token", inicial=True)
+        assert checkout.status == "CANCELADO"
+    else:
+        assert (await caixa_point.despachar(db, checkout, tentativa, "token", inicial=False))["status"] == "INCERTO"
+    linha = db.get(CaixaEstoque, (1, 9))
+    assert (linha.saldo, linha.reservado) == (6, 0 if inicial else 2)
+    assert checkout.venda_id is None
+
+
+@pytest.mark.anyio
 async def test_baixa_so_na_aprovacao_e_uma_vez(caixa_local, monkeypatch):
     db, checkout, _ = caixa_local
     criar_venda = AsyncMock(return_value={"venda_id": 34, "pagvenda_id": 38})

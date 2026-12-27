@@ -366,14 +366,18 @@ async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bo
             token, referencia=checkout.external_reference, terminal_id=tentativa.terminal_id,
             valor=checkout.valor, descricao=_descricao_do_pedido(checkout, tentativa),
         )
-    except mp.OrdemPointRecusada:
+    except (mp.OrdemPointRecusada, mp.FilaPointOcupada) as erro:
         # Rejeições de reenvio podem ocorrer depois de o primeiro POST chegar à Point.
         if inicial:
             _, atual, pedido = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
-            if atual.status == "ENVIANDO" and atual.preference_id == atual.external_reference:
+            pode_encerrar = atual.status == "ENVIANDO" and atual.preference_id == atual.external_reference
+            fila_ocupada = isinstance(erro, mp.FilaPointOcupada)
+            if pode_encerrar:
                 _concluir_estoque(db, atual, pedido, baixar=False)
-                atual.status = "RECUSADO"
+                atual.status = "CANCELADO" if fila_ocupada else "RECUSADO"
             db.commit()
+            if fila_ocupada and pode_encerrar:
+                raise
             return resumo(atual)
         ordem = None
     except HTTPException:
@@ -392,7 +396,24 @@ async def consultar(db: Session, checkout, token: str, order_id: str | None = No
         return resumo(checkout)
     if not order_id and checkout.preference_id != checkout.external_reference:
         order_id = checkout.preference_id
+    consulta_em = _agora_utc()
     ordem = await mp.consultar_order(token, order_id) if order_id else await mp.recuperar_order(
         token, checkout.external_reference, checkout.dtcriacao,
     )
-    return await aplicar_order(db, checkout, ordem, origem=origem) if ordem else resumo(checkout)
+    if ordem:
+        return await aplicar_order(db, checkout, ordem, origem=origem)
+    prazo = timedelta(minutes=mp.PRAZO_ORDEM_MINUTOS)
+    if order_id or consulta_em - checkout.dtcriacao < prazo:
+        return resumo(checkout)
+
+    _, atual, tentativa = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
+    # Só libera o caixa se a busca por referência não encontrar ordem e o
+    # prazo já tiver passado antes da consulta, inclusive após um reenvio.
+    if (
+        atual.status in {"ENVIANDO", "INCERTO"} and atual.preference_id == atual.external_reference
+        and not atual.payment_id and not atual.venda_id and consulta_em - tentativa.ultimo_envio >= prazo
+    ):
+        _concluir_estoque(db, atual, tentativa, baixar=False)
+        atual.status = "EXPIRADO"
+    db.commit()
+    return resumo(atual)
