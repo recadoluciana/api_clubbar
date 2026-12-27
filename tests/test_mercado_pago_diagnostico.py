@@ -43,7 +43,7 @@ def test_resposta_invalida_nao_impede_diagnostico(caplog):
 
 
 @pytest.mark.parametrize('operacao', ['cartao', 'busca', 'cancelamento', 'oauth'])
-def test_operacoes_registram_autorizacao_sem_mudar_resposta(monkeypatch, caplog, operacao):
+def test_operacoes_registram_recusa_de_autorizacao(monkeypatch, caplog, operacao):
     response = httpx.Response(403, json={'error': 'PA_UNAUTHORIZED_RESULT_FROM_POLICIES',
         'message': 'pessoa@exemplo.com', 'access_token': 'segredo'})
     _mock_http(monkeypatch, response)
@@ -58,7 +58,7 @@ def test_operacoes_registram_autorizacao_sem_mudar_resposta(monkeypatch, caplog,
     }
     with pytest.raises(HTTPException) as erro:
         asyncio.run(chamadas[operacao]())
-    assert erro.value.status_code == (422 if operacao == 'cartao' else 502)
+    assert erro.value.status_code == (409 if operacao == 'cartao' else 502)
     assert 'PA_UNAUTHORIZED_RESULT_FROM_POLICIES' in caplog.text
     assert 'segredo' not in caplog.text and 'pessoa@exemplo.com' not in caplog.text
 
@@ -126,14 +126,14 @@ def test_diagnostico_de_falha_sem_identificador_ou_corpo_da_resposta(monkeypatch
 
     cliente = httpx.AsyncClient(transport=httpx.MockTransport(responder))
     monkeypatch.setattr(service.httpx, 'AsyncClient', lambda **kwargs: cliente)
-    erro = {'timeout': httpx.ReadTimeout, 'http': HTTPException, 'json': ValueError}[falha]
-    with caplog.at_level(logging.INFO), pytest.raises(erro):
+    with caplog.at_level(logging.INFO), pytest.raises(HTTPException) as erro:
         asyncio.run(service.criar_pagamento_cartao(
             access_token='token', external_reference='ref', titulo='PRODUTOS',
             valor=Decimal('6'), valor_taxa_clubbar=Decimal('0.12'),
             card_token='cartao', payment_method_id='visa', device_id=segredo,
             chave_idempotencia='chave', customer_id_teste='cliente', loja_id=7, checkout_id=42,
         ))
+    assert erro.value.status_code == (422 if falha == 'http' else 502)
     assert segredo not in caplog.text
     assert caplog.text.count('MP_CARTAO') == 1
     assert 'cabecalho_dispositivo=presente' in caplog.text

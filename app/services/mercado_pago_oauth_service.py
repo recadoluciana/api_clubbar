@@ -68,6 +68,13 @@ async def trocar_codigo_por_tokens(*, code: str) -> dict:
     return retorno
 
 
+class AutorizacaoOAuthInvalida(HTTPException):
+    """O provedor recusou a renovação do OAuth."""
+
+    def __init__(self):
+        super().__init__(502, "Não foi possível renovar a autorização Mercado Pago da loja.")
+
+
 async def renovar_tokens(*, refresh_token: str) -> dict:
     validar_configuracao_marketplace()
     dados = {
@@ -81,6 +88,8 @@ async def renovar_tokens(*, refresh_token: str) -> dict:
         resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/oauth/token", data=dados)
     if resposta.is_error:
         registrar_erro_mercado_pago('renovar_autorizacao', resposta)
+        if resposta.status_code in {400, 401, 403}:
+            raise AutorizacaoOAuthInvalida()
         raise HTTPException(502, "Não foi possível renovar a autorização Mercado Pago da loja.")
     retorno = resposta.json()
     if not retorno.get("access_token"):
