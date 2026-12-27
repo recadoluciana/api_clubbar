@@ -21,6 +21,7 @@ from app.models.pagvenda import PagVenda
 from app.models.produto import Produto
 from app.models.venda import Venda
 from app.services.taxa_processamento_ingresso import TAXAS_PROCESSAMENTO
+from app.services.vendas_produtos_periodo import consultar_vendas_produtos
 from app.utils.datetime_utils import iso_utc
 
 
@@ -341,6 +342,28 @@ def listar_compras_produtos(
             }
         )
     return {"itens": itens, "limite": limite}
+
+
+@router.get("/vendas-produtos")
+async def vendas_produtos_no_periodo(
+    inicio: date,
+    fim: date,
+    loja_id: int = Query(ge=1),
+    limite: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(get_usuario_logado),
+):
+    organizacao_id, loja_escopo = _escopo(usuario)
+    acesso_loja = loja_escopo or usuario.get('loja_id')
+    _validar_loja(db, organizacao_id, int(acesso_loja) if acesso_loja else None, loja_id)
+    if inicio > fim:
+        raise HTTPException(422, "A data inicial não pode ser posterior à final")
+    return await consultar_vendas_produtos(
+        db, organizacao_id=organizacao_id, loja_id=loja_id, inicio=inicio, fim=fim,
+        limite=limite, offset=offset,
+        pode_ver_liquido=str(usuario.get('dscargo') or '').upper() in {'ADMIN', 'SUPERADMIN'},
+    )
 
 
 def _valor_enum(valor):

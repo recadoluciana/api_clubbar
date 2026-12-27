@@ -125,7 +125,7 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch('app.routers.titularfinanceiro.caixas_point_da_conta',
                   return_value={('50', '51'): [VinculoCaixa(10, 14)]}),
-            patch('app.routers.titularfinanceiro.vendas_point_confirmadas', return_value=[]),
+            patch('app.services.extrato_mercado_pago_consulta.vendas_point_confirmadas', return_value=[]),
             patch('app.routers.titularfinanceiro.obter_dados_titular', new=AsyncMock(return_value={})),
         ):
             resultado = await extrato_mercado_pago(8, 10, date(2026, 12, 26), date(2026, 12, 26), 0, db,
