@@ -29,7 +29,7 @@ from app.services.titular_financeiro_service import sincronizar_integracao_asaas
 from app.services.mercado_pago_service import obter_token_loja, buscar_pagamento_por_id, cancelar_pagamento_por_id
 from app.services.extrato_mercado_pago_point import (
     CLIENTE_BALCAO, LinhaExtrato, caixas_point_da_conta,
-    pagamentos_presenciais_sem_checkout, vendas_point_confirmadas,
+    completar_dados_financeiros_point, pagamentos_presenciais_sem_checkout, vendas_point_confirmadas,
 )
 from app.services.extrato_mercado_pago_service import detalhes_financeiros_pagamento, comparar_repasse_ingresso, resumir_vendas_pagamentos
 from app.services.mercado_pago_oauth_service import obter_dados_titular
@@ -936,6 +936,9 @@ async def extrato_mercado_pago(
         pagamentos_loja.extend(vendas_point_confirmadas(
             db, conta.lojamercadopago_id, filtro_lojas, inicio, fim, checkouts_exibidos,
         ))
+        pagamentos_loja = await completar_dados_financeiros_point(
+            pagamentos_loja, token=token, recebedor=str(conta.mercadopago_user_id),
+        )
     pagamentos_loja.sort(key=LinhaExtrato.data_ordenacao, reverse=True)
     pagina = pagamentos_loja[offset:offset + 50]
     checkouts_pagina = [linha.checkout for linha in pagina if linha.checkout is not None]

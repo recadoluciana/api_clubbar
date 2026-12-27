@@ -1,8 +1,11 @@
+import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
+from fastapi import HTTPException
 from sqlalchemy import and_, inspect, literal, or_
 from sqlalchemy.orm import Session
 
@@ -11,7 +14,9 @@ from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.pagvenda import PagVenda
 from app.models.venda import Venda
-from app.services.mercado_pago_point import PAGAMENTO
+from app.services.extrato_mercado_pago_service import valores_liquido_e_estorno
+from app.services.mercado_pago_point import ORDER_ID, PAGAMENTO, consultar_order
+from app.services.mercado_pago_service import buscar_pagamento_por_id
 
 
 CLIENTE_BALCAO = 'Consumidor não identificado'
@@ -162,8 +167,7 @@ def vendas_point_confirmadas(
         metodo, tipo = MEIOS_POINT.get(meio, ('point', None))
         status = ('refunded' if checkout.status == 'REEMBOLSADO' else
                   'approved' if situacao == 'PAGA' else 'cancelled')
-        # Uma order confirmada pode não estar indexada na Payments API. O
-        # registro local garante o bruto; o líquido e a liberação ficam ausentes.
+        # Uma order confirmada pode estar ausente da busca geral de pagamentos.
         pagamento = {
             'id': checkout.payment_id,
             'date_created': checkout.dtcriacao.replace(tzinfo=timezone.utc).isoformat(),
@@ -175,3 +179,86 @@ def vendas_point_confirmadas(
         }
         linhas.append(LinhaExtrato(pagamento, checkout.loja_id, 'PRODUTO', checkout, presencial=True))
     return linhas
+
+
+def _id_numerico(valor) -> str | None:
+    texto = str(valor or '')
+    return texto if texto.isascii() and texto.isdecimal() else None
+
+
+async def _id_pagamento_point(linha: LinhaExtrato, token: str) -> str | None:
+    identificador = str(linha.pagamento.get('id') or '')
+    numero = _id_numerico(identificador)
+    checkout = linha.checkout
+    if numero or not checkout or not identificador.startswith('PAY'):
+        return numero
+
+    # Pedidos antigos podem guardar o ID PAY da order em vez da referência numérica.
+    order_id = checkout.preference_id or ''
+    if not ORDER_ID.fullmatch(order_id):
+        return None
+    ordem = await consultar_order(token, order_id)
+    if (ordem.get('id') != order_id or ordem.get('type') != 'point'
+            or ordem.get('external_reference') != checkout.external_reference):
+        return None
+    for pagamento in (ordem.get('transactions') or {}).get('payments') or []:
+        if pagamento.get('id') == identificador:
+            return _id_numerico(pagamento.get('reference_id'))
+    return None
+
+
+async def completar_dados_financeiros_point(
+    linhas: list[LinhaExtrato], *, token: str, recebedor: str,
+) -> list[LinhaExtrato]:
+    pendentes = [
+        linha for linha in linhas if linha.presencial and linha.pagamento.get('status') == 'approved'
+        and None in valores_liquido_e_estorno(linha.pagamento)
+    ]
+    if not pendentes:
+        return linhas
+
+    limite = asyncio.Semaphore(8)
+
+    async def completar(linha: LinhaExtrato) -> None:
+        async with limite:
+            try:
+                numero = await _id_pagamento_point(linha, token)
+                if not numero:
+                    return
+                dados = await buscar_pagamento_por_id(access_token=token, payment_id=numero)
+            except (HTTPException, httpx.RequestError, ValueError):
+                return
+        if (not isinstance(dados, dict) or _id_numerico(dados.get('id')) != numero
+                or str(dados.get('collector_id')) != recebedor):
+            return
+
+        for campo in (
+            'id', 'status', 'transaction_amount_refunded', 'fee_details', 'charges_details',
+            'money_release_date', 'money_release_status', 'installments', 'payment_method_id', 'payment_type_id',
+        ):
+            if dados.get(campo) is not None:
+                linha.pagamento[campo] = dados[campo]
+        detalhes = dados.get('transaction_details')
+        if isinstance(detalhes, dict):
+            anteriores = linha.pagamento.get('transaction_details')
+            linha.pagamento['transaction_details'] = {
+                **(anteriores if isinstance(anteriores, dict) else {}),
+                **{campo: valor for campo, valor in detalhes.items() if valor is not None},
+            }
+
+    try:
+        async with asyncio.timeout(8):
+            await asyncio.gather(*(completar(linha) for linha in pendentes))
+    except TimeoutError:
+        # Preserve as consultas que terminaram. O resumo sinaliza dados incompletos.
+        pass
+
+    por_id = {}
+    sem_id = []
+    for linha in linhas:
+        numero = str(linha.pagamento.get('id') or '')
+        if not numero:
+            sem_id.append(linha)
+        elif numero not in por_id or (linha.checkout is not None and por_id[numero].checkout is None):
+            por_id[numero] = linha
+    return [*por_id.values(), *sem_id]

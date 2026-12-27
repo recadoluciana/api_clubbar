@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from app.models.cliente import Cliente
 from app.routers.titularfinanceiro import extrato_mercado_pago
-from app.services.extrato_mercado_pago_point import VinculoCaixa, vendas_point_confirmadas
+from app.services.extrato_mercado_pago_point import (
+    LinhaExtrato, VinculoCaixa, completar_dados_financeiros_point, vendas_point_confirmadas,
+)
 from app.services.extrato_mercado_pago_service import resumir_vendas_pagamentos
 
 
@@ -152,6 +154,77 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(venda.loja_id, 10)
         self.assertIsNone(resumir_vendas_pagamentos([venda.pagamento])['liquido'])
         self.assertEqual(vendas_point_confirmadas(db, 14, True, dia, dia, vistos), [])
+
+    @patch('app.routers.titularfinanceiro.httpx.AsyncClient')
+    @patch('app.routers.titularfinanceiro.obter_token_loja', new_callable=AsyncMock)
+    @patch('app.routers.titularfinanceiro._resolver_titular')
+    async def test_extrato_consulta_point_por_id_quando_ausente_da_busca(self, resolver, token, cliente):
+        resolver.return_value = (None, SimpleNamespace(loja_id=10))
+        token.return_value = ('token-teste', SimpleNamespace(lojamercadopago_id=14, mercadopago_user_id='500'))
+        itens = [
+            {'id': numero, 'status': 'approved', 'transaction_amount': bruto,
+             'transaction_amount_refunded': 0, 'transaction_details': {'net_received_amount': liquido}}
+            for numero, bruto, liquido in [(1, 7, 6.97), (2, 35, 34.83), (3, 7, 6.66), (4, 7, 6.66)]
+        ]
+        venda_point = {
+            'id': 197639653586, 'collector_id': 500, 'status': 'approved', 'transaction_amount': 7,
+            'transaction_amount_refunded': 0, 'transaction_details': {'net_received_amount': 6.74},
+            'fee_details': [{'type': 'mercadopago_fee', 'amount': 0.26}], 'money_release_status': 'released',
+            'date_created': '2026-12-26T23:25:00-03:00',
+        }
+        consulta = AsyncMock(side_effect=[
+            SimpleNamespace(is_error=False, json=lambda: {'results': itens, 'paging': {'total': len(itens)}}),
+            SimpleNamespace(is_error=False, status_code=200, json=lambda: venda_point),
+        ])
+        cliente.return_value.__aenter__.return_value.get = consulta
+        db = unittest.mock.MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = [
+            SimpleNamespace(checkout_mercadopago_id=item['id'], payment_id=str(item['id']), loja_id=10,
+                            external_reference=None, carrinho_id=5, reserva_ingresso_id=None, venda_id=None,
+                            cliente_id=None)
+            for item in itens
+        ]
+        checkout_point = SimpleNamespace(
+            checkout_mercadopago_id=12, payment_id='197639653586', status='PAGO',
+            dtcriacao=datetime(2026, 12, 27, 2, 24), valor=Decimal('7.00'), loja_id=10,
+            venda_id=None, reserva_ingresso_id=None, cliente_id=None,
+        )
+        db.query.return_value.join.return_value.outerjoin.return_value.filter.return_value.all.return_value = [
+            (checkout_point, 'PAGA', 'CREDITO'),
+        ]
+        with (patch('app.routers.titularfinanceiro.caixas_point_da_conta', return_value={}),
+              patch('app.routers.titularfinanceiro.obter_dados_titular', new=AsyncMock(return_value={}))):
+            resultado = await extrato_mercado_pago(
+                8, 10, date(2026, 12, 26), date(2026, 12, 27), 0, db,
+                {'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 8, 'loja_id': 10},
+            )
+        self.assertEqual(consulta.await_count, 2)
+        self.assertTrue(consulta.await_args.args[0].endswith('/v1/payments/197639653586'))
+        self.assertEqual(resultado['total'], 5)
+        self.assertEqual(resultado['resumo'], {'bruto': 63, 'liquido': 61.86, 'reembolso_parcial': False})
+        venda = resultado['pagamentos'][0]
+        self.assertEqual(venda['id'], '197639653586')
+        self.assertEqual(venda['data'], '2026-12-27T02:24:00+00:00')
+        self.assertEqual(venda['liquido_recebido'], 6.74)
+        self.assertEqual(venda['situacao_liberacao'], 'released')
+
+    async def test_referencia_de_order_point_antiga_respeita_conta_recebedora(self):
+        checkout = SimpleNamespace(preference_id='ORD0000111122223333', external_reference='CBPOINT-VENDA')
+        linha = LinhaExtrato({'id': 'PAY01ABCDEF', 'status': 'approved', 'transaction_amount': 7},
+                            10, 'PRODUTO', checkout, presencial=True)
+        ordem = {'id': checkout.preference_id, 'type': 'point', 'external_reference': checkout.external_reference,
+                 'transactions': {'payments': [{'id': 'PAY01ABCDEF', 'reference_id': '123'}]}}
+        pagamento = {'id': 123, 'collector_id': 999, 'status': 'approved', 'transaction_amount_refunded': 0,
+                     'transaction_details': {'net_received_amount': 6.74}}
+        with (patch('app.services.extrato_mercado_pago_point.consultar_order', new=AsyncMock(return_value=ordem)),
+              patch('app.services.extrato_mercado_pago_point.buscar_pagamento_por_id', new=AsyncMock(return_value=pagamento)) as buscar):
+            linhas = await completar_dados_financeiros_point([linha], token='token', recebedor='500')
+            buscar.assert_awaited_once_with(access_token='token', payment_id='123')
+            self.assertIsNone(resumir_vendas_pagamentos(item.pagamento for item in linhas)['liquido'])
+            pagamento['collector_id'] = 500
+            linhas = await completar_dados_financeiros_point([linha], token='token', recebedor='500')
+        self.assertEqual(linhas[0].pagamento['id'], 123)
+        self.assertEqual(resumir_vendas_pagamentos(item.pagamento for item in linhas)['liquido'], 6.74)
 
 
 class FiltroExtratoTitularTest(unittest.TestCase):
