@@ -12,6 +12,7 @@ from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.itvenda import ItVenda
 from app.models.loja import Loja
+from app.models.pagvenda import PagVenda
 from app.models.produto import Produto
 from app.models.venda import Venda
 from app.routers.acompanhamento_vendas import vendas_produtos_no_periodo
@@ -21,7 +22,7 @@ from app.services.extrato_mercado_pago_point import LinhaExtrato
 class VendasProdutosPeriodoTest(IsolatedAsyncioTestCase):
     def setUp(self):
         engine = create_engine('sqlite://')
-        for modelo in (Loja, Cliente, Venda, Produto, ItVenda, CheckoutMercadoPago):
+        for modelo in (Loja, Cliente, Venda, Produto, ItVenda, CheckoutMercadoPago, PagVenda):
             modelo.__table__.create(engine)
         self.db = Session(engine)
         self.addCleanup(engine.dispose)
@@ -87,6 +88,62 @@ class VendasProdutosPeriodoTest(IsolatedAsyncioTestCase):
             self.assertEqual(segunda['resumo']['vendas_sem_liquido'], 1)
             self.assertIsNone(segunda['resumo']['liquido'])
 
+    async def test_conta_atual_exclui_conta_anterior_e_soma_os_sete_pagamentos(self):
+        valores = [(101, 35, 34.83), (102, 7, 6.74), (107, 7, 6.97), (108, 7, 6.74),
+                   (109, 7, 6.97), (110, 7, 6.66), (111, 7, 6.66)]
+        for posicao, (venda_id, bruto, _) in enumerate(valores, start=1):
+            if posicao <= 2:
+                checkout = self.db.get(CheckoutMercadoPago, posicao)
+            else:
+                self.db.add(Venda(venda_id=venda_id, organizacao_id=1, loja_id=10, cliente_id=1,
+                                  tipovenda='PRODUTO', sitvenda='PAGA', totalvenda=bruto,
+                                  dtcriacao=datetime(2026, 12, 26, 23, posicao)))
+                checkout = CheckoutMercadoPago(
+                    checkout_mercadopago_id=posicao, venda_id=venda_id, lojamercadopago_id=14, loja_id=10,
+                    cliente_id=1, preference_id=f'pref-{posicao}', external_reference=f'ref-{posicao}', valor=bruto,
+                )
+                self.db.add(checkout)
+            checkout.status = 'PAGO' if posicao == 1 else 'APPROVED'
+            checkout.payment_id = str(venda_id)
+
+        self.db.add_all([
+            Venda(venda_id=150, organizacao_id=1, loja_id=10, tipovenda='PRODUTO', sitvenda='PAGA',
+                  totalvenda=30, dtcriacao=datetime(2026, 12, 26, 21)),
+            CheckoutMercadoPago(checkout_mercadopago_id=50, venda_id=150, lojamercadopago_id=15, loja_id=10,
+                               cliente_id=1, preference_id='pref-50', external_reference='ref-50',
+                               valor=30, payment_id='150', status='APPROVED'),
+            CheckoutMercadoPago(checkout_mercadopago_id=51, venda_id=150, lojamercadopago_id=14, loja_id=10,
+                               cliente_id=1, preference_id='pref-51', external_reference='ref-51',
+                               valor=30, payment_id='151', status='REJECTED'),
+            CheckoutMercadoPago(checkout_mercadopago_id=52, venda_id=106, lojamercadopago_id=14, loja_id=11,
+                               cliente_id=1, preference_id='pref-52', external_reference='ref-52',
+                               valor=7, payment_id='106', status='APPROVED'),
+        ])
+        self.db.commit()
+
+        conta = SimpleNamespace(lojamercadopago_id=14, organizacao_id=1, mercadopago_user_id='500')
+        pagamentos = [
+            {'id': id_, 'status': 'approved', 'transaction_amount': bruto, 'transaction_amount_refunded': 0,
+             'transaction_details': {'net_received_amount': liquido}}
+            for id_, bruto, liquido in [*valores, (106, 7, 6.74), (150, 30, 29)]
+        ]
+        with (patch('app.services.vendas_produtos_periodo.obter_token_loja',
+                    new=AsyncMock(return_value=('teste', conta))) as token,
+              patch('app.services.extrato_mercado_pago_consulta.httpx.AsyncClient') as cliente):
+            cliente.return_value.__aenter__.return_value.get = AsyncMock(return_value=SimpleNamespace(
+                is_error=False, json=lambda: {'results': pagamentos, 'paging': {'total': len(pagamentos)}},
+            ))
+            resultado = await vendas_produtos_no_periodo(
+                self.dia, self.dia, 10, 3, 0, self.db, self.admin, somente_conta_atual=True,
+            )
+        token.assert_awaited_once_with(self.db, 10)
+        self.assertTrue(resultado['possui_mais'])
+        self.assertEqual(len(resultado['vendas']), 3)
+        self.assertEqual(resultado['resumo'], {
+            'quantidade': 7, 'bruto': 77, 'liquido': 75.57,
+            'vendas_sem_liquido': 0, 'pode_ver_liquido': True,
+        })
+
     async def test_gerente_ve_cupons_da_sua_loja_sem_dados_da_conta(self):
         gerente = {**self.admin, 'dscargo': 'MANAGER', 'loja_id': 10}
         with patch('app.services.vendas_produtos_periodo.obter_token_loja', new_callable=AsyncMock) as token:
@@ -96,4 +153,9 @@ class VendasProdutosPeriodoTest(IsolatedAsyncioTestCase):
         self.assertEqual([venda['id'] for venda in resultado['vendas']], [102, 101])
         with self.assertRaises(HTTPException) as erro:
             await vendas_produtos_no_periodo(self.dia, self.dia, 11, 30, 0, self.db, gerente)
+        self.assertEqual(erro.exception.status_code, 403)
+        with self.assertRaises(HTTPException) as erro:
+            await vendas_produtos_no_periodo(
+                self.dia, self.dia, 10, 30, 0, self.db, gerente, somente_conta_atual=True,
+            )
         self.assertEqual(erro.exception.status_code, 403)

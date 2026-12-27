@@ -4,12 +4,13 @@ from decimal import Decimal
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import exists, func
 from sqlalchemy.orm import Session
 
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.itvenda import ItVenda
+from app.models.lojamercadopago import LojaMercadoPago
 from app.models.produto import Produto
 from app.models.venda import Venda
 from app.services.extrato_mercado_pago_consulta import buscar_linhas_extrato
@@ -20,16 +21,20 @@ from app.utils.datetime_utils import FUSO_BRASIL, iso_utc
 
 async def _liquidos_mercado_pago(
     db: Session, organizacao_id: int, loja_id: int, vendas, inicio: date, fim: date,
+    credencial_atual: tuple[str, LojaMercadoPago] | None = None,
 ) -> dict[int, float]:
     checkout = CheckoutMercadoPago
     filtro = (checkout.loja_id == loja_id) & (checkout.venda_id.in_(vendas))
-    contas = db.query(checkout.lojamercadopago_id).filter(
-        filtro, checkout.lojamercadopago_id.isnot(None),
-    ).distinct().all()
+    if credencial_atual is None:
+        contas = [conta_id for conta_id, in db.query(checkout.lojamercadopago_id).filter(
+            filtro, checkout.lojamercadopago_id.isnot(None),
+        ).distinct().all()]
+    else:
+        contas = [credencial_atual[1].lojamercadopago_id]
     por_venda = defaultdict(dict)
-    for conta_id, in contas:
+    for conta_id in contas:
         try:
-            token, conta = await obter_token_loja(db, loja_id, lojamercadopago_id=conta_id)
+            token, conta = credencial_atual or await obter_token_loja(db, loja_id, lojamercadopago_id=conta_id)
             if conta.organizacao_id != organizacao_id or not conta.mercadopago_user_id:
                 continue
             linhas = await buscar_linhas_extrato(
@@ -86,7 +91,7 @@ def _itens_por_venda(db: Session, vendas: list[int]) -> dict[int, list[dict]]:
 
 async def consultar_vendas_produtos(
     db: Session, *, organizacao_id: int, loja_id: int, inicio: date, fim: date,
-    limite: int, offset: int, pode_ver_liquido: bool,
+    limite: int, offset: int, pode_ver_liquido: bool, somente_conta_atual: bool = False,
 ) -> dict:
     vendas = db.query(Venda).filter(
         Venda.organizacao_id == organizacao_id, Venda.loja_id == loja_id,
@@ -94,6 +99,20 @@ async def consultar_vendas_produtos(
         Venda.dtcriacao >= datetime.combine(inicio, time.min),
         Venda.dtcriacao < datetime.combine(fim + timedelta(days=1), time.min),
     )
+    credencial_atual = None
+    if somente_conta_atual:
+        credencial_atual = await obter_token_loja(db, loja_id)
+        conta = credencial_atual[1]
+        if conta.organizacao_id != organizacao_id or not conta.mercadopago_user_id:
+            raise HTTPException(409, 'A conta atual do Mercado Pago não está disponível.')
+        checkout = CheckoutMercadoPago
+        vendas = vendas.filter(exists().where(
+            checkout.venda_id == Venda.venda_id,
+            checkout.loja_id == loja_id,
+            checkout.lojamercadopago_id == conta.lojamercadopago_id,
+            checkout.payment_id.isnot(None),
+            checkout.status.in_(['APPROVED', 'PAID', 'PAGO']),
+        ))
     total, bruto = vendas.with_entities(func.count(Venda.venda_id), func.sum(Venda.totalvenda)).one()
     pagina = vendas.with_entities(Venda, Cliente.nmcliente, Cliente.cliente_padrao).outerjoin(
         Cliente, Cliente.cliente_id == Venda.cliente_id,
@@ -103,6 +122,7 @@ async def consultar_vendas_produtos(
     if pode_ver_liquido and total:
         liquidos = await _liquidos_mercado_pago(
             db, organizacao_id, loja_id, vendas.with_entities(Venda.venda_id).statement, inicio, fim,
+            credencial_atual=credencial_atual,
         )
 
     faltantes = total - len(liquidos) if pode_ver_liquido else None
