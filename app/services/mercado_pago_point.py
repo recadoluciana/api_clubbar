@@ -10,6 +10,8 @@ from app.core.config import MERCADO_PAGO_API_BASE_URL
 
 ORDER_ID = re.compile(r"ORD[A-Z0-9]{10,100}")
 PREFIXO_REFERENCIA = "CBPOINT"
+PREFIXO_PEDIDO = f"{PREFIXO_REFERENCIA}-"
+PREFIXO_PIX = f"{PREFIXO_PEDIDO}PIX-"
 PAGAMENTO = "POINT"
 
 
@@ -48,7 +50,13 @@ async def listar_terminais(token: str) -> list[dict]:
             return terminais
 
 
-async def criar_order(token: str, *, referencia: str, terminal_id: str, valor: Decimal) -> dict:
+async def criar_order(
+    token: str, *, referencia: str, terminal_id: str, valor: Decimal,
+    descricao: str = "Clubbar Frente de Caixa",
+) -> dict:
+    config = {"point": {"terminal_id": terminal_id}}
+    if referencia.startswith(PREFIXO_PIX):
+        config["payment_method"] = {"default_type": "qr"}
     return await _requisicao(
         token, "POST", "/v1/orders",
         headers={"X-Idempotency-Key": referencia},
@@ -57,8 +65,8 @@ async def criar_order(token: str, *, referencia: str, terminal_id: str, valor: D
             "external_reference": referencia,
             "expiration_time": "PT5M",
             "transactions": {"payments": [{"amount": f"{valor:.2f}"}]},
-            "config": {"point": {"terminal_id": terminal_id}},
-            "description": "Clubbar Frente de Caixa",
+            "config": config,
+            "description": descricao,
         },
     )
 
