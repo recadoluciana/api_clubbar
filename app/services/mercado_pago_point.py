@@ -97,15 +97,17 @@ async def consultar_order(token: str, order_id: str) -> dict:
     return await _requisicao(token, "GET", f"{CAMINHO_ORDENS}/{order_id}")
 
 
-async def enviar_impressao(token: str, *, terminal_id: str, referencia: str, imagem_base64: str) -> str:
+async def enviar_impressao(
+    token: str, *, terminal_id: str, referencia: str, subtipo: str, conteudo: str,
+) -> str:
     dados = await _requisicao(
         token, "POST", CAMINHO_IMPRESSOES,
         headers={"X-Idempotency-Key": referencia},
         json={
             "type": "print",
             "external_reference": referencia,
-            "config": {"point": {"terminal_id": terminal_id, "subtype": "image"}},
-            "content": imagem_base64,
+            "config": {"point": {"terminal_id": terminal_id, "subtype": subtipo}},
+            "content": conteudo,
         },
     )
     acao_id = dados.get("id")
@@ -114,7 +116,7 @@ async def enviar_impressao(token: str, *, terminal_id: str, referencia: str, ima
     return acao_id
 
 
-async def consultar_impressao(token: str, *, acao_id: str, terminal_id: str) -> str:
+async def consultar_impressao(token: str, *, acao_id: str, terminal_id: str) -> tuple[str, str | None]:
     dados = await _requisicao(token, "GET", f"{CAMINHO_IMPRESSOES}/{quote(acao_id, safe='')}")
     terminal = ((dados.get("config") or {}).get("point") or {}).get("terminal_id")
     status = dados.get("status")
@@ -123,7 +125,8 @@ async def consultar_impressao(token: str, *, acao_id: str, terminal_id: str) -> 
         or not isinstance(status, str) or not status
     ):
         raise HTTPException(503, "O Mercado Pago não confirmou o estado da impressão.")
-    return status
+    referencia = dados.get("external_reference")
+    return status, referencia if isinstance(referencia, str) else None
 
 
 async def recuperar_order(token: str, referencia: str, criada_em: datetime) -> dict | None:
