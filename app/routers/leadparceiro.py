@@ -10,7 +10,7 @@ from app.services.contrato_automatico import (
     garantir_contrato,
 )
 from app.services.endereco_lead import validar_cep_lead
-from app.services.usuarios_operacionais import PERFIS_PADRAO, dominio_disponivel
+from app.services.usuarios_operacionais import PERFIS_CONVERSAO, dominio_disponivel
 import re
 import secrets
 import traceback
@@ -1065,7 +1065,7 @@ async def converter_lead_em_parceiro(
         usuarios_operacionais = []
         perfis = [
             (f"{prefixo}@{dominio_loja}", cargo, nome)
-            for prefixo, cargo, nome in PERFIS_PADRAO
+            for prefixo, cargo, nome in PERFIS_CONVERSAO
         ]
         for email_operacional, cargo, nome_cargo in perfis:
             if db.query(Usuario).filter(Usuario.emailuser == email_operacional).first():

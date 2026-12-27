@@ -15,13 +15,23 @@ def iniciais_loja(nome: str) -> str:
 
 PREFIXO_CAIXA = "caixa1"
 
-
-PERFIS_PADRAO = (
-    ("b1", "BARMAN", "Barman 1"),
-    ("b2", "BARMAN", "Barman 2"),
+_PERFIS_COMUNS = (
     ("tk1", "TICKETMAN", "Ticketman 1"),
     ("m1", "MOTOBOY", "Motoboy 1"),
     (PREFIXO_CAIXA, "CASHIER", "Cashier"),
+)
+
+# O script de padronização usa os logins das lojas já existentes.
+PERFIS_PADRAO = (
+    ("b1", "BARMAN", "Barman 1"),
+    ("b2", "BARMAN", "Barman 2"),
+    *_PERFIS_COMUNS,
+)
+
+PERFIS_CONVERSAO = (
+    ("b1", "BARMAN", "Bartender 1"),
+    ("s1", "WAITER", "Server 1"),
+    *_PERFIS_COMUNS,
 )
 
 
@@ -34,6 +44,9 @@ def dominio_disponivel(nome, loja_id, email_em_uso):
     iniciais = iniciais_loja(nome)
     for sufixo in ("", str(loja_id)):
         dominio = f"{iniciais}{sufixo}.com"
-        if all(not email_em_uso(f"{prefixo}@{dominio}") for prefixo, _, _ in PERFIS_PADRAO):
+        if all(
+            not email_em_uso(f"{prefixo}@{dominio}")
+            for prefixo, _, _ in PERFIS_CONVERSAO
+        ):
             return dominio
     raise ValueError("Não foi possível gerar logins únicos para esta loja.")
