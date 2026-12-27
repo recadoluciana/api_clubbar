@@ -1,5 +1,6 @@
 import unittest
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models.cliente import Cliente
 from app.routers.titularfinanceiro import extrato_mercado_pago
+from app.services.extrato_mercado_pago_point import vendas_point_confirmadas
 from app.services.extrato_mercado_pago_service import resumir_vendas_pagamentos
 
 
@@ -98,6 +100,57 @@ class ExtratoMercadoPagoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(resultado['pagamentos']), 1)
         self.assertEqual(resultado['resumo']['bruto'], 102)
         self.assertEqual(resultado['resumo']['liquido'], 51)
+
+    @patch('app.routers.titularfinanceiro.httpx.AsyncClient')
+    @patch('app.routers.titularfinanceiro.obter_token_loja', new_callable=AsyncMock)
+    @patch('app.routers.titularfinanceiro._resolver_titular')
+    async def test_pix_presencial_do_caixa_vinculado_aparece_uma_so_vez(self, resolver, token, cliente):
+        resolver.return_value = (None, SimpleNamespace(loja_id=10))
+        token.return_value = ('segredo', SimpleNamespace(lojamercadopago_id=14, mercadopago_user_id='500'))
+        pix = {
+            'id': 111, 'collector_id': 500, 'store_id': '50', 'pos_id': '51',
+            'transaction_amount': 35, 'transaction_amount_refunded': 0,
+            'payment_method_id': 'pix', 'status': 'approved',
+            'point_of_interaction': {'type': 'INSTORE'},
+            'transaction_details': {'net_received_amount': 34.83},
+        }
+        itens = [pix, pix, {**pix, 'id': 112, 'pos_id': '999'}, {**pix, 'id': 113, 'collector_id': 999}]
+        cliente.return_value.__aenter__.return_value.get = AsyncMock(return_value=SimpleNamespace(
+            is_error=False, json=lambda: {'results': itens, 'paging': {'total': len(itens)}},
+        ))
+        db = unittest.mock.MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = []
+        with (
+            patch('app.routers.titularfinanceiro.caixas_point_da_conta', return_value={('50', '51'): 10}),
+            patch('app.routers.titularfinanceiro.vendas_point_confirmadas', return_value=[]),
+            patch('app.routers.titularfinanceiro.obter_dados_titular', new=AsyncMock(return_value={})),
+        ):
+            resultado = await extrato_mercado_pago(8, 10, date(2026, 12, 26), date(2026, 12, 26), 0, db,
+                {'role': 'usuario', 'dscargo': 'ADMIN', 'organizacao_id': 8, 'loja_id': 10})
+        self.assertEqual(resultado['total'], 1)
+        pagamento, = resultado['pagamentos']
+        self.assertEqual((pagamento['id'], pagamento['loja_id'], pagamento['descricao']), ('111', 10, 'Pix presencial'))
+        self.assertEqual(pagamento['nome_cliente_cadastrado'], 'Consumidor não identificado')
+        self.assertEqual(pagamento['itens'], [])
+        self.assertEqual(resultado['resumo']['liquido'], 34.83)
+
+    def test_venda_point_local_ainda_ausente_da_payments_api(self):
+        checkout = SimpleNamespace(
+            checkout_mercadopago_id=8, payment_id='PAY01ABCDEF', status='PAGO',
+            dtcriacao=datetime(2026, 12, 27, 0, 50), valor=Decimal('35.00'), loja_id=10,
+        )
+        db = unittest.mock.MagicMock()
+        db.query.return_value.join.return_value.outerjoin.return_value.filter.return_value.all.return_value = [
+            (checkout, 'PAGA', 'CREDITO'), (checkout, 'PAGA', 'CREDITO'),
+        ]
+        vistos = set()
+        dia = date(2026, 12, 26)
+        venda, = vendas_point_confirmadas(db, 14, True, dia, dia, vistos)
+        self.assertEqual(venda.pagamento['id'], 'PAY01ABCDEF')
+        self.assertEqual(venda.pagamento['payment_type_id'], 'credit_card')
+        self.assertEqual(venda.loja_id, 10)
+        self.assertIsNone(resumir_vendas_pagamentos([venda.pagamento])['liquido'])
+        self.assertEqual(vendas_point_confirmadas(db, 14, True, dia, dia, vistos), [])
 
 
 class FiltroExtratoTitularTest(unittest.TestCase):

@@ -27,8 +27,13 @@ from app.models.contratolead import LeadEstabelecimentoContrato
 from app.services.publicacao_pendente_service import publicar_conteudos_aguardando_asaas
 from app.services.titular_financeiro_service import sincronizar_integracao_asaas_da_loja, ambiente_asaas
 from app.services.mercado_pago_service import obter_token_loja, buscar_pagamento_por_id, cancelar_pagamento_por_id
+from app.services.extrato_mercado_pago_point import (
+    CLIENTE_BALCAO, LinhaExtrato, caixas_point_da_conta,
+    pagamentos_presenciais_sem_checkout, vendas_point_confirmadas,
+)
 from app.services.extrato_mercado_pago_service import detalhes_financeiros_pagamento, comparar_repasse_ingresso, resumir_vendas_pagamentos
 from app.services.mercado_pago_oauth_service import obter_dados_titular
+from app.services.mercado_pago_point import ORDER_ID, PAGAMENTO
 from app.models.titularfinanceiro import TitularFinanceiro
 from app.models.lojamercadopago import LojaMercadoPago
 from app.utils.documento import normalizar_cpf_cnpj
@@ -811,14 +816,17 @@ def contas_extrato_mercado_pago(organizacao_id: int, loja_id: int, db: Session =
     return [{'id': c.lojamercadopago_id, 'nome': c.mercadopago_nome, 'conta': c.mercadopago_user_id, 'status': c.statusintegracao, 'disponivel': bool(c.access_token_criptografado)} for c in contas]
 
 
-def _filtro_lojas_extrato(db, organizacao_id, titularfinanceiro_id, loja_id, loja_escopo):
-    if titularfinanceiro_id is None or loja_escopo is not None:
-        return CheckoutMercadoPago.loja_id == loja_id
-    lojas_titular = db.query(Loja.loja_id).filter(
+def _lojas_do_titular_extrato(db, organizacao_id, titularfinanceiro_id):
+    return db.query(Loja.loja_id).filter(
         Loja.organizacao_id == organizacao_id,
         Loja.titularfinanceiro_id == titularfinanceiro_id,
     )
-    return CheckoutMercadoPago.loja_id.in_(lojas_titular)
+
+
+def _filtro_lojas_extrato(db, organizacao_id, titularfinanceiro_id, loja_id, loja_escopo):
+    if titularfinanceiro_id is None or loja_escopo is not None:
+        return CheckoutMercadoPago.loja_id == loja_id
+    return CheckoutMercadoPago.loja_id.in_(_lojas_do_titular_extrato(db, organizacao_id, titularfinanceiro_id))
 
 
 @router.get('/organizacao/{organizacao_id}/extrato-mercado-pago')
@@ -849,8 +857,16 @@ async def extrato_mercado_pago(
     inicio, fim = data_inicio or date(hoje.year, hoje.month, 1), data_fim or hoje
     if inicio > fim or offset < 0 or offset > 10000:
         raise HTTPException(422, 'Período ou paginação inválida.')
+    loja_escopo = payload.get('loja_id')
+    filtro_lojas = _filtro_lojas_extrato(db, organizacao_id, titularfinanceiro_id, loja.loja_id, loja_escopo)
+    caixas = caixas_point_da_conta(db, conta)
+    lojas_permitidas = {loja.loja_id}
+    if caixas and titularfinanceiro_id is not None and loja_escopo is None:
+        lojas_permitidas = {loja_id for loja_id, in _lojas_do_titular_extrato(db, organizacao_id, titularfinanceiro_id).all()}
+    pagamentos_loja = []
+    ids_exibidos = set()
+    checkouts_exibidos = set()
     try:
-        pagamentos_loja = []
         cursor = 0
         async with httpx.AsyncClient(timeout=25) as cliente:
           while True:
@@ -869,26 +885,46 @@ async def extrato_mercado_pago(
             itens = [item for item in dados.get('results', []) if isinstance(item, dict)]
             ids = [str(item.get('id')) for item in itens if item.get('id')]
             refs = [str(item.get('external_reference')) for item in itens if item.get('external_reference')]
-            if ids or refs:
-                from sqlalchemy import or_
+            ordens = [str((item.get('order') or {}).get('id') or '') for item in itens if isinstance(item.get('order'), dict)]
+            ordens_point = [ordem for ordem in ordens if ORDER_ID.fullmatch(ordem)]
+            if ids or refs or ordens_point:
                 condicoes = []
                 if ids:
                     condicoes.append(CheckoutMercadoPago.payment_id.in_(ids))
                 if refs:
                     condicoes.append(CheckoutMercadoPago.external_reference.in_(refs))
-                filtro_lojas = _filtro_lojas_extrato(
-                    db, organizacao_id, titularfinanceiro_id, loja.loja_id, payload.get('loja_id'),
-                )
+                if ordens_point:
+                    condicoes.append(CheckoutMercadoPago.preference_id.in_(ordens_point))
                 checkouts = db.query(CheckoutMercadoPago).filter(
                     filtro_lojas, CheckoutMercadoPago.lojamercadopago_id == conta.lojamercadopago_id, or_(*condicoes),
                 ).all()
                 por_id = {str(c.payment_id): c for c in checkouts if c.payment_id}
                 por_ref = {str(c.external_reference): c for c in checkouts if c.external_reference}
+                por_ordem = {c.preference_id: c for c in checkouts if getattr(c, 'preference_id', None) in ordens_point}
+                nao_vinculados = []
                 for item in itens:
-                    checkout = por_id.get(str(item.get('id') or '')) or por_ref.get(str(item.get('external_reference') or ''))
+                    pagamento_id = str(item.get('id') or '')
+                    if pagamento_id in ids_exibidos:
+                        continue
+                    ordem = item.get('order') if isinstance(item.get('order'), dict) else {}
+                    checkout = (por_id.get(pagamento_id) or por_ref.get(str(item.get('external_reference') or ''))
+                                or por_ordem.get(str(ordem.get('id') or '')))
                     if checkout:
                         tipo = 'INGRESSO' if checkout.reserva_ingresso_id and not checkout.carrinho_id else 'PRODUTO' if checkout.carrinho_id and not checkout.reserva_ingresso_id else None
-                        pagamentos_loja.append((item, tipo, checkout))
+                        pagamentos_loja.append(LinhaExtrato(
+                            item, getattr(checkout, 'loja_id', None), tipo, checkout,
+                            presencial=getattr(checkout, 'metodo_solicitado', None) == PAGAMENTO,
+                        ))
+                        if pagamento_id:
+                            ids_exibidos.add(pagamento_id)
+                        checkouts_exibidos.add(getattr(checkout, 'checkout_mercadopago_id', None))
+                    elif caixas:
+                        nao_vinculados.append(item)
+                for linha in pagamentos_presenciais_sem_checkout(db, nao_vinculados, conta, caixas, lojas_permitidas):
+                    pagamento_id = str(linha.pagamento['id'])
+                    if pagamento_id not in ids_exibidos:
+                        pagamentos_loja.append(linha)
+                        ids_exibidos.add(pagamento_id)
             cursor += len(itens)
             if not itens or cursor >= int((dados.get('paging') or {}).get('total') or 0):
                 break
@@ -896,10 +932,16 @@ async def extrato_mercado_pago(
                 raise HTTPException(422, 'O período possui muitos pagamentos. Selecione um período menor.')
     except (httpx.RequestError, ValueError) as exc:
         raise HTTPException(502, 'Não foi possível consultar os pagamentos no Mercado Pago.') from exc
+    if conta.mercadopago_user_id:
+        pagamentos_loja.extend(vendas_point_confirmadas(
+            db, conta.lojamercadopago_id, filtro_lojas, inicio, fim, checkouts_exibidos,
+        ))
+    pagamentos_loja.sort(key=LinhaExtrato.data_ordenacao, reverse=True)
     pagina = pagamentos_loja[offset:offset + 50]
-    vendas = {c.venda_id for _, _, c in pagina if c.venda_id}
-    reservas = {c.reserva_ingresso_id for _, _, c in pagina if c.reserva_ingresso_id}
-    clientes = {c.cliente_id for _, _, c in pagina if c.cliente_id}
+    checkouts_pagina = [linha.checkout for linha in pagina if linha.checkout is not None]
+    vendas = {c.venda_id for c in checkouts_pagina if c.venda_id}
+    reservas = {c.reserva_ingresso_id for c in checkouts_pagina if c.reserva_ingresso_id}
+    clientes = {c.cliente_id for c in checkouts_pagina if c.cliente_id}
     nomes_clientes = {}
     if clientes:
         nomes_clientes = {
@@ -927,27 +969,36 @@ async def extrato_mercado_pago(
             eventos_por_reserva[reserva_id] = [{'nome': nome, 'quantidade': quantidade}]
             if valor_unitario is not None and Decimal(str(valor_unitario)) > 0 and quantidade and quantidade > 0:
                 valores_ingressos_por_reserva[reserva_id] = Decimal(str(valor_unitario)) * int(quantidade)
-    pagamentos = [{
-        'id': str(item.get('id') or ''), 'data': item.get('date_created'),
-        'descricao': item.get('description') or 'Pagamento',
-        'loja_id': getattr(checkout, 'loja_id', None),
-        'tipo_venda': tipo,
-        'itens': eventos_por_reserva.get(checkout.reserva_ingresso_id, []) if tipo == 'INGRESSO' else produtos_por_venda.get(checkout.venda_id, []),
-        'nome_cliente_cadastrado': nomes_clientes.get(checkout.cliente_id),
-        'nome_cliente': ' '.join(
-            str(parte).strip()
-            for parte in (
-                (item.get('payer') or {}).get('first_name'),
-                (item.get('payer') or {}).get('last_name'),
-            )
-            if str(parte or '').strip()
-        ) or None,
-        'status': item.get('status'),
-        'valor': item.get('transaction_amount'), 'estornado': item.get('transaction_amount_refunded'),
-        'metodo': item.get('payment_method_id'),
-        **detalhes_financeiros_pagamento(item),
-        **(comparar_repasse_ingresso(item, valores_ingressos_por_reserva.get(checkout.reserva_ingresso_id)) if tipo == 'INGRESSO' and checkout.venda_id in vendas_aptas_conciliacao else {}),
-    } for item, tipo, checkout in pagina]
+    pagamentos = []
+    for linha in pagina:
+        item, checkout, tipo = linha.pagamento, linha.checkout, linha.tipo_venda
+        venda_id = checkout.venda_id if checkout else None
+        reserva_id = checkout.reserva_ingresso_id if checkout else None
+        nome_cliente = nomes_clientes.get(checkout.cliente_id) if checkout else None
+        if linha.presencial and not nome_cliente:
+            nome_cliente = CLIENTE_BALCAO
+        pagador = item.get('payer') or {}
+        descricao = item.get('description') or 'Pagamento'
+        if checkout is None:
+            descricao = 'Pix presencial' if item.get('payment_method_id') == 'pix' else 'Pagamento presencial'
+        pagamentos.append({
+            'id': str(item.get('id') or ''), 'data': item.get('date_created'),
+            'descricao': descricao,
+            'loja_id': linha.loja_id,
+            'tipo_venda': tipo,
+            'itens': eventos_por_reserva.get(reserva_id, []) if tipo == 'INGRESSO' else produtos_por_venda.get(venda_id, []),
+            'nome_cliente_cadastrado': nome_cliente,
+            'nome_cliente': None if linha.presencial else ' '.join(
+                str(parte).strip() for parte in (pagador.get('first_name'), pagador.get('last_name'))
+                if str(parte or '').strip()
+            ) or None,
+            'status': item.get('status'),
+            'valor': item.get('transaction_amount'), 'estornado': item.get('transaction_amount_refunded'),
+            'metodo': item.get('payment_method_id'),
+            **detalhes_financeiros_pagamento(item),
+            **(comparar_repasse_ingresso(item, valores_ingressos_por_reserva.get(reserva_id))
+               if tipo == 'INGRESSO' and venda_id in vendas_aptas_conciliacao else {}),
+        })
     total = len(pagamentos_loja)
     nome_titular = None
     if conta.mercadopago_user_id:
@@ -958,7 +1009,7 @@ async def extrato_mercado_pago(
             pass
     return {'pagamentos': pagamentos, 'total': total, 'possui_mais': offset + len(pagamentos) < total, 'nome_titular_conta': nome_titular,
             'conta_extrato': {'id': conta.lojamercadopago_id, 'nome': getattr(conta, 'mercadopago_nome', None), 'conta': conta.mercadopago_user_id},
-            'resumo': resumir_vendas_pagamentos(item for item, _, _ in pagamentos_loja)}
+            'resumo': resumir_vendas_pagamentos(linha.pagamento for linha in pagamentos_loja)}
 
 
 @router.get("/organizacao/{organizacao_id}/extrato-asaas")
