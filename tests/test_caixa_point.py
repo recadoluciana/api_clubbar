@@ -1,5 +1,4 @@
 import json
-from base64 import b64decode
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -279,28 +278,26 @@ async def test_fichas_unitarias_da_point(
             assert len(reenvios) == 1
             assert reenvios[0].headers["x-idempotency-key"] == tentativa.headers["x-idempotency-key"]
 
-        tarefa_alternativa = next(t for t in tarefas if t.acao_id == "ACAO-4")
-        token_alternativo = db.get(ItVenda, tarefa_alternativa.itvenda_id).qrtokenitvenda
-        alternativa = json.loads(acoes["ACAO-4"].content)
-        assert alternativa["config"]["point"] == {"terminal_id": terminal_id, "subtype": "custom"}
-        assert alternativa["external_reference"] == acoes["ACAO-4"].headers["x-idempotency-key"]
-        assert 100 <= len(alternativa["content"]) <= 4096
-        assert "{w}Clubbar{/w}" in alternativa["content"]
-        assert f"Venda #{checkout.venda_id}" in alternativa["content"]
-        assert tarefa_alternativa.nome_produto in alternativa["content"]
-        assert f"{{qr}}{dados_qr_produto(token_alternativo)}{{/qr}}" in alternativa["content"]
-
+        primeira = json.loads(acoes["ACAO-3"].content)
+        reenvio = json.loads(acoes["ACAO-4"].content)
+        assert primeira["config"] == reenvio["config"]
+        assert primeira["content"] == reenvio["content"]
         for tarefa in tarefas:
-            acao_imagem = "ACAO-3" if tarefa.acao_id == "ACAO-4" else tarefa.acao_id
-            requisicao = acoes[acao_imagem]
+            requisicao = acoes[tarefa.acao_id]
             body = json.loads(requisicao.content)
             assert body["type"] == "print"
-            assert body["config"]["point"] == {"terminal_id": terminal_id, "subtype": "image"}
+            assert body["config"]["point"] == {"terminal_id": terminal_id, "subtype": "custom"}
             assert body["external_reference"] == requisicao.headers["x-idempotency-key"]
             token = db.get(ItVenda, tarefa.itvenda_id).qrtokenitvenda
+            assert 100 <= len(body["content"]) <= 4096
+            assert "{w}Clubbar{/w}" in body["content"]
+            assert f"Venda #{checkout.venda_id}" in body["content"]
+            assert tarefa.nome_produto in body["content"]
+            assert f"{{qr}}{dados_qr_produto(token)}{{/qr}}" in body["content"]
+
             with (
                 Image.open(BytesIO(gerar_qr_png(dados_qr_produto(token)))) as qr,
-                Image.open(BytesIO(b64decode(body["content"]))) as papel,
+                Image.open(BytesIO(impressao.gerar_ficha_png(tarefa.nome_produto, checkout.venda_id, token))) as papel,
             ):
                 assert papel.width == 384
                 assert papel.crop((0, 0, papel.width, 75)).getextrema() == (0, 255)
