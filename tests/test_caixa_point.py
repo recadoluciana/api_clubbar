@@ -150,13 +150,15 @@ def test_fila_de_impressao_e_criada_no_startup_da_api(monkeypatch, request):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("loja_id, status_final, trocar_vinculo", [
-    (10, "processed", False),
-    (20, "processed", False),
-    (20, "failed", False),
-    (20, "processed", True),
+@pytest.mark.parametrize("loja_id, status_final, trocar_vinculo, status_ficha_alternativa", [
+    (10, "processed", False, "processed"),
+    (20, "processed", False, "expired"),
+    (20, "failed", False, "processed"),
+    (20, "processed", True, "processed"),
 ])
-async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_final, trocar_vinculo):
+async def test_fichas_unitarias_da_point(
+    monkeypatch, request, loja_id, status_final, trocar_vinculo, status_ficha_alternativa,
+):
     engine = create_engine("sqlite://")
     request.addfinalizer(engine.dispose)
     modelos = (
@@ -179,11 +181,13 @@ async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_f
             assert acao_id in acoes and acao_id not in finalizadas
             primeira_consulta = acao_id not in consultas
             consultas[acao_id] = True
-            status = "on_terminal" if primeira_consulta else ("expired" if acao_id == "ACAO-3" else "processed")
+            desfechos = {"ACAO-3": "expired", "ACAO-4": status_ficha_alternativa}
+            status = "on_terminal" if primeira_consulta else desfechos.get(acao_id, "processed")
             if not primeira_consulta:
                 finalizadas[acao_id] = status
             return httpx.Response(200, json={
                 "id": acao_id, "type": "print", "status": status,
+                "external_reference": json.loads(acoes[acao_id].content)["external_reference"],
                 "config": {"point": {"terminal_id": terminal_id}},
             })
         assert requisicao.method == "POST"
@@ -266,17 +270,29 @@ async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_f
                 db.commit()
         assert len(requisicoes) == 6
         assert finalizadas["ACAO-3"] == "expired"
-        assert all(finalizadas[t.acao_id] == "processed" for t in tarefas)
+        assert finalizadas["ACAO-4"] == status_ficha_alternativa
+        assert all(finalizadas[t.acao_id] == "processed" for t in tarefas if t.acao_id != "ACAO-4")
         assert all(chamada.args[1:] == (loja_id, 2) for chamada in credencial.await_args_list)
         assert requisicoes[2].headers["x-idempotency-key"] != requisicoes[3].headers["x-idempotency-key"]
-        assert json.loads(requisicoes[2].content)["content"] == json.loads(requisicoes[3].content)["content"]
         for tentativa in requisicoes[:2]:
             reenvios = [r for r in requisicoes[4:] if r.content == tentativa.content]
             assert len(reenvios) == 1
             assert reenvios[0].headers["x-idempotency-key"] == tentativa.headers["x-idempotency-key"]
 
+        tarefa_alternativa = next(t for t in tarefas if t.acao_id == "ACAO-4")
+        token_alternativo = db.get(ItVenda, tarefa_alternativa.itvenda_id).qrtokenitvenda
+        alternativa = json.loads(acoes["ACAO-4"].content)
+        assert alternativa["config"]["point"] == {"terminal_id": terminal_id, "subtype": "custom"}
+        assert alternativa["external_reference"] == acoes["ACAO-4"].headers["x-idempotency-key"]
+        assert 100 <= len(alternativa["content"]) <= 4096
+        assert "{w}Clubbar{/w}" in alternativa["content"]
+        assert f"Venda #{checkout.venda_id}" in alternativa["content"]
+        assert tarefa_alternativa.nome_produto in alternativa["content"]
+        assert f"{{qr}}{dados_qr_produto(token_alternativo)}{{/qr}}" in alternativa["content"]
+
         for tarefa in tarefas:
-            requisicao = acoes[tarefa.acao_id]
+            acao_imagem = "ACAO-3" if tarefa.acao_id == "ACAO-4" else tarefa.acao_id
+            requisicao = acoes[acao_imagem]
             body = json.loads(requisicao.content)
             assert body["type"] == "print"
             assert body["config"]["point"] == {"terminal_id": terminal_id, "subtype": "image"}

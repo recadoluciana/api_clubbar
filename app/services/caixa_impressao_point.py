@@ -71,6 +71,16 @@ def gerar_ficha_png(produto: str, venda_id: int, token: str) -> bytes:
     return arquivo.getvalue()
 
 
+def _gerar_ficha_texto(produto: str, venda_id: int, token: str) -> str:
+    # Chaves no nome do produto poderiam ser interpretadas como tags da Point.
+    nome = produto.replace("{", "(").replace("}", ")")
+    return (
+        f"{{center}}{{w}}Clubbar{{/w}}{{br}}{{b}}{nome}{{/b}}{{br}}"
+        f"Venda #{venda_id}{{br}}Ficha de retirada{{br}}"
+        f"{{qr}}{dados_qr_produto(token)}{{/qr}}{{/center}}"
+    )
+
+
 def enfileirar_fichas(db: Session, checkout: CheckoutMercadoPago, tentativa: CaixaPagamentoPoint) -> None:
     if checkout.status != "PAGO" or not checkout.venda_id:
         return
@@ -154,8 +164,9 @@ async def _processar_uma(db: Session, agora: datetime) -> bool:
         with SessionLocal() as credenciais:
             token, _ = await obter_token_loja(credenciais, loja_id, checkout.lojamercadopago_id)
         referencia_base = f"{checkout.external_reference}/fichas/{tarefa.itvenda_id}"
+        referencia = str(uuid5(NAMESPACE_URL, referencia_base))
         if tarefa.acao_id:
-            status = await mp.consultar_impressao(
+            status, referencia_atual = await mp.consultar_impressao(
                 token, acao_id=tarefa.acao_id, terminal_id=terminal.terminal_id,
             )
             if status in {"processed", "failed", "canceled"}:
@@ -166,14 +177,22 @@ async def _processar_uma(db: Session, agora: datetime) -> bool:
             if status != "expired":
                 tarefa.tentar_em = agora + INTERVALO_CONSULTA
                 return True
-            # A ação anterior expirou. A próxima chave permanece estável
-            # mesmo se o retorno desse novo envio se perder.
-            referencia_base += f"/{tarefa.acao_id}"
-        referencia = str(uuid5(NAMESPACE_URL, referencia_base))
-        imagem = gerar_ficha_png(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
+            # Só a ação original pode ter um segundo envio. Recriar ações
+            # expiradas indefinidamente impede a Point de receber cobranças.
+            if referencia_atual != referencia:
+                tarefa.tentar_em = None
+                logger.warning("Impressão da ficha %s encerrada após expirar", tarefa.itvenda_id)
+                return True
+            referencia = str(uuid5(NAMESPACE_URL, f"{referencia_base}/{tarefa.acao_id}/texto"))
+            subtipo = "custom"
+            conteudo = _gerar_ficha_texto(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
+        else:
+            subtipo = "image"
+            imagem = gerar_ficha_png(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
+            conteudo = b64encode(imagem).decode("ascii")
         tarefa.acao_id = await mp.enviar_impressao(
             token, terminal_id=terminal.terminal_id, referencia=referencia,
-            imagem_base64=b64encode(imagem).decode("ascii"),
+            subtipo=subtipo, conteudo=conteudo,
         )
         tarefa.tentativas = 0
         tarefa.tentar_em = agora + INTERVALO_CONSULTA
