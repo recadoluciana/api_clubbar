@@ -121,7 +121,7 @@ async def receber_webhook_mercado_pago(request: Request):
                 consulta_point = db.query(CheckoutMercadoPago).filter_by(metodo_solicitado=point.PAGAMENTO)
                 if eh_point and ref_point:
                     checkout_point = consulta_point.filter_by(external_reference=ref_point).first()
-                else:
+                if not checkout_point:
                     checkout_point = consulta_point.filter_by(preference_id=payment_id).first()
             if checkout_point or eh_point:
                 if not checkout_point:
@@ -178,7 +178,7 @@ async def receber_webhook_mercado_pago(request: Request):
                     continue
                 loja_token = historico[0]
             try:
-                token, _ = await obter_token_loja(db, int(loja_token), int(configuracao.lojamercadopago_id))
+                token, conta = await obter_token_loja(db, int(loja_token), int(configuracao.lojamercadopago_id))
                 pagamento = await buscar_pagamento_por_id(access_token=token, payment_id=payment_id)
             except HTTPException as erro:
                 ultimo_erro = erro
@@ -192,6 +192,18 @@ async def receber_webhook_mercado_pago(request: Request):
             ]
             if configuracao.loja_id is not None:
                 filtros.append(CheckoutMercadoPago.loja_id == configuracao.loja_id)
+            if referencia.startswith(point.PREFIXO_REFERENCIA):
+                # Uma notificação de payment pode sinalizar o Pix da Point.
+                # Só a Orders API confirma o pedido e baixa sua reserva de estoque.
+                checkout_point = db.query(CheckoutMercadoPago).filter(
+                    *filtros, CheckoutMercadoPago.metodo_solicitado == point.PAGAMENTO,
+                ).first()
+                if not checkout_point or str(conta.mercadopago_user_id) != user_id:
+                    continue
+                resultado = await caixa_point.consultar(db, checkout_point, token, origem='WEBHOOK')
+                if pagamento.get('status') == 'approved' and resultado['status'] in caixa_point.EM_ABERTO:
+                    raise HTTPException(503, 'O pagamento Point ainda aguarda a confirmação da ordem.')
+                return {'ok': True, 'status': resultado['status']}
             checkout = db.query(CheckoutMercadoPago).filter(*filtros).with_for_update().first()
             if checkout:
                 break

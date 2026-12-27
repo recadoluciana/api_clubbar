@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -40,6 +41,7 @@ class CaixaItemIn(BaseModel):
 
 class CaixaCobrancaIn(BaseModel):
     valor: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    meio: Literal["PIX"] | None = None
 
 
 class CaixaTerminalIn(BaseModel):
@@ -85,6 +87,10 @@ def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(
     loja, cliente = _contexto_caixa(payload, db)
     estrutura_disponivel = point.estrutura_disponivel(db)
     terminal = db.get(CaixaTerminalPoint, loja.loja_id) if estrutura_disponivel else None
+    point_habilitada = (
+        point.point_habilitada() and terminal is not None
+        and gateway_ativo() == GatewayCheckout.MERCADO_PAGO
+    )
     return {
         "cliente_id": cliente.cliente_id,
         "cliente_nome": cliente.nmcliente,
@@ -93,10 +99,8 @@ def contexto(payload: dict = Depends(get_usuario_logado), db: Session = Depends(
         "nmloja": loja.nmloja,
         "vrtaxaprod": float(loja.vrtaxaprod or 0),
         "vrtaxaing": float(loja.vrtaxaing or 0),
-        "point_habilitada": (
-            point.point_habilitada() and terminal is not None
-            and gateway_ativo() == GatewayCheckout.MERCADO_PAGO
-        ),
+        "point_habilitada": point_habilitada,
+        "point_pix_disponivel": point_habilitada,
         "terminal_vinculado": terminal is not None,
         "estoque_disponivel": estrutura_disponivel,
     }
@@ -265,7 +269,7 @@ async def checkout_point(
     token, conta = await point.credencial_point(db, loja.loja_id, conta_id)
     checkout, tentativa, nova = point.preparar(
         db, loja_id=loja.loja_id, cliente_id=cliente.cliente_id, usuario_id=int(payload["sub"]),
-        conta_id=conta.lojamercadopago_id, valor=dados.valor,
+        conta_id=conta.lojamercadopago_id, valor=dados.valor, pix=dados.meio == "PIX",
     )
     if checkout.lojamercadopago_id != conta.lojamercadopago_id:
         raise HTTPException(409, "A cobrança em andamento pertence a outra conta da loja.")

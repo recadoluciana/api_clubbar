@@ -85,6 +85,7 @@ def resumo(checkout: CheckoutMercadoPago) -> dict:
         "status": checkout.status,
         "valor": checkout.valor,
         "venda_id": checkout.venda_id,
+        "meio": "PIX" if checkout.external_reference.startswith(mp.PREFIXO_PIX) else None,
     }
 
 
@@ -107,7 +108,10 @@ def _estoque(db: Session, loja_id: int, quantidades: Counter) -> dict:
     return {linha.produto_id: linha for linha in linhas}
 
 
-def preparar(db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, conta_id: int, valor: Decimal):
+def preparar(
+    db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, conta_id: int,
+    valor: Decimal, pix: bool = False,
+):
     loja = travar_loja(db, loja_id)
     pendente = pedido_pendente(db, loja_id)
     if pendente:
@@ -140,7 +144,9 @@ def preparar(db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, con
     snapshot = [{
         **item, "pctaxaitvenda": 0, "vrtaxaitvenda": 0,
     } for item in itens]
-    referencia = f"{mp.PREFIXO_REFERENCIA}{uuid4().hex}"
+    # A referência também conserva a configuração original para reenvios.
+    prefixo = mp.PREFIXO_PIX if pix else mp.PREFIXO_PEDIDO
+    referencia = f"{prefixo}{uuid4().hex}"
     agora = _agora_utc()
     checkout = CheckoutMercadoPago(
         carrinho_id=carrinho["carrinho_id"], loja_id=loja_id, cliente_id=cliente_id,
@@ -214,8 +220,17 @@ def _validar_order(checkout, tentativa, ordem: dict) -> tuple[str, dict | None]:
 async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict, *, origem: str) -> dict:
     loja, atual, tentativa = _travar_pedido(db, checkout.loja_id, checkout.checkout_mercadopago_id)
     order_id, pagamento = _validar_order(atual, tentativa, ordem)
+    pagamento_id = None
+    if pagamento:
+        referencia_pagamento = str(pagamento.get("reference_id") or "")
+        # A referência numérica também identifica o recebimento no extrato.
+        pagamento_id = (
+            referencia_pagamento
+            if referencia_pagamento.isascii() and referencia_pagamento.isdecimal()
+            else str(pagamento["id"])
+        )
     if atual.status not in EM_ABERTO:
-        if pagamento and atual.payment_id != pagamento["id"]:
+        if pagamento and atual.payment_id not in {pagamento_id, str(pagamento["id"])}:
             raise HTTPException(409, "A ordem aprovada diverge do fechamento. É necessária a conciliação.")
         return resumo(atual)
 
@@ -239,11 +254,14 @@ async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict,
         pag.lojamercadopago_id = atual.lojamercadopago_id
         pag.checkout_id = order_id
         pag.reference_id = atual.external_reference
-        set_venda_como_paga(db, venda_id=venda["venda_id"], gateway="MERCADO_PAGO", payload=pagamento)
+        set_venda_como_paga(
+            db, venda_id=venda["venda_id"], gateway="MERCADO_PAGO",
+            payload={**pagamento, "id": pagamento_id},
+        )
         _concluir_estoque(db, atual, tentativa, baixar=True)
         atual.status = "PAGO"
         atual.venda_id = venda["venda_id"]
-        atual.payment_id = pagamento["id"]
+        atual.payment_id = pagamento_id
         atual.dtconfirmacao = _agora_utc()
         atual.dsorigemconfirmacao = origem
     elif novo_status in ESTADOS_TERMINAIS and ordem.get("status_detail") != "cancellation_requested":
@@ -253,8 +271,23 @@ async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict,
         atual.status = {
             "at_terminal": "PAGAR_NO_TERMINAL", "action_required": "EM_ANALISE",
         }.get(novo_status, "PENDENTE")
+        if novo_status == "action_required" and ordem.get("status_detail") == "waiting_payment":
+            atual.status = "PAGAR_NO_TERMINAL"
     db.commit()
     return resumo(atual)
+
+
+def _descricao_do_pedido(checkout, tentativa) -> str:
+    if not checkout.external_reference.startswith(mp.PREFIXO_PEDIDO):
+        # Pedidos anteriores precisam manter o corpo original ao usar a mesma chave.
+        return "Clubbar Frente de Caixa"
+    linhas = []
+    for item in tentativa.itens:
+        nome = " ".join(item["nmproduto"].split())
+        preco = f"{item['vrunitario']:.2f}".replace(".", ",")
+        linhas.append(f"{item['qtitcarrinho']} x {nome} (R$ {preco})")
+    descricao = " + ".join(linhas)
+    return descricao if len(descricao) <= 150 else descricao[:147].rstrip() + "..."
 
 
 async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bool) -> dict:
@@ -275,7 +308,7 @@ async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bo
     try:
         ordem = await mp.criar_order(
             token, referencia=checkout.external_reference, terminal_id=tentativa.terminal_id,
-            valor=checkout.valor,
+            valor=checkout.valor, descricao=_descricao_do_pedido(checkout, tentativa),
         )
     except mp.OrdemPointRecusada:
         # Rejeições de reenvio podem ocorrer depois de o primeiro POST chegar à Point.

@@ -6,13 +6,29 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import BigInteger, create_engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 import main  # Registra os modelos usados na API.
-from app.models.caixa_point import CaixaEstoque
-from app.routers import caixa
+from app.database import Base
+from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint
+from app.models.carrinho import Carrinho
+from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.itcarrinho import ItCarrinho
+from app.models.itvenda import ItVenda
+from app.models.loja import Loja
+from app.models.lojamercadopago import LojaMercadoPago
+from app.models.pagvenda import PagVenda
+from app.models.venda import Venda
+from app.routers import caixa, mercado_pago_webhook as webhook
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
+
+
+@compiles(BigInteger, "sqlite")
+def _bigint_sqlite(_tipo, _compiler, **_kwargs):
+    return "INTEGER"
 
 
 @pytest.fixture
@@ -140,7 +156,8 @@ async def test_ignora_ordem_de_outro_terminal_ou_com_valor_divergente(caixa_loca
 
 
 @pytest.mark.anyio
-async def test_post_point_com_mesma_chave_sem_rede(monkeypatch):
+@pytest.mark.parametrize("referencia,pix", [("CBPOINT-abc", False), ("CBPOINT-PIX-def", True)])
+async def test_envio_e_reenvio_identificam_os_produtos_na_point(monkeypatch, referencia, pix):
     requisicoes = []
     cliente_real = httpx.AsyncClient
 
@@ -151,15 +168,107 @@ async def test_post_point_com_mesma_chave_sem_rede(monkeypatch):
     monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
         **kw, transport=httpx.MockTransport(responder),
     ))
+    checkout = SimpleNamespace(
+        external_reference=referencia, dtcriacao=caixa_point._agora_utc(), valor=Decimal("35.00"),
+    )
+    tentativa = SimpleNamespace(terminal_id="NEWLAND_N950__TEST001", itens=[
+        {"qtitcarrinho": 1, "nmproduto": "Heineken lata", "vrunitario": 15},
+        {"qtitcarrinho": 1, "nmproduto": "Michelob long neck", "vrunitario": 20},
+    ])
+    monkeypatch.setattr(caixa_point, "aplicar_order", AsyncMock())
     for _ in range(2):
-        await point.criar_order(
-            "token-ficticio", terminal_id="NEWLAND_N950__TEST001",
-            referencia="CBPOINTfixture", valor=Decimal("30.00"),
-        )
+        await caixa_point.despachar(Mock(), checkout, tentativa, "token-ficticio", inicial=True)
     primeira, segunda = requisicoes
     assert primeira.url.path == "/v1/orders"
-    assert primeira.headers["x-idempotency-key"] == segunda.headers["x-idempotency-key"] == "CBPOINTfixture"
-    assert json.loads(primeira.content)["config"]["point"]["terminal_id"] == "NEWLAND_N950__TEST001"
+    assert primeira.headers["x-idempotency-key"] == segunda.headers["x-idempotency-key"] == referencia
+    assert primeira.content == segunda.content
+    body = json.loads(primeira.content)
+    assert body["config"]["point"]["terminal_id"] == "NEWLAND_N950__TEST001"
+    assert body["config"].get("payment_method") == ({"default_type": "qr"} if pix else None)
+    assert body["description"] == "1 x Heineken lata (R$ 15,00) + 1 x Michelob long neck (R$ 20,00)"
+    assert body["transactions"]["payments"] == [{"amount": "35.00"}]
+
+    tentativa.itens[0]["nmproduto"] = "A" * 100
+    tentativa.itens[1]["nmproduto"] = "B" * 100
+    assert len(caixa_point._descricao_do_pedido(checkout, tentativa)) <= 150
+    checkout.external_reference = "CBPOINTlegado"
+    assert caixa_point._descricao_do_pedido(checkout, tentativa) == "Clubbar Frente de Caixa"
+
+
+@pytest.mark.anyio
+async def test_webhook_pix_da_point_grava_venda_com_itens_uma_vez(monkeypatch):
+    engine = create_engine("sqlite://")
+    modelos = (Loja, LojaMercadoPago, Carrinho, ItCarrinho, CheckoutMercadoPago, CaixaEstoque, CaixaPagamentoPoint,
+               Venda, PagVenda, ItVenda, BeneficioProdutoCampanha, BeneficioProdutoResgate)
+    Base.metadata.create_all(engine, tables=[modelo.__table__ for modelo in modelos])
+    referencia = "CBPOINT-PIX-fixture"
+    itens = [
+        {"produto_id": 9, "qtitcarrinho": 1, "vrunitario": 15, "nmproduto": "Heineken lata"},
+        {"produto_id": 10, "qtitcarrinho": 1, "vrunitario": 20, "nmproduto": "Michelob long neck"},
+    ]
+    ordem = _ordem("processed")
+    ordem.update(external_reference=referencia, total_paid_amount="35.00", currency="BRL")
+    ordem["transactions"]["payments"][0].update(
+        paid_amount="35.00", reference_id="123456789", payment_method={"id": "pix", "type": "qr"},
+    )
+    with Session(engine) as db:
+        db.add_all([
+            Loja(loja_id=1, organizacao_id=3, nmloja="Loja de teste", cpfcnpjloja="123"),
+            LojaMercadoPago(
+                lojamercadopago_id=2, loja_id=1, organizacao_id=3, mercadopago_user_id="10",
+                ambiente="development", statusintegracao="ATIVA",
+            ),
+            Carrinho(carrinho_id=5, organizacao_id=3, loja_id=1, cliente_id=4),
+            CheckoutMercadoPago(
+                checkout_mercadopago_id=1, loja_id=1, carrinho_id=5, cliente_id=4, lojamercadopago_id=2,
+                external_reference=referencia, preference_id=ordem["id"], metodo_solicitado=point.PAGAMENTO,
+                status="PAGAR_NO_TERMINAL", valor=Decimal("35.00"),
+            ),
+            CaixaPagamentoPoint(checkout_id=1, usuario_id=7, terminal_id="NEWLAND_N950__TEST001",
+                                itens=itens, ultimo_envio=caixa_point._agora_utc()),
+            CaixaEstoque(loja_id=1, produto_id=9, saldo=200, reservado=1),
+            CaixaEstoque(loja_id=1, produto_id=10, saldo=200, reservado=1),
+        ])
+        db.commit()
+
+    conta = SimpleNamespace(loja_id=1, lojamercadopago_id=2, mercadopago_user_id="10")
+    monkeypatch.setattr(webhook, "_assinatura_valida", lambda *_: True)
+    consulta = AsyncMock(return_value=ordem)
+    monkeypatch.setattr(point, "consultar_order", consulta)
+    buscar = AsyncMock(return_value={"external_reference": "MP-QR-pix-avulso", "status": "approved"})
+    monkeypatch.setattr(webhook, "buscar_pagamento_por_id", buscar)
+    monkeypatch.setattr(webhook, "obter_token_loja", AsyncMock(return_value=("token", conta)))
+    monkeypatch.setattr(caixa_point, "credencial_point", AsyncMock(return_value=("token", conta)))
+    monkeypatch.setattr(webhook, "SessionLocal", lambda: Session(engine))
+
+    # O Pix avulso não pertence a este pedido, mesmo que venha da mesma conta.
+    requisicao = SimpleNamespace(json=AsyncMock(return_value={
+        "type": "payment", "data": {"id": "123456789"}, "user_id": "10",
+    }), query_params={}, headers={})
+    assert (await webhook.receber_webhook_mercado_pago(requisicao))["ignorado"]
+    consulta.assert_not_awaited()
+    buscar.return_value["external_reference"] = referencia
+    assert (await webhook.receber_webhook_mercado_pago(requisicao))["status"] == "PAGO"
+    requisicao.json.return_value = {
+        "type": "order", "data": {"id": ordem["id"], "type": "point", "external_reference": referencia},
+        "user_id": "10",
+    }
+    assert (await webhook.receber_webhook_mercado_pago(requisicao))["status"] == "PAGO"
+    consulta.assert_awaited_once_with("token", ordem["id"])
+    with Session(engine) as db:
+        venda = db.query(Venda).one()
+        assert venda.sitvenda == "PAGA"
+        assert venda.totalvenda == Decimal("35.00")
+        assert [(i.produto_id, i.vrunititvenda, i.qtitvenda) for i in db.query(ItVenda).order_by(ItVenda.produto_id)] == [
+            (9, Decimal("15.00"), 1), (10, Decimal("20.00"), 1),
+        ]
+        pagamento = db.query(PagVenda).one()
+        assert (pagamento.dsmetodopag, pagamento.idtransacaopagvenda) == ("PIX", "123456789")
+        checkout = db.get(CheckoutMercadoPago, 1)
+        assert (checkout.venda_id, checkout.payment_id) == (venda.venda_id, "123456789")
+        assert db.get(Carrinho, 5).sitcarrinho == "FECHADO"
+        assert [(e.saldo, e.reservado) for e in db.query(CaixaEstoque)] == [(199, 0), (199, 0)]
+    engine.dispose()
 
 
 @pytest.mark.anyio
