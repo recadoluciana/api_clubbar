@@ -13,12 +13,21 @@ def iniciais_loja(nome: str) -> str:
     return iniciais
 
 
+PREFIXO_CAIXA = "caixa1"
+
+
 PERFIS_PADRAO = (
     ("b1", "BARMAN", "Barman 1"),
     ("b2", "BARMAN", "Barman 2"),
     ("tk1", "TICKETMAN", "Ticketman 1"),
     ("m1", "MOTOBOY", "Motoboy 1"),
+    (PREFIXO_CAIXA, "CASHIER", "Cashier"),
 )
+
+
+def eh_login_operacional_do_caixa(email: str) -> bool:
+    """Identifica o login sintético do caixa, que não é uma caixa postal."""
+    return re.fullmatch(rf"{PREFIXO_CAIXA}@[a-z0-9]+\.com", email) is not None
 
 
 def dominio_disponivel(nome, loja_id, email_em_uso):
