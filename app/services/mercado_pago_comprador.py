@@ -71,7 +71,7 @@ def dados_basicos(
     return dados
 
 
-def dados_contato(cliente: Cliente, *, orders: bool) -> dict:
+def dados_contato(cliente: Cliente) -> dict:
     dados: dict = {}
     telefone = _digitos(cliente.nrtelcliente)
     if len(telefone) in (12, 13) and telefone.startswith("55"):
@@ -84,27 +84,22 @@ def dados_contato(cliente: Cliente, *, orders: bool) -> dict:
     numero = _texto(cliente.nrendcliente)
     if not (len(cep) == 8 and rua and numero):
         return dados
-    base = {"zip_code": cep, "street_name": rua[:100]}
-    if not orders:
-        if re.fullmatch(r"[0-9]{1,10}", numero):
-            dados["address"] = {**base, "street_number": int(numero)}
-        elif numero.upper().replace(" ", "") in {"SN", "S/N"}:
-            dados["address"] = {**base, "street_number": "S/N"}
+    if re.fullmatch(r"[0-9]{1,10}", numero):
+        numero = int(numero)
+    elif numero.upper().replace(" ", "") in {"SN", "S/N"}:
+        numero = "S/N"
+    else:
         return dados
 
+    endereco = {"zip_code": cep, "street_name": rua[:100], "street_number": numero}
     bairro = _texto(cliente.bairrocliente)
     cidade = _texto(cliente.cidadecliente)
     uf = _texto(cliente.ufcliente).upper()
-    if bairro and cidade and len(numero) <= 10 and re.fullmatch(r"[A-Z]{2}", uf):
-        endereco = {
-            **base,
-            "street_number": numero,
-            "neighborhood": bairro[:55],
-            "city": cidade[:40],
-            "state": uf,
-        }
-        complemento = _texto(cliente.complcliente)
-        if complemento:
-            endereco["complement"] = complemento[:60]
-        dados["address"] = endereco
+    if bairro:
+        endereco["neighborhood"] = bairro[:55]
+    if cidade:
+        endereco["city"] = cidade[:40]
+    if re.fullmatch(r"[A-Z]{2}", uf):
+        endereco["federal_unit"] = uf
+    dados["address"] = endereco
     return dados

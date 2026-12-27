@@ -43,6 +43,26 @@ def _order(ref, status="processed", detalhe="accredited"):
     }
 
 
+def _payment(ref, status="approved", detalhe="accredited", valor="10.00"):
+    return {
+        "id": 123, "external_reference": ref, "transaction_amount": float(valor),
+        "currency_id": "BRL", "status": status, "status_detail": detalhe,
+        "payment_type_id": "credit_card", "payment_method_id": "visa",
+    }
+
+
+def _checkout_historico(db, piloto):
+    checkout = CheckoutMercadoPago(
+        lojamercadopago_id=9, carrinho_id=3, cliente_id=2, loja_id=piloto.payload.loja_id,
+        preference_id="ORD123", payment_id="PAY123", external_reference=piloto.ref,
+        status="PENDING", metodo_solicitado=orders.METODO, valor=Decimal("10.00"),
+        vrcashbackusado=0, vrtaxaclubbar=0,
+    )
+    db.add(checkout)
+    db.commit()
+    return checkout
+
+
 @pytest.fixture
 def piloto(db, monkeypatch):
     pix = AsyncMock()
@@ -74,7 +94,7 @@ def piloto(db, monkeypatch):
     ref = orders.referencia_token(payload.card_token)
     venda = AsyncMock(return_value={"venda_id": 123})
     monkeypatch.setattr(venda_gateway_service, "criar_venda_paga_por_carrinho_gateway", venda)
-    post = AsyncMock(return_value=httpx.Response(201, json=_order(ref)))
+    post = AsyncMock(return_value=httpx.Response(201, json=_payment(ref)))
     get = AsyncMock(return_value=httpx.Response(200, json=_order(ref)))
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
@@ -99,11 +119,9 @@ def test_produtos_em_outra_loja_sem_comissao(db, piloto, monkeypatch, valor):
     monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [
         {"produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": float(valor)},
     ]})
-    order = _order(piloto.ref)
-    order["total_amount"] = order["transactions"]["payments"][0]["amount"] = valor
-    piloto.post.return_value = httpx.Response(201, json=order)
+    piloto.post.return_value = httpx.Response(201, json=_payment(piloto.ref, valor=valor))
     assert piloto.pagar()["status"] == "APPROVED"
-    assert piloto.post.await_args.kwargs["json"]["total_amount"] == valor
+    assert piloto.post.await_args.kwargs["json"]["transaction_amount"] == float(valor)
     checkout = db.query(CheckoutMercadoPago).one()
     assert checkout.loja_id == 1 and checkout.valor == Decimal(valor) and checkout.vrtaxaclubbar == 0
     piloto.venda.assert_awaited_once()
@@ -131,7 +149,7 @@ def test_provedor_exige_chave_e_revalida_elegibilidade_antes_de_cobrar(db, pilot
 
 
 @pytest.fixture
-def checkout_sem_split(db, piloto, monkeypatch):
+def checkout_oauth(db, piloto, monkeypatch):
     monkeypatch.setattr(pagamentos, "exigir_cliente_autenticado", exigir_cliente_autenticado)
     monkeypatch.setattr(pagamentos, "MERCADO_PAGO_PUBLIC_KEY", "publica")
     db.execute(CreateTable(LojaMercadoPago.__table__, include_foreign_key_constraints=[]))
@@ -142,8 +160,8 @@ def checkout_sem_split(db, piloto, monkeypatch):
     return piloto
 
 
-def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout_sem_split, monkeypatch):
-    p = checkout_sem_split
+def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout_oauth, monkeypatch):
+    p = checkout_oauth
     monkeypatch.setenv('GATEWAY_PAGAMENTOS', 'STRIPE')
     monkeypatch.setattr(pagamentos.stripe_apple_pay, 'disponivel', lambda _, loja, __: loja.loja_id == 2)
     piloto_antigo = AsyncMock(return_value=True)
@@ -164,9 +182,9 @@ def test_stripe_ativo_substitui_as_duas_opcoes_antigas_de_apple_pay(db, checkout
 
 
 def test_mercado_pago_assume_apple_pay_quando_novas_compras_stripe_estao_desativadas(
-    db, checkout_sem_split, monkeypatch,
+    db, checkout_oauth, monkeypatch,
 ):
-    p = checkout_sem_split
+    p = checkout_oauth
     monkeypatch.delenv('GATEWAY_PAGAMENTOS', raising=False)
     monkeypatch.setenv('STRIPE_CONNECT_CHECKOUT_LOJA_PILOTO', '2')
     monkeypatch.setenv('STRIPE_APPLE_PAY_PILOTO_LOJA_ID', '2')
@@ -180,21 +198,20 @@ def test_mercado_pago_assume_apple_pay_quando_novas_compras_stripe_estao_desativ
     assert config['stripe_apple_pay_embutido'] is False
 
     assert p.pagar()['status'] == 'APPROVED'
-    assert p.post.await_args.args[0].endswith('/v1/orders')
+    assert p.post.await_args.args[0].endswith('/v1/payments')
     checkout = db.query(CheckoutMercadoPago).one()
-    assert checkout.vrtaxaclubbar == 0
+    assert checkout.vrtaxaclubbar == Decimal('0.20')
     assert checkout.venda_id == 123
     p.venda.assert_awaited_once()
     configurar_stripe.assert_not_called()
 
 
 @pytest.mark.parametrize("ambiente", ["production", "development"])
-@pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (9, "2.00"), (11, "0.00"), (12, "3.00")])
-def test_apple_pay_sem_split_para_clientes_de_lojas_elegiveis(
-    db, checkout_sem_split, loja_id, comissao, ambiente, monkeypatch
+@pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (8, "2.00"), (11, "0.00"), (12, "3.00")])
+def test_apple_pay_usando_comissao_de_cada_loja(
+    db, checkout_oauth, loja_id, comissao, ambiente, monkeypatch
 ):
-    p = checkout_sem_split
-    monkeypatch.setenv("APPLE_PAY_SEM_SPLIT_CLIENTE_ID", "999")
+    p = checkout_oauth
     monkeypatch.setattr(pagamentos, "APP_ENV", ambiente)
     db.query(LojaMercadoPago).one().ambiente = ambiente
     p.loja.loja_id = loja_id
@@ -217,19 +234,21 @@ def test_apple_pay_sem_split_para_clientes_de_lojas_elegiveis(
     resultado = asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
     assert resultado["status"] == "APPROVED"
     p.post.assert_awaited_once()
-    assert p.post.await_args.args[0].endswith("/v1/orders")
+    assert p.post.await_args.args[0].endswith("/v1/payments")
     req = p.post.await_args.kwargs
     assert req["headers"]["Authorization"] == "Bearer token"
-    assert req["json"]["total_amount"] == "10.00"
-    assert not {"splits", "marketplace_fee", "application_fee"} & req["json"].keys()
+    assert req["json"]["transaction_amount"] == 10.00
+    taxa = Decimal(comissao) / 10
+    assert req["json"].get("application_fee", 0) == float(taxa)
+    assert not {"splits", "marketplace_fee"} & req["json"].keys()
     checkout = db.query(CheckoutMercadoPago).one()
-    assert checkout.loja_id == loja_id and checkout.vrtaxaclubbar == 0 and checkout.venda_id == 123
+    assert checkout.loja_id == loja_id and checkout.vrtaxaclubbar == taxa and checkout.venda_id == 123
     assert p.loja.vrtaxaprod == Decimal(comissao)
 
 
 @pytest.mark.parametrize("caso", ["loja_inativa", "provedor_asaas", "ambiente_invalido"])
-def test_apple_pay_recusa_loja_ou_ambiente_incompativel(db, checkout_sem_split, monkeypatch, caso):
-    p = checkout_sem_split
+def test_apple_pay_recusa_loja_ou_ambiente_incompativel(db, checkout_oauth, monkeypatch, caso):
+    p = checkout_oauth
     if caso == "ambiente_invalido":
         monkeypatch.setattr(pagamentos, "APP_ENV", "test")
     elif caso == "loja_inativa":
@@ -245,8 +264,8 @@ def test_apple_pay_recusa_loja_ou_ambiente_incompativel(db, checkout_sem_split, 
 
 
 @pytest.mark.parametrize("metodo", ["PIX", "CREDIT_CARD"])
-def test_apple_pay_preserva_comissao_pix_e_cartao(db, checkout_sem_split, metodo):
-    p = checkout_sem_split
+def test_apple_pay_preserva_comissao_pix_e_cartao(db, checkout_oauth, metodo):
+    p = checkout_oauth
     p.payload.dsmetodopag = metodo
     p.pix.return_value = {"id": 43, "point_of_interaction": {"transaction_data": {"qr_code": "pix"}}}
     p.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
@@ -258,11 +277,9 @@ def test_apple_pay_preserva_comissao_pix_e_cartao(db, checkout_sem_split, metodo
         assert p.post.await_args.kwargs["json"]["application_fee"] == 0.20
 
 
-def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_sem_split, monkeypatch):
-    p = checkout_sem_split
-    p.post.return_value = httpx.Response(201, json=_order(p.ref, "processing", "pending_review"))
-    asyncio.run(pagamentos.pagar_apple_pay_orders(p.payload, db, p.usuario))
-    checkout = db.query(CheckoutMercadoPago).one()
+def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_oauth, monkeypatch):
+    p = checkout_oauth
+    checkout = _checkout_historico(db, p)
     assert checkout.venda_id is None and checkout.vrtaxaclubbar == 0
     p.loja.sitloja = "INATIVA"
 
@@ -286,7 +303,7 @@ def test_confirmacao_apos_loja_inativa_preserva_isencao_nos_itens(db, checkout_s
 
 
 @pytest.mark.parametrize("com_categoria", [False, True])
-def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto, monkeypatch, com_categoria):
+def test_apple_pay_aprovado_usa_oauth_e_confirma_uma_vez(db, piloto, monkeypatch, com_categoria):
     if com_categoria:
         for modelo in (Evento, Cardapio, CardapioVersao, Categoria, CardapioVersaoCategoria, CardapioItem):
             db.execute(CreateTable(modelo.__table__, include_foreign_key_constraints=[]))
@@ -300,36 +317,30 @@ def test_order_aprovada_usa_oauth_e_confirma_uma_vez(db, piloto, monkeypatch, co
         monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: carrinho)
     assert piloto.pagar()["status"] == "APPROVED"
     piloto.post.assert_awaited_once()
-    assert piloto.post.await_args.args[0].endswith("/v1/orders")
+    assert piloto.post.await_args.args[0].endswith("/v1/payments")
     req = piloto.post.await_args.kwargs
     assert req["headers"]["Authorization"] == "Bearer token"
-    assert UUID(req["headers"]["X-Idempotency-Key"]).version == 4
+    assert UUID(req["headers"]["X-Idempotency-Key"]).version == 5
     assert req["headers"]["X-meli-session-id"] == "dispositivo"
     dados = req["json"]
-    assert dados["total_amount"] == "10.00"
-    assert set(dados) == {
-        "type", "processing_mode", "total_amount", "external_reference",
-        "payer", "transactions", "items", "description",
-    }
-    assert dados["description"] == "Água com gás"
+    assert dados["transaction_amount"] == 10.0
     assert dados["external_reference"] == piloto.ref
-    assert dados["type"] == "online" and dados["processing_mode"] == "automatic"
+    assert dados["token"] == "token-ficticio"
+    assert dados["installments"] == 1 and dados["payment_method_id"] == "visa"
     assert dados["payer"]["identification"] == {"type": "CPF", "number": "12345678909"}
     assert dados["payer"]["first_name"] == "Júlia"
     assert dados["payer"]["last_name"] == "de Araújo Silva"
-    item = {"external_code": "71", "title": "Água com gás", "description": "Garrafa de 500 ml",
-            "quantity": 2, "unit_price": "5.00"}
+    item = {"id": "71", "title": "Água com gás", "description": "Garrafa de 500 ml",
+            "quantity": 2, "unit_price": 5.0}
     if com_categoria:
         item["category_id"] = "bebidas-sem-álcool"
-    assert dados["items"] == [item]
+    assert dados["additional_info"]["items"] == [item]
     assert "observação privada" not in str(dados)
-    assert not {"application_fee", "marketplace_fee", "notification_url"} & dados.keys()
-    assert dados["transactions"]["payments"] == [{"amount": "10.00", "payment_method": {
-        "id": "visa", "type": "credit_card", "token": "token-ficticio", "installments": 1}}]
+    assert not {"application_fee", "marketplace_fee"} & dados.keys()
     checkout = db.query(CheckoutMercadoPago).one()
-    assert checkout.preference_id == "ORD123" and checkout.payment_id == "PAY123"
-    assert checkout.metodo_solicitado == orders.METODO and checkout.venda_id == 123
-    status = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago("ORD123", db, {}))
+    assert checkout.preference_id == checkout.payment_id == "123"
+    assert checkout.metodo_solicitado == orders.METODO_PAYMENTS and checkout.venda_id == 123
+    status = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago("123", db, {}))
     assert status["status"] == "PAGO"
     piloto.venda.assert_awaited_once()
     piloto.get.assert_not_awaited()
@@ -346,8 +357,8 @@ def test_nome_unico_e_produto_sem_descricao(db, piloto, descricao):
     dados = piloto.post.await_args.kwargs["json"]
     assert dados["payer"]["first_name"] == "José"
     assert "last_name" not in dados["payer"]
-    assert dados["description"] == "Água com gás"
-    assert dados["items"][0]["description"] == dados["items"][0]["title"] == "Água com gás"
+    item, = dados["additional_info"]["items"]
+    assert item["description"] == item["title"] == "Água com gás"
 
 
 @pytest.mark.parametrize("foto, esperada", [
@@ -363,7 +374,7 @@ def test_apple_pay_envia_a_url_publica_da_foto_cadastrada(db, piloto, monkeypatc
     db.commit()
 
     assert piloto.pagar()["status"] == "APPROVED"
-    item, = piloto.post.await_args.kwargs["json"]["items"]
+    item, = piloto.post.await_args.kwargs["json"]["additional_info"]["items"]
     if esperada is None:
         assert "picture_url" not in item
     else:
@@ -376,35 +387,16 @@ def test_cashback_preserva_centavos_e_quantidades():
         {"produto_id": 20, "cardapioitem_id": 21, "nmproduto": "Sanduíche", "vrunitario": 3, "qtitcarrinho": 1},
         {"produto_id": 30, "nmproduto": "Brinde", "vrunitario": 0, "qtitcarrinho": 1},
     ]
-    linhas = orders.montar_itens(
+    linhas = orders.montar_itens_payments(
         itens, categorias={11: "bebidas-sem-álcool", 21: "sanduíches"},
         cashback=Decimal("1.00"), valor=Decimal("5.00"),
     )
-    assert [(i["external_code"], i["category_id"], i["quantity"], i["unit_price"]) for i in linhas] == [
-        ("10", "bebidas-sem-álcool", 2, "0.83"),
-        ("10", "bebidas-sem-álcool", 1, "0.84"),
-        ("20", "sanduíches", 1, "2.50"),
+    assert [(i["id"], i["category_id"], i["quantity"], i["unit_price"]) for i in linhas] == [
+        ("10", "bebidas-sem-álcool", 2, 0.83),
+        ("10", "bebidas-sem-álcool", 1, 0.84),
+        ("20", "sanduíches", 1, 2.50),
     ]
-    assert sum(Decimal(i["unit_price"]) * i["quantity"] for i in linhas) == Decimal("5.00")
-
-
-def test_descricao_da_order_lista_os_titulos_sem_repetir_linhas(db, piloto):
-    linhas = [
-        {"external_code": "71", "title": "Água sem gás", "quantity": 1, "unit_price": "3.99"},
-        {"external_code": "71", "title": "Água sem gás", "quantity": 1, "unit_price": "4.00"},
-        {"external_code": "72", "title": "Suco", "quantity": 1, "unit_price": "12.00"},
-    ]
-    checkout = SimpleNamespace(
-        valor=Decimal("19.99"), external_reference=piloto.ref,
-        loja_id=2, checkout_mercadopago_id=1,
-    )
-    asyncio.run(orders.criar(
-        access_token="token", checkout=checkout, cliente=db.query(Cliente).one(),
-        payload=piloto.payload, itens=linhas,
-    ))
-    dados = piloto.post.await_args.kwargs["json"]
-    assert dados["description"] == "Água sem gás, Suco"
-    assert dados["items"] == linhas
+    assert sum(Decimal(str(i["unit_price"])) * i["quantity"] for i in linhas) == Decimal("5.00")
 
 
 def test_order_antiga_de_cinco_reais_continua_conciliavel():
@@ -483,6 +475,8 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja, monkeypatch):
         "produto_id": 71, "cardapioitem_id": 21, "qtitcarrinho": 2, "vrprecoprod": 5,
         "nmproduto": "Ignorar nome do carrinho", "dsobsitcar": "observação privada",
     }]})
+    db.get(Loja, loja).titularfinanceiro_id = 8
+    db.commit()
     piloto.payload.loja_id = loja
     piloto.payload.issuer_id = "123"
     piloto.post.return_value = httpx.Response(201, json={"id": 42, "status": "approved"})
@@ -501,10 +495,10 @@ def test_cartao_comum_permanece_em_payments(db, piloto, loja, monkeypatch):
     assert dados["payer"]["last_name"] == "de Araújo Silva"
 
 
-@pytest.mark.parametrize("usar_orders", [False, True])
+@pytest.mark.parametrize("apple_pay", [False, True])
 @pytest.mark.parametrize("cadastro_completo", [False, True])
 def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
-    db, piloto, monkeypatch, caplog, usar_orders, cadastro_completo,
+    db, piloto, monkeypatch, caplog, apple_pay, cadastro_completo,
 ):
     cliente = db.query(Cliente).one()
     cliente.nrtelcliente = "+5511999990000" if cadastro_completo else "0000"
@@ -516,27 +510,27 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
     cliente.cidadecliente = "São Paulo"
     cliente.complcliente = "apto. 3"
     db.commit()
-    piloto.payload.payer_email = "outro@example.com" if usar_orders else cliente.emailcliente
+    piloto.payload.payer_email = "outro@example.com" if apple_pay else cliente.emailcliente
     piloto.payload.payer_document = "123.456.789-09"
     piloto.payload.device_id = "  sessao-ficticia-privada  "
     requisicoes = []
 
     def simular(request):
         requisicoes.append(request)
-        retorno = _order(piloto.ref) if usar_orders else {"id": 42, "status": "approved"}
+        retorno = _payment(piloto.ref) if apple_pay else {"id": 42, "status": "approved"}
         return httpx.Response(201, json=retorno)
 
     http = AsyncClient(transport=httpx.MockTransport(simular))
     monkeypatch.setattr(http, "post", partial(http.request, "POST"))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_: http)
     with caplog.at_level(logging.INFO):
-        if usar_orders:
+        if apple_pay:
             piloto.pagar()
         else:
             asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, piloto.usuario))
 
     req, = requisicoes
-    assert req.url.path == ("/v1/orders" if usar_orders else "/v1/payments")
+    assert req.url.path == "/v1/payments"
     assert req.headers["X-meli-session-id"] == "sessao-ficticia-privada"
     dados = json.loads(req.content)
     pagador = dados["payer"]
@@ -544,19 +538,15 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
     assert pagador["identification"] == {"type": "CPF", "number": "12345678909"}
     assert pagador["first_name"] == "Júlia"
     assert pagador["last_name"] == "de Araújo Silva"
-    contato = pagador if usar_orders else dados.get("additional_info", {}).get("payer", {})
-    if not usar_orders:
-        assert dados["additional_info"]["items"][0]["title"] == "Água com gás"
-        assert "issuer_id" not in dados
+    contato = dados["additional_info"].get("payer", {})
+    assert dados["additional_info"]["items"][0]["title"] == "Água com gás"
+    assert "issuer_id" not in dados
     if cadastro_completo:
         assert contato["phone"] == {"area_code": "11", "number": "999990000"}
-        esperado = {"zip_code": "01000000", "street_name": "Rua de Cobrança"}
-        if usar_orders:
-            esperado.update(street_number="15", neighborhood="Centro", state="SP",
-                            city="São Paulo", complement="apto. 3")
-        else:
-            esperado["street_number"] = 15
-        assert contato["address"] == esperado
+        assert contato["address"] == {
+            "zip_code": "01000000", "street_name": "Rua de Cobrança", "street_number": 15,
+            "neighborhood": "Centro", "federal_unit": "SP", "city": "São Paulo",
+        }
     else:
         assert not {"phone", "address"} & contato.keys()
     assert "cabecalho_dispositivo=presente" in caplog.text
@@ -621,8 +611,9 @@ def test_apple_pay_omite_cabecalho_invalido_sem_registrar_o_valor(db, piloto, ca
 
 
 def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
-    piloto.post.return_value = httpx.Response(402, json=_order(piloto.ref, "failed", "high_risk"))
-    assert piloto.pagar()["status"] == "REJECTED"
+    piloto.post.return_value = httpx.Response(201, json=_payment(piloto.ref, "rejected", "cc_rejected_high_risk"))
+    with caplog.at_level(logging.INFO):
+        assert piloto.pagar()["status"] == "REJECTED"
     with pytest.raises(HTTPException):
         piloto.pagar()
     piloto.post.assert_awaited_once()
@@ -632,110 +623,64 @@ def test_recusa_e_reenvio_da_mesma_autorizacao(db, piloto, caplog):
     assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
 
 
-def test_campo_nao_suportado_nao_cobra_novamente_nem_expoe_dados(db, piloto, caplog):
-    piloto.post.return_value = httpx.Response(400, json={"errors": [{
-        "code": "unsupported_properties", "message": "Unsupported properties: currency_id",
-        "details": ["token-ficticio", "teste@example.com", "12345678909",
-                    "payer.first_name Júlia", "payer.last_name Araújo", "items.title Água"],
-    }]})
+@pytest.mark.parametrize("codigo", [400, 402, 422])
+def test_recusa_http_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog, codigo):
+    piloto.post.return_value = httpx.Response(codigo, json={
+        "error": "bad_request", "message": "token-ficticio teste@example.com",
+        "cause": [{"code": "invalid_card_token", "description": "12345678909"}],
+    })
     with pytest.raises(HTTPException) as exc:
         piloto.pagar()
     assert exc.value.status_code == 422
-    assert "currency_id" not in piloto.post.await_args.kwargs["json"]
-    assert "currency_id" in caplog.text
-    assert all(v in caplog.text for v in ("first_name", "last_name", "items", "title"))
-    assert not any(v in caplog.text for v in ("token-ficticio", "teste@example.com", "12345678909", "Júlia", "Araújo", "Água"))
     assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
-    piloto.post.assert_awaited_once()
-    piloto.venda.assert_not_awaited()
-
-
-def test_recusa_sem_identificador_e_definitiva(db, piloto):
-    piloto.post.return_value = httpx.Response(402, json={"errors": [{"code": "failed"}]})
-    assert piloto.pagar()["status"] == "REJECTED"
     assert db.query(CheckoutMercadoPago).one().payment_id is None
-    piloto.venda.assert_not_awaited()
-
-
-@pytest.mark.parametrize("metodo, bandeira, chave_causa", [
-    ("visa", "visa", "cause"), ("dado-inesperado", "desconhecida", "details"),
-])
-def test_order_422_sem_id_fecha_tentativa_sem_reenviar_token(db, piloto, caplog, metodo, bandeira, chave_causa):
-    piloto.payload.payment_method_id = metodo
-    request_id = "ea28afa8-4071-453a-95f6-c14fc12345f2"
-    piloto.post.return_value = httpx.Response(422, json={
-        "error": "unprocessable_content",
-        "message": "The following transactions failed: cartão 4111111111111111",
-        "status": 422,
-        "code": "4111111111111111",
-        chave_causa: [{
-            "code": "invalid_card_token",
-            "field": "transactions.payments[0].payment_method.token",
-            "message": "Invalid card token: token-ficticio teste@example.com 12345678909",
-        }],
-    }, headers={"x-request-id": request_id})
-
-    assert piloto.pagar()["status"] == "REJECTED"
-    checkout = db.query(CheckoutMercadoPago).one()
-    assert checkout.status == "REJECTED"
-    assert checkout.payment_id is None and checkout.venda_id is None
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(HTTPException):
         piloto.pagar()
-    assert exc.value.status_code == 409
     piloto.post.assert_awaited_once()
     piloto.venda.assert_not_awaited()
-    diagnostico = next(mensagem for mensagem in caplog.messages if "MP_APPLE_PAY_422" in mensagem)
-    assert f"bandeira={bandeira}" in diagnostico
-    assert f"request_id={request_id}" in diagnostico
-    assert "invalid_card_token" in diagnostico
-    assert "payment_method.token" in diagnostico
-    assert json.loads(diagnostico.split(" resposta=", 1)[1]) == {
-        "message": "the following transactions failed",
-        "error": "unprocessable_content",
-        "status": 422,
-        "cause": [{
-            "code": "invalid_card_token",
-            "message": "invalid card token",
-            "fields": ["payment_method.token"],
-        }],
-    }
-    assert not any(valor in caplog.text for valor in (
-        "token-ficticio", "teste@example.com", "12345678909", "dado-inesperado", "4111111111111111",
-    ))
+    for valor in ("token-ficticio", "teste@example.com", "12345678909"):
+        assert valor not in caplog.text
 
 
-def test_order_422_omite_texto_livre_e_request_id_que_repete_token(db, piloto, caplog):
-    token = "0642dd7e-844e-43e8-a5a7-974cb5a0443b"
-    piloto.payload.card_token = token
-    piloto.post.return_value = httpx.Response(422, json={
-        "error": "SEGREDO_RETornado",
-        "message": "NOME_SOBRENOME",
-        "status": "123.456.789-09",
-        "cause": {"code": "987", "description": token, "field": "payer.phone.number"},
-    }, headers={"x-request-id": token})
+@pytest.mark.parametrize("apple_pay", [False, True])
+def test_sem_oauth_ativo_bloqueia_antes_de_criar_checkout(db, checkout_oauth, monkeypatch, apple_pay):
+    from app.services import mercado_pago_service
 
-    assert piloto.pagar()["status"] == "REJECTED"
-    diagnostico = next(mensagem for mensagem in caplog.messages if "MP_APPLE_PAY_422" in mensagem)
-    assert "request_id=indisponivel" in diagnostico
-    assert json.loads(diagnostico.split(" resposta=", 1)[1]) == {
-        "message": "[omitido]",
-        "error": "[omitido]",
-        "status": "[omitido]",
-        "cause": [{"code": "[omitido]", "message": "[omitido]", "fields": ["payer.phone.number"]}],
-    }
-    assert not any(valor in caplog.text for valor in (
-        token, "SEGREDO_RETornado", "NOME_SOBRENOME", "123.456.789-09", "987",
-    ))
+    p = checkout_oauth
+    db.query(LojaMercadoPago).one().statusintegracao = "INATIVA"
+    db.commit()
+    monkeypatch.setattr(mercado_pago_service, "APP_ENV", "production")
+    monkeypatch.setattr(pagamentos, "obter_token_mercado_pago_loja", mercado_pago_service.obter_token_loja)
+    rota = pagamentos.pagar_apple_pay_orders if apple_pay else pagamentos.pagar_mercado_pago_cliente
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(rota(p.payload, db, p.usuario))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == pagamentos.MENSAGEM_SPLIT_SEM_OAUTH
+    assert db.query(CheckoutMercadoPago).count() == 0
+    p.post.assert_not_awaited()
 
 
-def test_order_422_com_id_preserva_a_ordem_do_mercado_pago(db, piloto):
-    piloto.post.return_value = httpx.Response(422, json={
-        "data": _order(piloto.ref, "failed", "invalid_card_token"),
-    })
-    assert piloto.pagar()["status"] == "REJECTED"
-    checkout = db.query(CheckoutMercadoPago).one()
-    assert checkout.preference_id == "ORD123" and checkout.payment_id == "PAY123"
-    piloto.post.assert_awaited_once()
+@pytest.mark.parametrize("status", [401, 403])
+def test_oauth_recusado_pelo_provedor_encerra_checkout(db, checkout_oauth, status):
+    p = checkout_oauth
+    p.post.return_value = httpx.Response(status, json={"error": "unauthorized"})
+    with pytest.raises(HTTPException) as exc:
+        p.pagar()
+    assert exc.value.status_code == 409
+    assert exc.value.detail == pagamentos.MENSAGEM_SPLIT_SEM_OAUTH
+    assert db.query(CheckoutMercadoPago).one().status == "REJECTED"
+    p.post.assert_awaited_once()
+    p.venda.assert_not_awaited()
+
+
+@pytest.mark.parametrize("diferenca", ["transaction_amount", "external_reference", "currency_id"])
+def test_pagamento_aprovado_divergente_nao_libera_venda(db, piloto, diferenca):
+    resposta = _payment(piloto.ref)
+    resposta[diferenca] = {"transaction_amount": 9.99, "external_reference": "outra", "currency_id": "USD"}[diferenca]
+    piloto.post.return_value = httpx.Response(201, json=resposta)
+    assert piloto.pagar()["status"] == "PENDING"
+    assert db.query(CheckoutMercadoPago).one().venda_id is None
     piloto.venda.assert_not_awaited()
 
 
@@ -749,7 +694,8 @@ def test_estorno_apple_pay_nao_vai_para_api_legacy():
 
 
 @pytest.mark.parametrize("caso", ["valor", "pago", "referencia", "moeda", "currency", "transacao", "detalhe", "status"])
-def test_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
+def test_order_historica_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
+    checkout = _checkout_historico(db, piloto)
     order = _order(piloto.ref)
     if caso == "valor":
         order["transactions"]["payments"][0]["amount"] = "4.99"
@@ -767,12 +713,11 @@ def test_nao_entrega_sem_correspondencia_integral(db, piloto, caso):
         order["transactions"]["payments"][0]["status_detail"] = "waiting_capture"
     else:
         order["status"] = "processing"
-    piloto.post.return_value = httpx.Response(201, json=order)
     if caso in {"detalhe", "status"}:
-        assert piloto.pagar()["status"] == "PENDING"
+        assert orders.interpretar(order, checkout)["status"] == "PENDING"
     else:
         with pytest.raises(HTTPException) as exc:
-            piloto.pagar()
+            orders.interpretar(order, checkout)
         assert exc.value.status_code == 502
     piloto.venda.assert_not_awaited()
     assert db.query(CheckoutMercadoPago).one().venda_id is None
@@ -786,11 +731,11 @@ def test_timeout_bloqueia_outra_cobranca_e_recupera_por_referencia(db, piloto):
         piloto.pagar()
     with pytest.raises(HTTPException):
         asyncio.run(pagamentos.pagar_mercado_pago_cliente(piloto.payload, db, {}))
-    piloto.get.side_effect = [httpx.Response(200, json={"data": [_order(piloto.ref)]}),
-                              httpx.Response(200, json=_order(piloto.ref))]
+    piloto.get.return_value = httpx.Response(200, json={"results": [_payment(piloto.ref)]})
     res = asyncio.run(pagamentos.consultar_status_checkout_mercado_pago_por_referencia(piloto.ref, db, {}))
-    assert res["status"] == "PAGO" and res["pagamento_id"] == "ORD123"
-    assert piloto.get.await_args.args[0].endswith("/v1/orders/ORD123")
+    assert res["status"] == "PAGO" and res["pagamento_id"] == "123"
+    assert piloto.get.await_args.args[0].endswith("/v1/payments/search")
+    assert piloto.get.await_args.kwargs["params"]["external_reference"] == piloto.ref
     piloto.post.assert_awaited_once()
     piloto.venda.assert_awaited_once()
 
@@ -799,8 +744,7 @@ def test_timeout_bloqueia_outra_cobranca_e_recupera_por_referencia(db, piloto):
 def test_webhook_exige_assinatura_e_consulta_order_mesmo_com_evento_duplicado(db, piloto, monkeypatch, loja_id):
     if loja_id == 1:
         _trocar_loja(db, piloto)
-    piloto.post.return_value = httpx.Response(201, json=_order(piloto.ref, "processing", "pending_review"))
-    assert piloto.pagar()["status"] == "PENDING"
+    _checkout_historico(db, piloto)
     monkeypatch.setattr(webhook, "MERCADO_PAGO_WEBHOOK_SECRET", "segredo")
     monkeypatch.setattr(webhook, "SessionLocal", lambda: db)
     monkeypatch.setattr(webhook, "obter_token_loja", AsyncMock(return_value=("oauth", SimpleNamespace(mercadopago_user_id=8))))

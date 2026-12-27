@@ -264,6 +264,8 @@ async def receber_webhook_mercado_pago(request: Request):
         if not resultado.get('venda_id'):
             raise HTTPException(503, 'Pagamento aprovado sem venda vinculada; necessária conciliação.')
         checkout.payment_id = payment_id
+        if checkout.metodo_solicitado == apple_pay_orders.METODO_PAYMENTS:
+            checkout.preference_id = payment_id
         checkout.status = 'APPROVED'
         checkout.venda_id = resultado.get('venda_id')
         checkout.dsorigemconfirmacao = 'WEBHOOK'

@@ -38,6 +38,9 @@ from app.services.mercado_pago_diagnostico import (
 
 logger = logging.getLogger(__name__)
 DESCRITOR_FATURA = "CLUBBAR"
+MENSAGEM_SPLIT_SEM_OAUTH = (
+    "Split 1:1 não permitido. A conta recebedora precisa autorizar o Clubbar no Mercado Pago."
+)
 
 
 class ReembolsoRecusadoDefinitivo(HTTPException):
@@ -553,7 +556,7 @@ async def criar_pagamento_cartao(
     if comprador is not None:
         pagador, mesmo_pagador = dados_pagador_cartao(comprador, payer_email, payer_document)
         dados["payer"].update(pagador)
-        contato = dados_contato(comprador, orders=False) if mesmo_pagador else {}
+        contato = dados_contato(comprador) if mesmo_pagador else {}
         if contato:
             informacoes_adicionais["payer"] = contato
     elif payer_document:
@@ -577,10 +580,14 @@ async def criar_pagamento_cartao(
             resposta = await cliente.post(f"{MERCADO_PAGO_API_BASE_URL}/v1/payments", headers=headers, json=dados)
         if resposta.is_error:
             registrar_erro_mercado_pago('criar_pagamento_cartao', resposta)
-            if resposta.status_code >= 500:
+            if resposta.status_code in {401, 403}:
+                raise HTTPException(409, MENSAGEM_SPLIT_SEM_OAUTH)
+            if resposta.status_code >= 500 or resposta.status_code in {408, 409, 429}:
                 raise HTTPException(502, 'O Mercado Pago não confirmou o pagamento. Verifique o status antes de tentar novamente.')
             raise HTTPException(422, "O Mercado Pago recusou o pagamento com cartão.")
         retorno = resposta.json()
+    except (httpx.RequestError, ValueError) as erro:
+        raise HTTPException(502, "O Mercado Pago não confirmou o pagamento. Consulte o status.") from erro
     finally:
         registrar_diagnostico_cartao(
             loja_id=loja_id, checkout_id=checkout_id, salvo=bool(customer_id_teste),
@@ -591,7 +598,7 @@ async def criar_pagamento_cartao(
             status=retorno.get("status") if isinstance(retorno, dict) else None,
             detalhe=retorno.get("status_detail") if isinstance(retorno, dict) else None,
         )
-    if not retorno.get("id"):
+    if not isinstance(retorno, dict) or not str(retorno.get("id") or "").isdecimal():
         raise HTTPException(502, "Mercado Pago não retornou o pagamento.")
     return retorno
 

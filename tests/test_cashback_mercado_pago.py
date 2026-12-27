@@ -170,7 +170,7 @@ def _preparar_pix(monkeypatch):
         'produto_id': 1, 'nmproduto': 'Produto teste', 'qtitcarrinho': 2, 'vrunitario': 10,
     }], 20))
     monkeypatch.setattr(pagamentos, '_montar_itens_asaas', lambda *_: ([], 20, 0))
-    monkeypatch.setattr(pagamentos, 'obter_token_mercado_pago_loja', AsyncMock(return_value=('token', SimpleNamespace(lojamercadopago_id=9))))
+    monkeypatch.setattr(pagamentos, 'obter_token_mercado_pago_loja', AsyncMock(return_value=('token', SimpleNamespace(lojamercadopago_id=9, titularfinanceiro_id=None))))
     pix = AsyncMock(return_value={'id': 123, 'point_of_interaction': {'transaction_data': {'qr_code': 'codigo'}}})
     monkeypatch.setattr(pagamentos, 'criar_pagamento_pix_mercado_pago', pix)
     return pix

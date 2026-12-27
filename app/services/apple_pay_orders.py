@@ -1,10 +1,9 @@
-"""Apple Pay para produtos via Orders, com o OAuth da loja do checkout."""
+"""Dados do Apple Pay e conciliação das vendas anteriores feitas pela Orders API."""
 from __future__ import annotations
 
 import hashlib
 import logging
 import re
-import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -12,18 +11,14 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import MERCADO_PAGO_API_BASE_URL
-from app.services.mercado_pago_comprador import dados_basicos, dados_contato
-from app.services.mercado_pago_diagnostico import (
-    cabecalho_sessao_dispositivo,
-    registrar_detalhe_apple_pay_422,
-    registrar_diagnostico_apple_pay,
-    registrar_erro_mercado_pago,
-)
+from app.services.mercado_pago_diagnostico import registrar_erro_mercado_pago
 from app.services.public_urls import url_api_publica, url_foto_produto
 from app.services.rateio_reembolso import ratear_cashback_por_item
 
 logger = logging.getLogger(__name__)
 METODO = "APPLE_PAY_ORDERS"
+METODO_PAYMENTS = "APPLE_PAY_PAYMENTS"
+METODOS_APPLE_PAY = {METODO, METODO_PAYMENTS}
 BASE = f"{MERCADO_PAGO_API_BASE_URL}/v1/orders"
 
 
@@ -57,13 +52,7 @@ def _json(resposta: httpx.Response) -> dict:
         return {}
 
 
-def _pagador(cliente, documento_informado: str | None) -> dict:
-    pagador = dados_basicos(cliente, documento_informado, cpf_obrigatorio=True)
-    pagador.update(dados_contato(cliente, orders=True))
-    return pagador
-
-
-def montar_itens(
+def montar_itens_payments(
     itens: list[dict], *, categorias: dict[int, str], cashback: Decimal, valor: Decimal,
 ) -> list[dict]:
     """Converte as linhas recalculadas pela API em itens pelo valor efetivamente pago."""
@@ -82,7 +71,7 @@ def montar_itens(
         item = itens[indice]
         quantidade = int(item["qtitcarrinho"])
         produto = {
-            "external_code": str(item["produto_id"]),
+            "id": str(item["produto_id"]),
             "title": " ".join(item["nmproduto"].split())[:256],
         }
         descricao = " ".join((item.get("dsproduto") or "").split())
@@ -100,87 +89,10 @@ def montar_itens(
         for unitario, unidades in ((preco, quantidade - resto), (preco + 1, resto)):
             if unidades and unitario:
                 linhas.append({**produto, "quantity": unidades,
-                               "unit_price": format(Decimal(unitario) / 100, ".2f")})
+                               "unit_price": float(Decimal(unitario) / 100)})
     if not linhas or len(linhas) > 100:
         raise HTTPException(422, "A quantidade de itens não é compatível com o Apple Pay.")
     return linhas
-
-
-async def criar(*, access_token: str, checkout, cliente, payload, itens: list[dict]) -> dict | None:
-    valor = format(checkout.valor, ".2f")
-    titulos = dict.fromkeys(item["title"] for item in itens if item["title"])
-    descricao = ", ".join(titulos)[:256].rstrip()
-    # O Apple Pay usa BRL no navegador. O POST de Orders online rejeita
-    # currency_id no corpo. A moeda recebida continua validada em interpretar().
-    dados = {
-        "type": "online", "processing_mode": "automatic",
-        "total_amount": valor, "external_reference": checkout.external_reference,
-        "payer": _pagador(cliente, payload.payer_document),
-        "items": itens,
-        "transactions": {"payments": [{
-            "amount": valor,
-            "payment_method": {
-                "id": payload.payment_method_id, "type": "credit_card",
-                "token": payload.card_token, "installments": 1,
-            },
-        }]},
-    }
-    if descricao:
-        dados["description"] = descricao
-    headers = {"Authorization": f"Bearer {access_token}", "X-Idempotency-Key": str(uuid.uuid4())}
-    headers.update(cabecalho_sessao_dispositivo(payload.device_id))
-    resposta = None
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resposta = await client.post(BASE, headers=headers, json=dados)
-    except httpx.RequestError:
-        # Resultado incerto. A única ação segura a seguir é consultar a order.
-        logger.warning("Apple Pay Orders sem resposta checkout=%s", checkout.checkout_mercadopago_id)
-        return None
-    finally:
-        registrar_diagnostico_apple_pay(
-            loja_id=checkout.loja_id,
-            checkout_id=checkout.checkout_mercadopago_id,
-            cabecalho_dispositivo="X-meli-session-id" in headers,
-            http=resposta.status_code if resposta is not None else None,
-        )
-    body = _json(resposta)
-    if not resposta.is_success:
-        if resposta.status_code == 422:
-            request_id = resposta.headers.get("x-request-id")
-            if request_id in {access_token, payload.card_token.strip(), headers.get("X-meli-session-id")}:
-                request_id = None
-            registrar_detalhe_apple_pay_422(
-                checkout_id=checkout.checkout_mercadopago_id, resposta=body,
-                payment_method_id=payload.payment_method_id,
-                request_id=request_id,
-            )
-        else:
-            registrar_erro_mercado_pago("apple_pay_orders", resposta)
-        erros = body.get("errors")
-        for erro in (erros[:20] if isinstance(erros, list) else []):
-            if isinstance(erro, dict) and erro.get("code") in (
-                "unsupported_properties", "required_properties", "property_value", "property_type"
-            ):
-                # Somente nomes conhecidos. Nunca gravar o conteúdo do erro ou do cartão.
-                campos = sorted(set(re.findall(
-                    r"\b(?:currency_id|type|processing_mode|total_amount|external_reference|payer|"
-                    r"first_name|last_name|items|title|description|external_code|quantity|unit_price|"
-                    r"email|identification|number|transactions|payments|amount|payment_method|id|token|installments)\b",
-                    str(erro.get("message", "")) + " " + str(erro.get("details", "")),
-                )))
-                logger.warning("Apple Pay Orders checkout=%s erro=%s campos=%s",
-                               checkout.checkout_mercadopago_id, erro["code"], campos)
-        if resposta.status_code in {400, 401, 403, 404}:
-            raise HTTPException(422, "O Mercado Pago não aceitou a solicitação do Apple Pay.")
-        if resposta.status_code not in {402, 422}:
-            return None
-        if isinstance(body.get("data"), dict) and body["data"].get("id"):
-            body = body["data"]
-        # A rejeição sem ordem usa o retorno definitivo que o Client já trata.
-        if not body.get("id"):
-            raise HTTPException(402, "Pagamento recusado pelo Mercado Pago.")
-    return body or None
 
 
 def id_valido(order_id: str) -> bool:
