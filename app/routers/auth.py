@@ -28,6 +28,7 @@ from app.schemas.auth import (
 )
 from app.core.security import hash_senha, verificar_senha, criar_jwt, get_usuario_logado
 from app.services.email_service import enviar_email_codigo
+from app.services.usuarios_operacionais import eh_login_operacional_do_caixa
 
 from passlib.exc import UnknownHashError
 
@@ -438,11 +439,13 @@ def esqueci_senha_usuario(
     db: Session = Depends(get_db),
 ):
     email = data.email.lower().strip()
-    usuario = db.query(Usuario).filter(Usuario.emailuser == email).first()
     mensagem = (
         "Se o e-mail estiver cadastrado, enviaremos um código de recuperação. "
         "Verifique também sua caixa de spam."
     )
+    if eh_login_operacional_do_caixa(email):
+        return {"message": mensagem}
+    usuario = db.query(Usuario).filter(Usuario.emailuser == email).first()
     if not usuario:
         return {"message": mensagem}
 
@@ -475,6 +478,8 @@ def redefinir_senha_usuario(
     db: Session = Depends(get_db),
 ):
     email = data.email.lower().strip()
+    if eh_login_operacional_do_caixa(email):
+        raise HTTPException(status_code=400, detail="Código inválido ou expirado.")
     usuario = db.query(Usuario).filter(Usuario.emailuser == email).first()
     if not usuario:
         raise HTTPException(status_code=400, detail="Código inválido ou expirado.")

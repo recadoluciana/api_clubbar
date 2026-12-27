@@ -836,15 +836,6 @@ def _senha_inicial_superadmin(documento: str, nome_responsavel: str) -> str:
     return f"{numeros[:6]}{nome[:6]}"
 
 
-def _identificador_email_loja(nome_loja: str) -> str:
-    normalizado = unicodedata.normalize("NFKD", nome_loja)
-    sem_acentos = "".join(c for c in normalizado if not unicodedata.combining(c))
-    identificador = re.sub(r"[^a-z0-9]", "", sem_acentos.lower())
-    if not identificador:
-        raise HTTPException(422, "O nome da loja não permite gerar os usuários operacionais.")
-    return identificador
-
-
 def _nomes_para_conversao(
     lead: LeadParceiro, estabelecimento: LeadEstabelecimento
 ) -> tuple[str, str]:
@@ -1062,7 +1053,6 @@ async def converter_lead_em_parceiro(
         # Obtém o loja_id antes do commit.
         db.flush()
 
-        identificador_loja = _identificador_email_loja(nova_loja.nmloja)
         try:
             dominio_loja = dominio_disponivel(
                 nova_loja.nmloja,
@@ -1077,7 +1067,6 @@ async def converter_lead_em_parceiro(
             (f"{prefixo}@{dominio_loja}", cargo, nome)
             for prefixo, cargo, nome in PERFIS_PADRAO
         ]
-        perfis.append((f"cashier{identificador_loja}@clubbar.com.br", "CASHIER", "Cashier"))
         for email_operacional, cargo, nome_cargo in perfis:
             if db.query(Usuario).filter(Usuario.emailuser == email_operacional).first():
                 raise HTTPException(409, f"O usuário {email_operacional} já existe.")
