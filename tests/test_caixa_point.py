@@ -168,15 +168,35 @@ async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_f
     terminal_id = f"NEWLAND_N950__TEST{loja_id}"
     outra_loja_id = 20 if loja_id == 10 else 10
     requisicoes = []
+    acoes = {}
+    consultas = {}
+    finalizadas = {}
     cliente_real = httpx.AsyncClient
 
     def responder(requisicao):
+        if requisicao.method == "GET":
+            acao_id = requisicao.url.path.removeprefix("/terminals/v1/actions/")
+            assert acao_id in acoes and acao_id not in finalizadas
+            primeira_consulta = acao_id not in consultas
+            consultas[acao_id] = True
+            status = "on_terminal" if primeira_consulta else ("expired" if acao_id == "ACAO-3" else "processed")
+            if not primeira_consulta:
+                finalizadas[acao_id] = status
+            return httpx.Response(200, json={
+                "id": acao_id, "type": "print", "status": status,
+                "config": {"point": {"terminal_id": terminal_id}},
+            })
         assert requisicao.method == "POST"
         assert requisicao.url.path == "/terminals/v1/actions"
+        assert not set(acoes).difference(finalizadas), "A Point ainda tem uma impressão em andamento"
         requisicoes.append(requisicao)
         if len(requisicoes) == 1:
             raise httpx.ReadTimeout("Resposta simulada perdida", request=requisicao)
-        return httpx.Response(201, json={"id": f"ACAO-{len(requisicoes)}", "status": "created"})
+        if len(requisicoes) == 2:
+            return httpx.Response(409, json={"errors": [{"code": "already_queued_order_on_terminal"}]})
+        acao_id = f"ACAO-{len(requisicoes)}"
+        acoes[acao_id] = requisicao
+        return httpx.Response(201, json={"id": acao_id, "status": "created"})
 
     monkeypatch.setattr(point.httpx, "AsyncClient", lambda **kw: cliente_real(
         **kw, transport=httpx.MockTransport(responder),
@@ -240,17 +260,23 @@ async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_f
             assert all(t.tentar_em is None and t.acao_id is None for t in tarefas)
             return
         assert len(requisicoes) == 3
-        assert sorted(t.tentativas for t in tarefas) == [0, 0, 1]
-        agora += timedelta(seconds=16)
-        assert await impressao._processar_uma(db, agora)
-        db.commit()
-        assert not await impressao._processar_uma(db, agora)
-        assert len(requisicoes) == 4
-        assert [chamada.args[1:] for chamada in credencial.await_args_list] == [(loja_id, 2)] * 4
-        assert requisicoes[0].content == requisicoes[-1].content
-        assert requisicoes[0].headers["x-idempotency-key"] == requisicoes[-1].headers["x-idempotency-key"]
+        assert all(t.tentar_em is not None for t in tarefas)
+        for segundos in range(8, 120, 4):
+            while await impressao._processar_uma(db, agora + timedelta(seconds=segundos)):
+                db.commit()
+        assert len(requisicoes) == 6
+        assert finalizadas["ACAO-3"] == "expired"
+        assert all(finalizadas[t.acao_id] == "processed" for t in tarefas)
+        assert all(chamada.args[1:] == (loja_id, 2) for chamada in credencial.await_args_list)
+        assert requisicoes[2].headers["x-idempotency-key"] != requisicoes[3].headers["x-idempotency-key"]
+        assert json.loads(requisicoes[2].content)["content"] == json.loads(requisicoes[3].content)["content"]
+        for tentativa in requisicoes[:2]:
+            reenvios = [r for r in requisicoes[4:] if r.content == tentativa.content]
+            assert len(reenvios) == 1
+            assert reenvios[0].headers["x-idempotency-key"] == tentativa.headers["x-idempotency-key"]
 
-        for tarefa, requisicao in zip(tarefas, requisicoes[:3]):
+        for tarefa in tarefas:
+            requisicao = acoes[tarefa.acao_id]
             body = json.loads(requisicao.content)
             assert body["type"] == "print"
             assert body["config"]["point"] == {"terminal_id": terminal_id, "subtype": "image"}
@@ -265,7 +291,7 @@ async def test_fichas_unitarias_da_point(monkeypatch, request, loja_id, status_f
                 x = (papel.width - qr.width) // 2
                 y = papel.height - qr.height - 32
                 assert papel.crop((x, y, x + qr.width, y + qr.height)).tobytes() == qr.convert("1").tobytes()
-        assert len({r.headers["x-idempotency-key"] for r in requisicoes}) == 3
+        assert len({r.headers["x-idempotency-key"] for r in requisicoes}) == 4
         assert all(t.acao_id and t.tentar_em is None for t in tarefas)
 
 
