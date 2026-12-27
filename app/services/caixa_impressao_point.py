@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import threading
-from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
@@ -45,6 +44,7 @@ def _logo_termica() -> Image.Image:
 
 
 def gerar_ficha_png(produto: str, venda_id: int, token: str) -> bytes:
+    """Gera uma cópia da ficha para apresentação ou impressão fora da Point."""
     largura = 384
     logo = _logo_termica()
     linhas = wrap(" ".join(produto.split()) or "Produto Clubbar", width=22)
@@ -184,15 +184,10 @@ async def _processar_uma(db: Session, agora: datetime) -> bool:
                 logger.warning("Impressão da ficha %s encerrada após expirar", tarefa.itvenda_id)
                 return True
             referencia = str(uuid5(NAMESPACE_URL, f"{referencia_base}/{tarefa.acao_id}/texto"))
-            subtipo = "custom"
-            conteudo = _gerar_ficha_texto(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
-        else:
-            subtipo = "image"
-            imagem = gerar_ficha_png(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
-            conteudo = b64encode(imagem).decode("ascii")
+        conteudo = _gerar_ficha_texto(tarefa.nome_produto, venda.venda_id, ficha.qrtokenitvenda)
         tarefa.acao_id = await mp.enviar_impressao(
             token, terminal_id=terminal.terminal_id, referencia=referencia,
-            subtipo=subtipo, conteudo=conteudo,
+            subtipo="custom", conteudo=conteudo,
         )
         tarefa.tentativas = 0
         tarefa.tentar_em = agora + INTERVALO_CONSULTA
