@@ -551,6 +551,7 @@ def listar_usuarios_da_organizacao(
             "nmloja": nmloja,
             "nmusuario": usuario.nmusuario,
             "emailuser": usuario.emailuser,
+            "identificacao": usuario.identificacao,
             "dscargo": usuario.dscargo,
             "situsuario": usuario.situsuario,
             "dtcriacao": usuario.dtcriacao,
@@ -588,6 +589,7 @@ def listar_usuarios(
             "nmloja": nmloja,
             "nmusuario": usuario.nmusuario,
             "emailuser": usuario.emailuser,
+            "identificacao": usuario.identificacao,
             "dscargo": usuario.dscargo,
             "situsuario": usuario.situsuario,
             "dtcriacao": usuario.dtcriacao,
@@ -620,6 +622,7 @@ def resetar_senha_usuario(
         "usuario_id": int(usuario.usuario_id),
         "nmusuario": usuario.nmusuario,
         "emailuser": usuario.emailuser,
+        "identificacao": usuario.identificacao,
         "senha_temporaria": senha_temporaria,
     }
 

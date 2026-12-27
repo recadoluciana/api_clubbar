@@ -1,6 +1,6 @@
 # app/schemas/auth.py
-from pydantic import BaseModel, EmailStr, Field
-from typing import Literal, Optional
+from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
+from typing import Annotated, Literal, Optional
 
 class ClienteRegister(BaseModel):
     nmcliente   : str = Field(min_length=3, max_length=120)
@@ -29,8 +29,18 @@ class ClienteLoginSocial(BaseModel):
     authorization_code: Optional[str] = Field(default=None, max_length=2000)
 
 class UserLogin(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
+    identificacao: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, max_length=64, pattern=r"^[a-zA-Z0-9]+-[a-zA-Z0-9]+-[0-9]+$"),
+    ] | None = None
     senha: str = Field(min_length=4, max_length=72)
+
+    @model_validator(mode="after")
+    def validar_login(self):
+        if (self.email is None) == (self.identificacao is None):
+            raise ValueError("Informe o e-mail ou a identificação.")
+        return self
 
 class TokenResponse(BaseModel):
     access_token: str

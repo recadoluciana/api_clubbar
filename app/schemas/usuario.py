@@ -25,7 +25,7 @@ class UsuarioBase(BaseModel):
         max_length=200,
     )
 
-    emailuser: EmailStr
+    emailuser: Optional[EmailStr] = None
 
     dscargo: CargoUsuario = "BARMAN"
 
@@ -68,9 +68,8 @@ class UsuarioOut(BaseModel):
     loja_id: Optional[int] = None
 
     nmusuario: str
-    # Registros legados podem conter domínios internos. A entrada continua
-    # validada com EmailStr, mas a listagem não deve falhar por dado histórico.
-    emailuser: str
+    emailuser: Optional[str] = None
+    identificacao: Optional[str] = None
 
     dscargo: CargoUsuario
     situsuario: str

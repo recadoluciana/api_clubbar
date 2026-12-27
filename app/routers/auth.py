@@ -28,7 +28,10 @@ from app.schemas.auth import (
 )
 from app.core.security import hash_senha, verificar_senha, criar_jwt, get_usuario_logado
 from app.services.email_service import enviar_email_codigo
-from app.services.usuarios_operacionais import eh_login_operacional_do_caixa
+from app.services.usuarios_operacionais import (
+    CARGOS_COM_IDENTIFICACAO,
+    eh_login_operacional_do_caixa,
+)
 
 from passlib.exc import UnknownHashError
 
@@ -376,20 +379,26 @@ def login_social(data: ClienteLoginSocial, db: Session = Depends(get_db)):
 
 @router.post("/loginuser")
 def loginuser(data: UserLogin, db: Session = Depends(get_db)):
-    email = data.email.lower().strip()
-
-    row = (
+    consulta = (
         db.query(Usuario, Organizacao.nmorganizacao)
         .outerjoin(
             Organizacao,
             Organizacao.organizacao_id == Usuario.organizacao_id,
         )
-        .filter(Usuario.emailuser == email)
-        .first()
     )
+    if data.identificacao is not None:
+        consulta = consulta.filter(
+            Usuario.identificacao == data.identificacao.lower(),
+            Usuario.dscargo.in_(CARGOS_COM_IDENTIFICACAO),
+        )
+        erro_login = "Identificação ou senha inválida"
+    else:
+        consulta = consulta.filter(Usuario.emailuser == data.email.lower().strip())
+        erro_login = "E-mail ou senha inválidos"
+    row = consulta.first()
 
     if not row:
-        raise HTTPException(status_code=401, detail="E-mail ou senha inválidos")
+        raise HTTPException(status_code=401, detail=erro_login)
 
     user, nmorganizacao = row
 
@@ -401,11 +410,11 @@ def loginuser(data: UserLogin, db: Session = Depends(get_db)):
     except UnknownHashError:
         raise HTTPException(
             status_code=401,
-            detail="E-mail ou senha inválidos",
+            detail=erro_login,
         )
 
     if not ok:
-        raise HTTPException(status_code=401, detail="E-mail ou senha inválidos")
+        raise HTTPException(status_code=401, detail=erro_login)
 
     token = criar_jwt(
         {
@@ -425,6 +434,7 @@ def loginuser(data: UserLogin, db: Session = Depends(get_db)):
         "usuario_id": user.usuario_id,
         "nmusuario": user.nmusuario,
         "emailuser": user.emailuser,
+        "identificacao": user.identificacao,
 
         "loja_id": user.loja_id,
         "organizacao_id": user.organizacao_id,
@@ -446,7 +456,7 @@ def esqueci_senha_usuario(
     if eh_login_operacional_do_caixa(email):
         return {"message": mensagem}
     usuario = db.query(Usuario).filter(Usuario.emailuser == email).first()
-    if not usuario:
+    if not usuario or usuario.dscargo in CARGOS_COM_IDENTIFICACAO:
         return {"message": mensagem}
 
     codigo = f"{randbelow(1_000_000):06d}"
@@ -481,7 +491,7 @@ def redefinir_senha_usuario(
     if eh_login_operacional_do_caixa(email):
         raise HTTPException(status_code=400, detail="Código inválido ou expirado.")
     usuario = db.query(Usuario).filter(Usuario.emailuser == email).first()
-    if not usuario:
+    if not usuario or usuario.dscargo in CARGOS_COM_IDENTIFICACAO:
         raise HTTPException(status_code=400, detail="Código inválido ou expirado.")
 
     registros = db.query(UsuarioSenha).filter(

@@ -13,6 +13,10 @@ from app.core.permissoes_loja import (
 )
 from app.models.loja import Loja
 from app.models.itvenda import ItVenda
+from app.services.usuarios_operacionais import (
+    CARGOS_COM_IDENTIFICACAO,
+    gerar_identificacao_operacional,
+)
 
 
 router = APIRouter(tags=["Usuários"])
@@ -66,7 +70,7 @@ def _validar_loja_da_organizacao(
     *,
     organizacao_id: int,
     loja_id: int | None,
-) -> None:
+) -> Loja | None:
     if loja_id is None:
         return
 
@@ -84,6 +88,34 @@ def _validar_loja_da_organizacao(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A loja informada não pertence a esta organização.",
         )
+    return loja
+
+
+def _validar_email_disponivel(
+    db: Session, email: str, usuario_id: int | None = None,
+) -> None:
+    consulta = db.query(Usuario.usuario_id).filter(Usuario.emailuser == email)
+    if usuario_id is not None:
+        consulta = consulta.filter(Usuario.usuario_id != usuario_id)
+    if consulta.first():
+        raise HTTPException(status_code=400, detail="Já existe um usuário com este e-mail.")
+
+
+def _salvar_usuario(db: Session, usuario: Usuario, loja: Loja | None) -> Usuario:
+    try:
+        if usuario.dscargo in CARGOS_COM_IDENTIFICACAO and not usuario.identificacao:
+            db.flush()
+            usuario.identificacao = gerar_identificacao_operacional(
+                usuario.dscargo, loja.nmloja if loja else "", usuario.usuario_id,
+            )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Já existe um usuário com este acesso.",
+        ) from exc
+    db.refresh(usuario)
+    return usuario
 
 
 def _validar_vinculo_cargo_loja(cargo: str, loja_id: int | None) -> None:
@@ -140,7 +172,6 @@ def criar_usuario_por_organizacao(
         usuario_logado, organizacao_id, payload.loja_id
     )
     nome = payload.nmusuario.strip()
-    email = _normalizar_email(payload.emailuser)
     cargo = _validar_cargo(
         payload.dscargo or "BARMAN",
     )
@@ -156,26 +187,19 @@ def criar_usuario_por_organizacao(
             detail="Informe o nome do usuário.",
         )
 
-    email_existente = (
-        db.query(Usuario)
-        .filter(
-            Usuario.emailuser == email,
-        )
-        .first()
-    )
-
-    if email_existente:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Já existe um usuário com este e-mail.",
-        )
-
-    _validar_loja_da_organizacao(
+    _validar_vinculo_cargo_loja(cargo, payload.loja_id)
+    loja = _validar_loja_da_organizacao(
         db,
         organizacao_id=organizacao_id,
         loja_id=payload.loja_id,
     )
-    _validar_vinculo_cargo_loja(cargo, payload.loja_id)
+
+    email = None
+    if cargo not in CARGOS_COM_IDENTIFICACAO:
+        if not payload.emailuser:
+            raise HTTPException(status_code=422, detail="Informe o e-mail do usuário.")
+        email = _normalizar_email(payload.emailuser)
+        _validar_email_disponivel(db, email)
 
     novo = Usuario(
         organizacao_id=organizacao_id,
@@ -192,10 +216,7 @@ def criar_usuario_por_organizacao(
     )
 
     db.add(novo)
-    db.commit()
-    db.refresh(novo)
-
-    return novo
+    return _salvar_usuario(db, novo, loja)
 
 
 @router.put(
@@ -245,38 +266,34 @@ def atualizar_usuario_por_organizacao(
         usuario_logado, organizacao_id, loja_final
     )
 
-    # ---------------------------------------------------------
-    # E-MAIL
-    # ---------------------------------------------------------
-
-    if payload.emailuser is not None:
-        email = _normalizar_email(
-            payload.emailuser,
+    cargo_final = _validar_cargo(payload.dscargo) if payload.dscargo else usuario.dscargo
+    if cargo_final == "SUPERADMIN" and not is_superadmin_alvo:
+        raise HTTPException(
+            status_code=403,
+            detail="Não é permitido promover um usuário para SUPERADMIN.",
         )
-
-        if not email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Informe o e-mail do usuário.",
-            )
-
-        if email != usuario.emailuser:
-            email_existente = (
-                db.query(Usuario)
-                .filter(
-                    Usuario.emailuser == email,
-                    Usuario.usuario_id != usuario_id,
-                )
-                .first()
-            )
-
-            if email_existente:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Já existe outro usuário com este e-mail.",
-                )
-
-        usuario.emailuser = email
+    if is_superadmin_alvo and cargo_final != "SUPERADMIN":
+        raise HTTPException(
+            status_code=403, detail="O cargo do SUPERADMIN não pode ser alterado.",
+        )
+    _validar_vinculo_cargo_loja(cargo_final, loja_final)
+    loja = _validar_loja_da_organizacao(
+        db, organizacao_id=organizacao_id, loja_id=loja_final,
+    )
+    cargo_operacional_anterior = usuario.dscargo in CARGOS_COM_IDENTIFICACAO
+    if cargo_final in CARGOS_COM_IDENTIFICACAO:
+        if not cargo_operacional_anterior:
+            usuario.emailuser = None
+    else:
+        if payload.emailuser is not None:
+            email = _normalizar_email(payload.emailuser)
+            _validar_email_disponivel(db, email, usuario_id)
+            usuario.emailuser = email
+        elif cargo_operacional_anterior or not usuario.emailuser:
+            raise HTTPException(status_code=422, detail="Informe o e-mail do usuário.")
+        usuario.identificacao = None
+    usuario.loja_id = loja_final
+    usuario.dscargo = cargo_final
 
     # ---------------------------------------------------------
     # NOME
@@ -292,45 +309,6 @@ def atualizar_usuario_por_organizacao(
             )
 
         usuario.nmusuario = nome
-
-    # ---------------------------------------------------------
-    # LOJA
-    # ---------------------------------------------------------
-
-    # Permite inclusive remover o vínculo da loja.
-    if "loja_id" in payload.model_fields_set:
-        _validar_loja_da_organizacao(
-            db,
-            organizacao_id=organizacao_id,
-            loja_id=payload.loja_id,
-        )
-
-        usuario.loja_id = payload.loja_id
-
-    # ---------------------------------------------------------
-    # CARGO
-    # ---------------------------------------------------------
-
-    if payload.dscargo is not None:
-        novo_cargo = _validar_cargo(
-            payload.dscargo,
-        )
-
-        if novo_cargo == "SUPERADMIN" and usuario.dscargo != "SUPERADMIN":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Não é permitido promover um usuário para SUPERADMIN.",
-            )
-
-        if usuario.dscargo == "SUPERADMIN" and novo_cargo != "SUPERADMIN":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="O cargo do SUPERADMIN não pode ser alterado.",
-            )
-
-        usuario.dscargo = novo_cargo
-
-    _validar_vinculo_cargo_loja(usuario.dscargo, usuario.loja_id)
 
     # ---------------------------------------------------------
     # STATUS
@@ -355,10 +333,7 @@ def atualizar_usuario_por_organizacao(
             payload.senha.strip(),
         )
 
-    db.commit()
-    db.refresh(usuario)
-
-    return usuario
+    return _salvar_usuario(db, usuario, loja)
 
 
 @router.delete(

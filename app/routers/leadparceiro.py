@@ -10,7 +10,10 @@ from app.services.contrato_automatico import (
     garantir_contrato,
 )
 from app.services.endereco_lead import validar_cep_lead
-from app.services.usuarios_operacionais import PERFIS_CONVERSAO, dominio_disponivel
+from app.services.usuarios_operacionais import (
+    PERFIS_CONVERSAO,
+    gerar_identificacao_operacional,
+)
 import re
 import secrets
 import traceback
@@ -1053,35 +1056,24 @@ async def converter_lead_em_parceiro(
         # Obtém o loja_id antes do commit.
         db.flush()
 
-        try:
-            dominio_loja = dominio_disponivel(
-                nova_loja.nmloja,
-                nova_loja.loja_id,
-                lambda email: db.query(Usuario).filter(Usuario.emailuser == email).first() is not None,
-            )
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        senha_operacional = "101010"
         usuarios_operacionais = []
-        perfis = [
-            (f"{prefixo}@{dominio_loja}", cargo, nome)
-            for prefixo, cargo, nome in PERFIS_CONVERSAO
-        ]
-        for email_operacional, cargo, nome_cargo in perfis:
-            if db.query(Usuario).filter(Usuario.emailuser == email_operacional).first():
-                raise HTTPException(409, f"O usuário {email_operacional} já existe.")
+        for cargo, nome_cargo in PERFIS_CONVERSAO:
+            senha_inicial_operacional = secrets.token_urlsafe(9)
             usuario_operacional = Usuario(
                 organizacao_id=nova_organizacao.organizacao_id,
                 loja_id=nova_loja.loja_id,
                 nmusuario=f"{nome_cargo} - {nova_loja.nmloja}",
-                emailuser=email_operacional,
-                senhahashuser=hash_senha(senha_operacional),
+                senhahashuser=hash_senha(senha_inicial_operacional),
                 dscargo=cargo,
                 situsuario="ATIVO",
             )
             db.add(usuario_operacional)
-            usuarios_operacionais.append(usuario_operacional)
+            usuarios_operacionais.append((usuario_operacional, senha_inicial_operacional))
         db.flush()
+        for usuario, _ in usuarios_operacionais:
+            usuario.identificacao = gerar_identificacao_operacional(
+                usuario.dscargo, nova_loja.nmloja, usuario.usuario_id,
+            )
 
         if primeira_conversao:
             categorias_padrao = db.query(CategoriaPadrao).filter(
@@ -1182,11 +1174,11 @@ async def converter_lead_em_parceiro(
                 {
                     "usuario_id": usuario.usuario_id,
                     "nome": usuario.nmusuario,
-                    "email": usuario.emailuser,
+                    "identificacao": usuario.identificacao,
                     "cargo": usuario.dscargo,
                     "senha_inicial": senha_operacional,
                 }
-                for usuario in usuarios_operacionais
+                for usuario, senha_operacional in usuarios_operacionais
             ],
         }
 

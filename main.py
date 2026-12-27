@@ -1656,6 +1656,11 @@ def executar_inicializacao_serializada() -> None:
         if bloqueado != 1:
             raise RuntimeError("Não foi possível obter o bloqueio de inicialização do banco.")
         try:
+            from scripts.database.migrations.preparar_identificacoes_operacionais import (
+                preparar_identificacoes,
+            )
+
+            preparar_identificacoes()
             for handler in _startup_handlers_originais:
                 handler()
         finally:
