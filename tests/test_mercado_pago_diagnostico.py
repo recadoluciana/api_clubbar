@@ -139,3 +139,21 @@ def test_diagnostico_de_falha_sem_identificador_ou_corpo_da_resposta(monkeypatch
     assert 'cabecalho_dispositivo=presente' in caplog.text
     assert {'timeout': 'status=sem_resposta', 'http': 'http=400 status=erro_http',
             'json': 'http=200 status=sem_status'}[falha] in caplog.text
+
+
+def test_diagnostico_codigo_oito_registra_so_nomes_conhecidos(caplog):
+    resposta = httpx.Response(400, json={
+        "error": "bad_request",
+        "message": (
+            "The name of the following parameters is wrong: "
+            "[additional_info.payer.address.city, additional_info.payer.address.federal_unit, "
+            "additional_info.payer.address.nome_invalido, cliente@example.com, cartao-ficticio]"
+        ),
+        "cause": [{"code": 8, "description": "Rua fictícia 345"}],
+    })
+
+    registrar_erro_mercado_pago("criar_pagamento_cartao", resposta)
+
+    assert "campos_invalidos=['additional_info.payer.address.city', 'additional_info.payer.address.federal_unit']" in caplog.text
+    for privado in ("nome_invalido", "cliente@example.com", "cartao-ficticio", "Rua fictícia 345"):
+        assert privado not in caplog.text

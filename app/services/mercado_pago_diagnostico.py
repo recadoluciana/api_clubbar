@@ -66,8 +66,15 @@ def _codigo(valor: object) -> str | None:
     return texto
 
 
+_CAMPOS_PAGAMENTO = re.compile(
+    r"\b(?:additional_info\.payer\.address\.(?:zip_code|street_name|street_number|"
+    r"neighborhood|city|federal_unit)|additional_info\.items(?:\[\d{1,3}\])?\."
+    r"(?:id|title|description|picture_url|category_id|quantity|unit_price)|application_fee)\b"
+)
+
+
 def registrar_erro_mercado_pago(operacao: str, resposta: httpx.Response) -> None:
-    """Registra apenas identificadores de erro e de requisição, nunca o corpo bruto."""
+    """Registra códigos, identificadores e nomes conhecidos de campos de erro."""
     try:
         dados = resposta.json()
     except ValueError:
@@ -102,7 +109,10 @@ def registrar_erro_mercado_pago(operacao: str, resposta: httpx.Response) -> None
         codigos = [codigo for codigo in codigos if dispositivo not in codigo]
         if request_id and dispositivo in request_id:
             request_id = None
+    campos_invalidos = []
+    if operacao == 'criar_pagamento_cartao' and '8' in codigos and isinstance(mensagem, str):
+        campos_invalidos = sorted(set(_CAMPOS_PAGAMENTO.findall(mensagem[:4096])))
     logger.warning(
-        'Mercado Pago erro operacao=%s http=%s codigos=%s request_id=%s',
-        operacao, resposta.status_code, codigos, request_id or 'indisponivel',
+        'Mercado Pago erro operacao=%s http=%s codigos=%s request_id=%s campos_invalidos=%s',
+        operacao, resposta.status_code, codigos, request_id or 'indisponivel', campos_invalidos,
     )
