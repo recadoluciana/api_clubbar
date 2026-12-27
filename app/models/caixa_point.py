@@ -51,3 +51,17 @@ class CaixaPagamentoPoint(Base):
     terminal_id = Column(String(120), nullable=False)
     ultimo_envio = Column(DateTime, nullable=False)
     itens = Column(JSON, nullable=False)
+
+
+class CaixaImpressaoPoint(Base):
+    __tablename__ = "caixa_impressao_point"
+    __table_args__ = {"mysql_engine": "InnoDB"}
+
+    itvenda_id = Column(BigInteger, ForeignKey("itvenda.itvenda_id"), primary_key=True)
+    checkout_id = Column(
+        BigInteger, ForeignKey("caixa_pagamento_point.checkout_id"), nullable=False,
+    )
+    nome_produto = Column(String(100), nullable=False)
+    tentar_em = Column(DateTime, nullable=True, index=True)
+    tentativas = Column(Integer, nullable=False, default=0)
+    acao_id = Column(String(120), nullable=True)

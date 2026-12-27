@@ -25,6 +25,7 @@ from app.models.mercado_pago_dados_cartao import MercadoPagoDadosCartao
 from app.models.politicacompra import PoliticaCompra
 from app.models.compra_evento import CompraEvento, CompraEventoItem
 from app.middleware.auditoria import AuditoriaMiddleware
+from app.services import caixa_impressao_point
 from app.services.auditoria_service import registrar_eventos_auditoria
 from app.services.storage_service import obter_arquivo
 
@@ -251,6 +252,8 @@ app.add_event_handler('shutdown', lembretes_fichas.encerrar)
 from app.services import narracao_evento_worker
 app.add_event_handler('startup', narracao_evento_worker.iniciar)
 app.add_event_handler('shutdown', narracao_evento_worker.encerrar)
+app.add_event_handler('startup', caixa_impressao_point.iniciar)
+app.add_event_handler('shutdown', caixa_impressao_point.encerrar)
 app.include_router(dispositivos_promocao.router)
 app.include_router(stripe_connect_piloto.router)
 app.include_router(stripe_connect.router)

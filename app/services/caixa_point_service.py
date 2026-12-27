@@ -15,6 +15,7 @@ from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.pagvenda import PagVenda
 from app.routers.pagamentos import _recalcular_itens_carrinho
+from app.services import caixa_impressao_point as impressao
 from app.services import mercado_pago_point as mp
 from app.services.carrinho_service import get_carrinho
 from app.services.mercado_pago_service import obter_token_loja
@@ -318,6 +319,7 @@ async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict,
         atual.payment_id = pagamento_id
         atual.dtconfirmacao = _agora_utc()
         atual.dsorigemconfirmacao = origem
+        impressao.enfileirar_fichas(db, atual, tentativa)
     elif novo_status in ESTADOS_TERMINAIS and ordem.get("status_detail") != "cancellation_requested":
         _concluir_estoque(db, atual, tentativa, baixar=False)
         atual.status = ESTADOS_TERMINAIS[novo_status]
