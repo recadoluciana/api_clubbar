@@ -976,20 +976,16 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         carrinho_id = int(carrinho.get('carrinho_id') or 0)
         if not carrinho_id:
             raise HTTPException(400, 'Carrinho inválido')
-        piloto_payments = apple_pay_orders.piloto_payments(
-            APP_ENV, loja_id=payload.loja_id, cliente_id=payload.cliente_id, carrinho_id=carrinho_id,
-        ) if usar_orders else None
-        enviar_orders = usar_orders and piloto_payments is None
         itens, _ = _recalcular_itens_carrinho(
             db, carrinho['itens'], payload.loja_id, payload.organizacao_id,
-            incluir_descricao=metodo != 'PIX', incluir_foto=enviar_orders,
+            incluir_descricao=metodo != 'PIX', incluir_foto=usar_orders,
         )
         validar_itens_evento_para_compra(db, itens)
         itens_checkout, valor_total, _ = _montar_itens_asaas(itens)
         _exigir_valor_positivo(valor_total)
         itens_cartao = (
             _itens_cartao_mercado_pago(db, itens)
-            if not enviar_orders and metodo != 'PIX'
+            if not usar_orders and metodo != 'PIX'
             else []
         )
 
@@ -1055,19 +1051,6 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             referencia = apple_pay_orders.referencia_token(payload.card_token)
             if db.query(CheckoutMercadoPago).filter_by(external_reference=referencia).first():
                 raise HTTPException(409, 'Esta autorização do Apple Pay já foi recebida.')
-        if piloto_payments:
-            referencia = f'MP-AP-PAYMENTS-PILOTO-{carrinho_id}'
-            if db.query(CheckoutMercadoPago).filter_by(external_reference=referencia).first():
-                raise HTTPException(409, 'Esta compra de teste já foi enviada. Confira a tentativa anterior.')
-            if (
-                str(conta_mp.mercadopago_user_id) != piloto_payments.vendedor_id
-                or payload.usar_cashback or payload.entrega
-                or len(itens) != 1 or itens[0]['produto_id'] != piloto_payments.produto_id
-                or itens[0]['qtitcarrinho'] != 1
-                or Decimal(str(valor_total)).quantize(Decimal('0.01')) != piloto_payments.valor
-                or payload.valor_total_confirmado != piloto_payments.valor
-            ):
-                raise HTTPException(409, 'A conta recebedora ou o pedido diverge da compra de teste autorizada.')
         valor_cashback, debitos = reservar_uso(
             db, cliente_id=payload.cliente_id, organizacao_id=payload.organizacao_id,
             loja_id=payload.loja_id, total_produtos=valor_total,
@@ -1085,7 +1068,6 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                     or loja.titularfinanceiro_id != conta_mp.titularfinanceiro_id
                     or loja.organizacao_id != payload.organizacao_id):
                 raise HTTPException(409, 'Apple Pay indisponível para este estabelecimento.')
-        if enviar_orders:
             itens_order = apple_pay_orders.montar_itens(
                 itens, categorias=_categorias_itens_cardapio(db, itens),
                 cashback=valor_cashback, valor=valor_cobrado,
@@ -1094,15 +1076,13 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
             valor_taxa_clubbar = Decimal('0.00')
         else:
             valor_taxa_clubbar = _calcular_comissao_produtos_mercado_pago(valor_cobrado, loja.vrtaxaprod)
-        if piloto_payments and valor_taxa_clubbar <= 0:
-            raise HTTPException(409, 'A compra de teste exige uma comissão do Clubbar maior que zero.')
         if experimento_central and Decimal(str(valor_taxa_clubbar)) <= 0:
             raise HTTPException(409, 'O teste precisa de uma comissão do Clubbar maior que zero.')
         checkout = CheckoutMercadoPago(
             lojamercadopago_id=conta_mp.lojamercadopago_id, carrinho_id=carrinho_id,
             cliente_id=payload.cliente_id, loja_id=payload.loja_id,
             preference_id=referencia, external_reference=referencia, status='CREATING',
-            metodo_solicitado=apple_pay_orders.METODO if enviar_orders else payload.dsmetodopag,
+            metodo_solicitado=apple_pay_orders.METODO if usar_orders else payload.dsmetodopag,
             valor=valor_cobrado,
             vrcashbackusado=valor_cashback, vrtaxaclubbar=valor_taxa_clubbar,
             dadosentrega=json.dumps(payload.entrega) if payload.entrega else None,
@@ -1115,7 +1095,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
         # uma resposta perdida pode corresponder a um pagamento real.
         db.commit()
         reserva_registrada = True
-        if enviar_orders:
+        if usar_orders:
             order = await apple_pay_orders.criar(
                 access_token=token, checkout=checkout, cliente=cliente, payload=payload,
                 itens=itens_order,
@@ -1181,11 +1161,7 @@ async def _pagar_produtos_mp(payload: PagarNovoIn, db: Session, usuario: dict, *
                 comprador=None if payload.usar_cartao_salvo_teste else cliente,
                 payer_email=email_teste if payload.usar_cartao_salvo_teste else email_cartao,
                 payer_document=documento_cartao,
-                device_id=payload.device_id,
-                chave_idempotencia=(
-                    str(uuid.uuid5(uuid.NAMESPACE_URL, referencia)) if piloto_payments
-                    else payload.idempotency_key or str(uuid.uuid4())
-                ),
+                device_id=payload.device_id, chave_idempotencia=payload.idempotency_key or str(uuid.uuid4()),
                 **({'customer_id_teste': customer_teste} if customer_teste else {}),
             )
             db.refresh(checkout, with_for_update=True)
