@@ -207,9 +207,11 @@ def test_mercado_pago_assume_apple_pay_quando_novas_compras_stripe_estao_desativ
 
 
 @pytest.mark.parametrize("ambiente", ["production", "development"])
-@pytest.mark.parametrize(("loja_id", "comissao"), [(2, "2.00"), (8, "2.00"), (11, "0.00"), (12, "3.00")])
+@pytest.mark.parametrize(("loja_id", "comissao", "valor"), [
+    (2, "2.00", "10.00"), (8, "2.00", "6.00"), (11, "0.00", "10.00"), (12, "3.00", "10.00"),
+])
 def test_apple_pay_usando_comissao_de_cada_loja(
-    db, checkout_oauth, loja_id, comissao, ambiente, monkeypatch
+    db, checkout_oauth, loja_id, comissao, valor, ambiente, monkeypatch
 ):
     p = checkout_oauth
     monkeypatch.setattr(pagamentos, "APP_ENV", ambiente)
@@ -217,8 +219,13 @@ def test_apple_pay_usando_comissao_de_cada_loja(
     p.loja.loja_id = loja_id
     p.loja.vrtaxaprod = Decimal(comissao)
     p.payload.loja_id = loja_id
+    p.payload.valor_total_confirmado = Decimal(valor)
     db.query(Carrinho).one().loja_id = loja_id
     db.commit()
+    monkeypatch.setattr(pagamentos, "get_carrinho", lambda *_: {"carrinho_id": 3, "itens": [{
+        "produto_id": 71, "qtitcarrinho": 1, "vrprecoprod": float(valor),
+    }]})
+    p.post.return_value = httpx.Response(201, json=_payment(p.ref, valor=valor))
 
     def habilitado(usuario):
         return asyncio.run(pagamentos.consultar_provedor_pagamento_loja(loja_id, usuario, db))["apple_pay_produtos"]
@@ -237,8 +244,8 @@ def test_apple_pay_usando_comissao_de_cada_loja(
     assert p.post.await_args.args[0].endswith("/v1/payments")
     req = p.post.await_args.kwargs
     assert req["headers"]["Authorization"] == "Bearer token"
-    assert req["json"]["transaction_amount"] == 10.00
-    taxa = Decimal(comissao) / 10
+    assert req["json"]["transaction_amount"] == float(valor)
+    taxa = (Decimal(comissao) * Decimal(valor) / 100).quantize(Decimal("0.01"))
     assert req["json"].get("application_fee", 0) == float(taxa)
     assert not {"splits", "marketplace_fee"} & req["json"].keys()
     checkout = db.query(CheckoutMercadoPago).one()
@@ -545,7 +552,6 @@ def test_checkout_envia_dados_do_comprador_e_cabecalho_do_dispositivo(
         assert contato["phone"] == {"area_code": "11", "number": "999990000"}
         assert contato["address"] == {
             "zip_code": "01000000", "street_name": "Rua de Cobrança", "street_number": 15,
-            "neighborhood": "Centro", "federal_unit": "SP", "city": "São Paulo",
         }
     else:
         assert not {"phone", "address"} & contato.keys()

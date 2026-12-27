@@ -91,15 +91,6 @@ def dados_contato(cliente: Cliente) -> dict:
     else:
         return dados
 
-    endereco = {"zip_code": cep, "street_name": rua[:100], "street_number": numero}
-    bairro = _texto(cliente.bairrocliente)
-    cidade = _texto(cliente.cidadecliente)
-    uf = _texto(cliente.ufcliente).upper()
-    if bairro:
-        endereco["neighborhood"] = bairro[:55]
-    if cidade:
-        endereco["city"] = cidade[:40]
-    if re.fullmatch(r"[A-Z]{2}", uf):
-        endereco["federal_unit"] = uf
-    dados["address"] = endereco
+    # O endereço do cartão usa os campos aceitos na validação da Payments API.
+    dados["address"] = {"zip_code": cep, "street_name": rua[:100], "street_number": numero}
     return dados
