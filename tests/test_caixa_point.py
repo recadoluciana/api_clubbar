@@ -17,11 +17,14 @@ from sqlalchemy.orm import Session
 
 import main  # Registra os modelos usados na API.
 from app.database import Base
-from app.models.beneficio_produto import BeneficioProdutoCampanha, BeneficioProdutoResgate
+from app.models.beneficio_produto import (
+    BeneficioProdutoCampanha, BeneficioProdutoGrupo, BeneficioProdutoGrupoItem, BeneficioProdutoResgate,
+)
 from app.models.caixa_point import (
     CaixaEstoque, CaixaImpressaoPoint, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico,
 )
 from app.models.carrinho import Carrinho
+from app.models.cardapio import Cardapio, CardapioItem, CardapioLoja, CardapioVersao
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.cliente import Cliente
 from app.models.itcarrinho import ItCarrinho
@@ -30,6 +33,7 @@ from app.models.loja import Loja
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.pagvenda import PagVenda
 from app.models.produto import Produto
+from app.models.reserva_compre_ganhe import ReservaCompreGanhe
 from app.models.venda import Venda
 from app.routers import caixa, mercado_pago_webhook as webhook
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
@@ -367,25 +371,40 @@ def test_resumo_do_caixa_preserva_itens_e_calcula_tempo_da_cobranca(monkeypatch)
 
 
 @pytest.mark.anyio
-async def test_cashier_cobra_itens_do_cardapio_sem_usar_carrinho_aberto(monkeypatch):
+@pytest.mark.parametrize("tipo,preco,quantidades,cancelar", [
+    (None, 15, (1, 1), False),
+    ("PACOTE", 36, (3, 1), False),
+    ("COMPRE_GANHE", 15, (1, 2), False),
+    ("COMPRE_GANHE", 15, (1, 2), True),
+    ("PERCENTUAL", 12, (1, 1), False),
+    ("VALOR", 15, (1, 1), False),
+    ("GRUPO", 13, (1, 1), False),
+])
+async def test_cashier_cobra_itens_do_cardapio_sem_usar_carrinho_aberto(monkeypatch, tipo, preco, quantidades, cancelar):
     engine = create_engine("sqlite://")
     modelos = (
         Loja, LojaMercadoPago, Cliente, Produto, Carrinho, ItCarrinho, CheckoutMercadoPago,
         CaixaTerminalPoint, CaixaEstoque, CaixaPagamentoPoint, Venda, PagVenda, ItVenda,
-        BeneficioProdutoCampanha, BeneficioProdutoResgate, CaixaImpressaoPoint,
+        BeneficioProdutoCampanha, BeneficioProdutoResgate, CaixaImpressaoPoint, ReservaCompreGanhe,
     )
-    tabelas_cardapio = ("evento", "cardapio", "cardapioversao", "cardapioitem")
+    tabelas_cardapio = (
+        "evento", "cardapio", "cardapioversao", "cardapioitem", "beneficioprodutogrupo",
+        "beneficioprodutogrupoitem", "cardapioloja", "cardapioprecoloja", "cardapioversaoprecoloja",
+        "cashback_saldo", "cashback_movimento",
+    )
     Base.metadata.create_all(engine, tables=[
         *(modelo.__table__ for modelo in modelos),
         *(Base.metadata.tables[nome] for nome in tabelas_cardapio),
     ])
-    catalogo = {"categorias": [{
+    catalogo = {"cardapio_id": 11, "categorias": [{
         "categoria_id": 8, "nmcategoria": "Cervejas", "dsicone": "sports_bar",
         "itens": [
             dict(produto_id=9, cardapioitem_id=19, sitproduto="ATIVO", nmproduto="Heineken",
                  vrpreco=18, vrprecofinal=15, dsproduto="Lata", urlfotoproduto="/media/heineken.png"),
             dict(produto_id=10, cardapioitem_id=20, sitproduto="ATIVO", nmproduto="Michelob",
                  vrpreco=20, vrprecofinal=20),
+            dict(produto_id=12, cardapioitem_id=22, sitproduto="ATIVO", nmproduto="Água cortesia",
+                 vrpreco=0, vrprecofinal=0),
         ],
     }]}
     monkeypatch.setattr(caixa, "cardapio_publicado", lambda *_: catalogo)
@@ -408,52 +427,101 @@ async def test_cashier_cobra_itens_do_cardapio_sem_usar_carrinho_aberto(monkeypa
                     emailcliente="caixa@example.com", senhahashcli="teste"),
             Produto(produto_id=9, organizacao_id=3, nmproduto="Heineken"),
             Produto(produto_id=10, organizacao_id=3, nmproduto="Michelob"),
+            Produto(produto_id=12, organizacao_id=3, nmproduto="Água cortesia"),
             Carrinho(carrinho_id=5, organizacao_id=3, loja_id=1, cliente_id=4, usuario_id=7),
             CaixaTerminalPoint(loja_id=1, lojamercadopago_id=2, terminal_id="NEWLAND_N950__TEST001",
                                mp_store_id="loja-mp", mp_pos_id="caixa-mp"),
             CaixaEstoque(loja_id=1, produto_id=9, saldo=4, reservado=0),
             CaixaEstoque(loja_id=1, produto_id=10, saldo=4, reservado=0),
         ])
+        db.add(BeneficioProdutoCampanha(
+            beneficioprodutocampanha_id=31, organizacao_id=3, loja_id=1, produto_id=12,
+            tipo="CORTESIA", nmcampanha="Água cortesia", dthrinicio=datetime(2020, 1, 1),
+        ))
+        if tipo == "GRUPO":
+            db.add_all([
+                Cardapio(cardapio_id=11, organizacao_id=3, nmcardapio="Cardápio"),
+                CardapioLoja(cardapioloja_id=1, cardapio_id=11, loja_id=1),
+                CardapioVersao(cardapioversao_id=2, cardapio_id=11, nrversao=1, statusversao="PUBLICADA"),
+                CardapioItem(cardapioitem_id=19, cardapioversao_id=2, cardapioversaocategoria_id=8,
+                             produto_id=9, vrpreco=18),
+                BeneficioProdutoGrupo(grupo_id=1, organizacao_id=3, loja_id=1, cardapio_id=11,
+                                      nome="Happy hour", inicio=datetime(2020, 1, 1)),
+                BeneficioProdutoGrupoItem(grupoitem_id=33, grupo_id=1, produto_id=9, preco_promocional=13),
+            ])
+        elif tipo:
+            campos = {
+                "PACOTE": {"qtitenspacote": 3, "vrpacote": 36},
+                "COMPRE_GANHE": {"produto_brinde_id": 10},
+                "PERCENTUAL": {"percentual_desconto": 20},
+                "VALOR": {"valor_desconto": 3},
+            }
+            db.add(BeneficioProdutoCampanha(
+                beneficioprodutocampanha_id=30, organizacao_id=3, loja_id=1, produto_id=9,
+                tipo=tipo, nmcampanha="Promoção da loja", dthrinicio=datetime(2020, 1, 1),
+                qtlimite=1, **campos[tipo],
+            ))
         db.commit()
         usuario = {"role": "usuario", "dscargo": "CASHIER", "sub": "7", "loja_id": 1, "organizacao_id": 3}
-        bebidas = caixa.cardapio_caixa(usuario, db)["categorias"][0]
+        tela = caixa.cardapio_caixa(usuario, db)
+        bebidas = tela["categorias"][0]
         assert (bebidas["id"], bebidas["nome"], bebidas["icone"]) == (8, "Cervejas", "sports_bar")
         assert bebidas["itens"][0]["foto"] == "/media/heineken.png"
+        assert [item["nome"] for item in bebidas["itens"]] == ["Heineken", "Michelob"]
+        assert [oferta["tipo"] for oferta in tela["ofertas"]] == ([tipo] if tipo else [])
+        if tipo:
+            assert tela["ofertas"][0]["itens"][0]["preco"] == preco
         assert db.query(Carrinho).count() == 1
 
         selecao = caixa.CaixaSelecaoIn(id=uuid4(), itens=[
-            caixa.CaixaSelecaoItemIn(cardapioitem_id=19, quantidade=1),
+            caixa.CaixaSelecaoItemIn(
+                cardapioitem_id=19, quantidade=1,
+                campanha_id=30 if tipo and tipo != "GRUPO" else None,
+                grupoitem_id=33 if tipo == "GRUPO" else None,
+            ),
             caixa.CaixaSelecaoItemIn(cardapioitem_id=20, quantidade=1),
         ])
+        total = preco + 20
         with pytest.raises(HTTPException, match="total do pedido mudou"):
-            await caixa.checkout_point(caixa.CaixaCobrancaIn(valor=36, selecao=selecao), usuario, db)
+            await caixa.checkout_point(caixa.CaixaCobrancaIn(valor=total + 1, selecao=selecao), usuario, db)
         db.rollback()
         envio.assert_not_awaited()
         assert db.query(CheckoutMercadoPago).count() == 0
 
-        cobranca = caixa.CaixaCobrancaIn(valor=35, selecao=selecao)
+        cobranca = caixa.CaixaCobrancaIn(valor=total, selecao=selecao)
         pendente = await caixa.checkout_point(cobranca, usuario, db)
         assert pendente["status"] == "PAGAR_NO_TERMINAL"
-        assert [item["nome"] for item in pendente["itens"]] == ["Heineken", "Michelob"]
-        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [(4, 1), (4, 1)]
+        assert pendente["venda_id"] is None
+        assert sorted(item["subtotal"] for item in pendente["itens"]) == sorted([preco, 20])
+        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [(4, q) for q in quantidades]
         checkout = db.get(CheckoutMercadoPago, pendente["id"])
         assert db.get(Carrinho, checkout.carrinho_id).sitcarrinho == "FECHADO"
         assert db.get(Carrinho, 5).sitcarrinho == "ABERTO"
         assert db.query(ItCarrinho).count() == 0
-        assert db.query(Venda).count() == 0
+        assert db.query(Venda).count() == int(tipo is not None)
+        if tipo:
+            assert db.get(Venda, checkout.venda_id).sitvenda == "PENDENTE"
+            if tipo != "GRUPO":
+                assert caixa.cardapio_caixa(usuario, db)["ofertas"] == []
 
-        ordem = _ordem("processed")
-        ordem.update(external_reference=checkout.external_reference, total_paid_amount="35.00")
-        ordem["transactions"]["payments"][0]["paid_amount"] = "35.00"
+        ordem = _ordem("canceled" if cancelar else "processed")
+        ordem.update(external_reference=checkout.external_reference, total_paid_amount=f"{total:.2f}")
+        ordem["transactions"]["payments"][0]["paid_amount"] = f"{total:.2f}"
         await caixa_point.aplicar_order(db, checkout, ordem, origem="TESTE")
+        status = "CANCELADO" if cancelar else "PAGO"
         repetido = await caixa.checkout_point(cobranca, usuario, db)
-        assert repetido["status"] == "PAGO"
-        assert (await caixa.reenviar_point(pendente["id"], usuario, db))["status"] == "PAGO"
+        assert repetido["status"] == status
+        assert (await caixa.reenviar_point(pendente["id"], usuario, db))["status"] == status
         envio.assert_awaited_once()
         venda = db.query(Venda).one()
-        assert (venda.cliente_id, venda.loja_id, venda.totalvenda) == (4, 1, 35)
-        assert db.query(ItVenda).count() == db.query(CaixaImpressaoPoint).count() == 2
-        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [(3, 0), (3, 0)]
+        assert (venda.cliente_id, venda.loja_id, venda.totalvenda) == (4, 1, total)
+        assert db.query(ItVenda).count() == sum(quantidades)
+        assert db.query(CaixaImpressaoPoint).count() == (0 if cancelar else sum(quantidades))
+        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [
+            (4 if cancelar else 4 - q, 0) for q in quantidades
+        ]
+        if tipo == "COMPRE_GANHE":
+            assert db.query(ReservaCompreGanhe).one().situacao == ("LIBERADA" if cancelar else "CONSUMIDA")
     engine.dispose()
 
 

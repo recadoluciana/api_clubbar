@@ -12,7 +12,10 @@ from app.models.produto import Produto
 from app.utils.datetime_utils import FUSO_BRASIL
 
 
-def reservar_para_pagamento(db: Session, *, itens: list[dict], carrinho_id: int, referencia: str) -> None:
+def reservar_para_pagamento(
+    db: Session, *, itens: list[dict], carrinho_id: int, referencia: str,
+    snapshot_point: bool = False,
+) -> None:
     """Reserva na abertura de pagamento, serializando por campanha; não confirma transação."""
     quantidades = Counter()
     for item in itens:
@@ -25,17 +28,18 @@ def reservar_para_pagamento(db: Session, *, itens: list[dict], carrinho_id: int,
     if not quantidades:
         return
     carrinho = db.query(Carrinho).filter(Carrinho.carrinho_id == carrinho_id).with_for_update().first()
-    if not carrinho or carrinho.sitcarrinho != "ABERTO":
+    if not carrinho or carrinho.sitcarrinho != ("FECHADO" if snapshot_point else "ABERTO"):
         raise HTTPException(409, "O carrinho não está disponível.")
-    atual = Counter()
-    for linha in db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho_id, ItCarrinho.produto_brinde_id.is_not(None)).with_for_update().all():
-        atual[(int(linha.beneficioprodutocampanha_id or 0), int(linha.produto_id), int(linha.produto_brinde_id))] += int(linha.qtitcarrinho or 1)
     recebido = Counter()
     for item in itens:
         if item.get("produto_brinde_id"):
             recebido[(int(item["campanha_id"]), int(item["produto_id"]), int(item["produto_brinde_id"]))] += int(item.get("qtitcarrinho") or item.get("qt_prod") or 1)
-    if atual != recebido:
-        raise HTTPException(409, "O carrinho mudou. Atualize-o antes de pagar.")
+    if not snapshot_point:
+        atual = Counter()
+        for linha in db.query(ItCarrinho).filter(ItCarrinho.carrinho_id == carrinho_id, ItCarrinho.produto_brinde_id.is_not(None)).with_for_update().all():
+            atual[(int(linha.beneficioprodutocampanha_id or 0), int(linha.produto_id), int(linha.produto_brinde_id))] += int(linha.qtitcarrinho or 1)
+        if atual != recebido:
+            raise HTTPException(409, "O carrinho mudou. Atualize-o antes de pagar.")
     if db.query(ReservaCompreGanhe).filter_by(carrinho_id=carrinho_id, situacao="RESERVADA").filter(ReservaCompreGanhe.referencia != referencia).with_for_update().first():
         raise HTTPException(409, "Há um pagamento pendente para esta promoção. Aguarde a confirmação ou o cancelamento.")
     for campanha_id in sorted(quantidades):

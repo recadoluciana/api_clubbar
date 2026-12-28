@@ -89,6 +89,10 @@ def enfileirar_fichas(db: Session, checkout: CheckoutMercadoPago, tentativa: Cai
         item["produto_id"]: " ".join((item.get("nmproduto") or "").split())
         for item in tentativa.itens
     }
+    nomes.update({
+        item["produto_brinde_id"]: item["nome_brinde"]
+        for item in tentativa.itens if item.get("produto_brinde_id") and item.get("nome_brinde")
+    })
     db.flush()
     try:
         # A fila só fica disponível ao worker depois do commit do pagamento.
