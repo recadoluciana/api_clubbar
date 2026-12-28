@@ -39,9 +39,20 @@ class CaixaItemIn(BaseModel):
     observacao: str | None = None
 
 
+class CaixaSelecaoItemIn(BaseModel):
+    cardapioitem_id: int = Field(gt=0)
+    quantidade: int = Field(ge=1, le=200)
+
+
+class CaixaSelecaoIn(BaseModel):
+    id: uuid.UUID
+    itens: list[CaixaSelecaoItemIn] = Field(min_length=1, max_length=200)
+
+
 class CaixaCobrancaIn(BaseModel):
     valor: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     meio: Literal["PIX"] | None = None
+    selecao: CaixaSelecaoIn | None = None
 
 
 class CaixaTerminalIn(BaseModel):
@@ -205,7 +216,7 @@ def limpar_carrinho_caixa(
     return {"ok": True, "itens_removidos": removidos}
 
 
-def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
+def _cardapio_caixa(db: Session, loja_id: int) -> list[dict]:
     try:
         cardapio = cardapio_publicado(loja_id, db)
     except HTTPException as erro:
@@ -217,17 +228,40 @@ def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
         estoque = {
             linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()
         }
-    produtos = {}
+    categorias = []
     for categoria in cardapio["categorias"]:
+        produtos = []
         for item in categoria["itens"]:
             if item["sitproduto"] == "ATIVO":
                 linha = estoque.get(item["produto_id"])
-                produtos.setdefault(item["produto_id"], {
+                produtos.append({
                     "produto_id": item["produto_id"], "nome": item["nmproduto"],
                     "cardapioitem_id": item["cardapioitem_id"],
                     "preco": item["vrprecofinal"], "saldo": linha.saldo if linha else None,
                     "reservado": linha.reservado if linha else 0,
+                    "preco_original": item.get("vrpreco"),
+                    "descricao": item.get("dsproduto"),
+                    "foto": item.get("urlfotoproduto"),
                 })
+        if produtos:
+            categorias.append({
+                "id": categoria.get("categoria_id"),
+                "nome": categoria.get("nmcategoria"),
+                "icone": categoria.get("dsicone"),
+                "itens": produtos,
+            })
+    return categorias
+
+
+def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
+    produtos = {}
+    for categoria in _cardapio_caixa(db, loja_id):
+        for item in categoria["itens"]:
+            produtos.setdefault(item["produto_id"], {
+                campo: item[campo] for campo in (
+                    "produto_id", "nome", "cardapioitem_id", "preco", "saldo", "reservado",
+                )
+            })
     return list(produtos.values())
 
 
@@ -241,6 +275,12 @@ def _contexto_cashier(payload: dict, db: Session) -> tuple[Loja, Cliente]:
 def produtos_caixa(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, _ = _contexto_cashier(payload, db)
     return _produtos_caixa(db, loja.loja_id)
+
+
+@router.get("/cardapio")
+def cardapio_caixa(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
+    loja, _ = _contexto_cashier(payload, db)
+    return {"categorias": _cardapio_caixa(db, loja.loja_id)}
 
 
 @router.get("/checkout/point/ultimo")
@@ -264,23 +304,29 @@ async def checkout_point(
         raise HTTPException(409, "Cobranças pela Point estão desativadas neste ambiente.")
     exigir_gateway(GatewayCheckout.MERCADO_PAGO)
     point.exigir_estrutura(db)
-    pendente = point.pedido_pendente(db, loja.loja_id, int(payload["sub"]))
+    usuario_id = int(payload["sub"])
+    selecao = dados.selecao
+    anterior = point.pedido_da_selecao(db, loja.loja_id, usuario_id, selecao.id) if selecao else None
+    if anterior and anterior[0].status not in point.EM_ABERTO:
+        return point.resumo_para_caixa(*anterior)
+    pendente = anterior or point.pedido_pendente(db, loja.loja_id, usuario_id)
     conta_id = pendente[0].lojamercadopago_id if pendente else None
     token, conta = await point.credencial_point(db, loja.loja_id, conta_id)
     checkout, tentativa, nova = point.preparar(
-        db, loja_id=loja.loja_id, cliente_id=cliente.cliente_id, usuario_id=int(payload["sub"]),
+        db, loja_id=loja.loja_id, cliente_id=cliente.cliente_id, usuario_id=usuario_id,
         conta_id=conta.lojamercadopago_id, valor=dados.valor, pix=dados.meio == "PIX",
+        selecao_id=selecao.id if selecao else None,
+        selecao=[item.model_dump() for item in selecao.itens] if selecao else None,
     )
+    if checkout.status not in point.EM_ABERTO:
+        return point.resumo_para_caixa(checkout, tentativa)
     if checkout.lojamercadopago_id != conta.lojamercadopago_id:
         raise HTTPException(409, "A cobrança em andamento pertence a outra conta da loja.")
     resultado = await point.despachar(db, checkout, tentativa, token, inicial=nova)
     return point.resumo_para_caixa(checkout, tentativa, resultado=resultado)
 
 
-@router.get("/checkout/point/{checkout_id}")
-async def consultar_point(
-    checkout_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
-):
+def _pedido_point_do_caixa(checkout_id: int, payload: dict, db: Session):
     loja, cliente = _contexto_cashier(payload, db)
     if not point.estrutura_disponivel(db):
         raise HTTPException(404, "Cobrança Point não encontrada.")
@@ -291,10 +337,32 @@ async def consultar_point(
     ).first()
     if not registro:
         raise HTTPException(404, "Cobrança Point não encontrada.")
-    checkout, tentativa = registro
+    return registro
+
+
+@router.post("/checkout/point/{checkout_id}/reenviar")
+async def reenviar_point(
+    checkout_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    checkout, tentativa = _pedido_point_do_caixa(checkout_id, payload, db)
+    if checkout.status not in {"ENVIANDO", "INCERTO"}:
+        return point.resumo_para_caixa(checkout, tentativa)
+    if not point.point_habilitada():
+        raise HTTPException(409, "Cobranças pela Point estão desativadas neste ambiente.")
+    exigir_gateway(GatewayCheckout.MERCADO_PAGO)
+    token, _ = await point.credencial_point(db, checkout.loja_id, checkout.lojamercadopago_id)
+    resultado = await point.despachar(db, checkout, tentativa, token, inicial=False)
+    return point.resumo_para_caixa(checkout, tentativa, resultado=resultado)
+
+
+@router.get("/checkout/point/{checkout_id}")
+async def consultar_point(
+    checkout_id: int, payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db),
+):
+    checkout, tentativa = _pedido_point_do_caixa(checkout_id, payload, db)
     if checkout.status not in point.EM_ABERTO:
         return point.resumo_para_caixa(checkout, tentativa)
-    token, _ = await point.credencial_point(db, loja.loja_id, checkout.lojamercadopago_id)
+    token, _ = await point.credencial_point(db, checkout.loja_id, checkout.lojamercadopago_id)
     resultado = await point.consultar(db, checkout, token)
     return point.resumo_para_caixa(checkout, tentativa, resultado=resultado)
 

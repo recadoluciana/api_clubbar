@@ -5,6 +5,7 @@ from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -22,11 +23,13 @@ from app.models.caixa_point import (
 )
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
+from app.models.cliente import Cliente
 from app.models.itcarrinho import ItCarrinho
 from app.models.itvenda import ItVenda
 from app.models.loja import Loja
 from app.models.lojamercadopago import LojaMercadoPago
 from app.models.pagvenda import PagVenda
+from app.models.produto import Produto
 from app.models.venda import Venda
 from app.routers import caixa, mercado_pago_webhook as webhook
 from app.services import caixa_point_service as caixa_point, mercado_pago_point as point
@@ -361,6 +364,97 @@ def test_resumo_do_caixa_preserva_itens_e_calcula_tempo_da_cobranca(monkeypatch)
     assert pago["segundos_restantes"] is None
     assert pago["venda_id"] == 34
     assert pago["itens"] == pendente["itens"]
+
+
+@pytest.mark.anyio
+async def test_cashier_cobra_itens_do_cardapio_sem_usar_carrinho_aberto(monkeypatch):
+    engine = create_engine("sqlite://")
+    modelos = (
+        Loja, LojaMercadoPago, Cliente, Produto, Carrinho, ItCarrinho, CheckoutMercadoPago,
+        CaixaTerminalPoint, CaixaEstoque, CaixaPagamentoPoint, Venda, PagVenda, ItVenda,
+        BeneficioProdutoCampanha, BeneficioProdutoResgate, CaixaImpressaoPoint,
+    )
+    tabelas_cardapio = ("evento", "cardapio", "cardapioversao", "cardapioitem")
+    Base.metadata.create_all(engine, tables=[
+        *(modelo.__table__ for modelo in modelos),
+        *(Base.metadata.tables[nome] for nome in tabelas_cardapio),
+    ])
+    catalogo = {"categorias": [{
+        "categoria_id": 8, "nmcategoria": "Cervejas", "dsicone": "sports_bar",
+        "itens": [
+            dict(produto_id=9, cardapioitem_id=19, sitproduto="ATIVO", nmproduto="Heineken",
+                 vrpreco=18, vrprecofinal=15, dsproduto="Lata", urlfotoproduto="/media/heineken.png"),
+            dict(produto_id=10, cardapioitem_id=20, sitproduto="ATIVO", nmproduto="Michelob",
+                 vrpreco=20, vrprecofinal=20),
+        ],
+    }]}
+    monkeypatch.setattr(caixa, "cardapio_publicado", lambda *_: catalogo)
+    monkeypatch.setattr(caixa_point, "cardapio_publicado", lambda *_: catalogo)
+    monkeypatch.setattr(caixa_point, "get_carrinho", Mock(side_effect=AssertionError("Carrinho legado")))
+    monkeypatch.setattr(caixa_point, "point_habilitada", lambda: True)
+    monkeypatch.setenv("GATEWAY_PAGAMENTOS", "mercado_pago")
+    monkeypatch.setattr(caixa_point, "credencial_point", AsyncMock(
+        return_value=("token-simulado", SimpleNamespace(lojamercadopago_id=2)),
+    ))
+    envio = AsyncMock(side_effect=lambda _, **kwargs: {
+        **_ordem("at_terminal"), "external_reference": kwargs["referencia"],
+    })
+    monkeypatch.setattr(point, "criar_order", envio)
+    monkeypatch.setattr(impressao, "notificar_fichas_disponiveis", Mock())
+    with Session(engine) as db:
+        db.add_all([
+            Loja(loja_id=1, organizacao_id=3, nmloja="Loja de teste", cpfcnpjloja="123"),
+            Cliente(cliente_id=4, cliente_padrao="S", nmcliente="Caixa",
+                    emailcliente="caixa@example.com", senhahashcli="teste"),
+            Produto(produto_id=9, organizacao_id=3, nmproduto="Heineken"),
+            Produto(produto_id=10, organizacao_id=3, nmproduto="Michelob"),
+            Carrinho(carrinho_id=5, organizacao_id=3, loja_id=1, cliente_id=4, usuario_id=7),
+            CaixaTerminalPoint(loja_id=1, lojamercadopago_id=2, terminal_id="NEWLAND_N950__TEST001",
+                               mp_store_id="loja-mp", mp_pos_id="caixa-mp"),
+            CaixaEstoque(loja_id=1, produto_id=9, saldo=4, reservado=0),
+            CaixaEstoque(loja_id=1, produto_id=10, saldo=4, reservado=0),
+        ])
+        db.commit()
+        usuario = {"role": "usuario", "dscargo": "CASHIER", "sub": "7", "loja_id": 1, "organizacao_id": 3}
+        bebidas = caixa.cardapio_caixa(usuario, db)["categorias"][0]
+        assert (bebidas["id"], bebidas["nome"], bebidas["icone"]) == (8, "Cervejas", "sports_bar")
+        assert bebidas["itens"][0]["foto"] == "/media/heineken.png"
+        assert db.query(Carrinho).count() == 1
+
+        selecao = caixa.CaixaSelecaoIn(id=uuid4(), itens=[
+            caixa.CaixaSelecaoItemIn(cardapioitem_id=19, quantidade=1),
+            caixa.CaixaSelecaoItemIn(cardapioitem_id=20, quantidade=1),
+        ])
+        with pytest.raises(HTTPException, match="total do pedido mudou"):
+            await caixa.checkout_point(caixa.CaixaCobrancaIn(valor=36, selecao=selecao), usuario, db)
+        db.rollback()
+        envio.assert_not_awaited()
+        assert db.query(CheckoutMercadoPago).count() == 0
+
+        cobranca = caixa.CaixaCobrancaIn(valor=35, selecao=selecao)
+        pendente = await caixa.checkout_point(cobranca, usuario, db)
+        assert pendente["status"] == "PAGAR_NO_TERMINAL"
+        assert [item["nome"] for item in pendente["itens"]] == ["Heineken", "Michelob"]
+        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [(4, 1), (4, 1)]
+        checkout = db.get(CheckoutMercadoPago, pendente["id"])
+        assert db.get(Carrinho, checkout.carrinho_id).sitcarrinho == "FECHADO"
+        assert db.get(Carrinho, 5).sitcarrinho == "ABERTO"
+        assert db.query(ItCarrinho).count() == 0
+        assert db.query(Venda).count() == 0
+
+        ordem = _ordem("processed")
+        ordem.update(external_reference=checkout.external_reference, total_paid_amount="35.00")
+        ordem["transactions"]["payments"][0]["paid_amount"] = "35.00"
+        await caixa_point.aplicar_order(db, checkout, ordem, origem="TESTE")
+        repetido = await caixa.checkout_point(cobranca, usuario, db)
+        assert repetido["status"] == "PAGO"
+        assert (await caixa.reenviar_point(pendente["id"], usuario, db))["status"] == "PAGO"
+        envio.assert_awaited_once()
+        venda = db.query(Venda).one()
+        assert (venda.cliente_id, venda.loja_id, venda.totalvenda) == (4, 1, 35)
+        assert db.query(ItVenda).count() == db.query(CaixaImpressaoPoint).count() == 2
+        assert [(item.saldo, item.reservado) for item in db.query(CaixaEstoque)] == [(3, 0), (3, 0)]
+    engine.dispose()
 
 
 @pytest.fixture
