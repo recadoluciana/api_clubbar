@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Dict, Optional
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
@@ -45,6 +46,22 @@ def ratear_em_centavos(valor_total: Any, quantidade: int) -> list[Decimal]:
     ]
 
 
+def _contar_fichas_promocionais(db: Session, campanha_id: int) -> int:
+    # A leitura bloqueante inclui vendas reservadas por outra transação que
+    # terminou enquanto esta aguardava o bloqueio da campanha.
+    return len(
+        db.query(ItVenda.itvenda_id)
+        .join(Venda, Venda.venda_id == ItVenda.venda_id)
+        .filter(
+            ItVenda.beneficioprodutocampanha_id == campanha_id,
+            ItVenda.sititvenda == "ATIVO",
+            Venda.sitvenda.in_(("PENDENTE", "PAGA")),
+        )
+        .with_for_update()
+        .all()
+    )
+
+
 def validar_limite_pacotes(
     db: Session,
     *,
@@ -59,6 +76,7 @@ def validar_limite_pacotes(
             == campanha.beneficioprodutocampanha_id
         )
         .with_for_update()
+        .populate_existing()
         .first()
     )
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
@@ -75,18 +93,7 @@ def validar_limite_pacotes(
         raise HTTPException(409, "Esta promoção não está mais disponível.")
     if campanha.qtlimite is None:
         return
-    fichas_vendidas = int(
-        db.query(ItVenda.itvenda_id)
-        .join(Venda, Venda.venda_id == ItVenda.venda_id)
-        .filter(
-            ItVenda.beneficioprodutocampanha_id
-            == campanha.beneficioprodutocampanha_id,
-            ItVenda.sititvenda == "ATIVO",
-            Venda.sitvenda.in_(("PENDENTE", "PAGA")),
-        )
-        .count()
-        or 0
-    )
+    fichas_vendidas = _contar_fichas_promocionais(db, campanha.beneficioprodutocampanha_id)
     pacotes_vendidos = fichas_vendidas // int(campanha.qtitenspacote or 1)
     if pacotes_vendidos + quantidade_pacotes > int(campanha.qtlimite):
         raise HTTPException(409, "Esta promoção já atingiu a quantidade disponível.")
@@ -106,6 +113,7 @@ def validar_limite_promocao_percentual(
             == campanha.beneficioprodutocampanha_id
         )
         .with_for_update()
+        .populate_existing()
         .first()
     )
     agora = datetime.now(FUSO_BRASIL).replace(tzinfo=None)
@@ -122,18 +130,7 @@ def validar_limite_promocao_percentual(
         raise HTTPException(409, "Esta promoção não está mais disponível.")
     if campanha.qtlimite is None:
         return
-    unidades_vendidas = int(
-        db.query(ItVenda.itvenda_id)
-        .join(Venda, Venda.venda_id == ItVenda.venda_id)
-        .filter(
-            ItVenda.beneficioprodutocampanha_id
-            == campanha.beneficioprodutocampanha_id,
-            ItVenda.sititvenda == "ATIVO",
-            Venda.sitvenda.in_(("PENDENTE", "PAGA")),
-        )
-        .count()
-        or 0
-    )
+    unidades_vendidas = _contar_fichas_promocionais(db, campanha.beneficioprodutocampanha_id)
     if unidades_vendidas + quantidade > int(campanha.qtlimite):
         raise HTTPException(409, "Esta promoção já atingiu a quantidade disponível.")
 
@@ -145,19 +142,27 @@ def adicionar_itens_produto_venda(
     itens: list[Dict[str, Any]],
 ) -> None:
     """Cria fichas de produto, expandindo promoções em pacote em fichas unitárias."""
-    campanhas_ids = {
-        int(item["campanha_id"])
-        for item in itens
-        if item.get("campanha_id") is not None
-    }
+    quantidades_por_campanha = Counter()
+    for item in itens:
+        if item.get("campanha_id") is not None:
+            quantidades_por_campanha[int(item["campanha_id"])] += int(
+                item.get("qtitcarrinho") or item.get("qt") or 1
+            )
     campanhas = {
         int(campanha.beneficioprodutocampanha_id): campanha
         for campanha in db.query(BeneficioProdutoCampanha).filter(
             BeneficioProdutoCampanha.beneficioprodutocampanha_id.in_(
-                campanhas_ids or {-1}
+                quantidades_por_campanha.keys() or {-1}
             )
         ).all()
     }
+    for campanha_id in sorted(campanhas):
+        campanha = campanhas[campanha_id]
+        quantidade = quantidades_por_campanha[campanha_id]
+        if campanha.tipo == "PACOTE":
+            validar_limite_pacotes(db, campanha=campanha, quantidade_pacotes=quantidade)
+        elif campanha.tipo in ("PERCENTUAL", "VALOR"):
+            validar_limite_promocao_percentual(db, campanha=campanha, quantidade=quantidade)
 
     premios = [int(item["beneficio_resgate_id"]) for item in itens if item.get("beneficio_resgate_id") is not None]
     venda = db.query(Venda).filter(Venda.venda_id == venda_id).first() if premios else None
@@ -261,11 +266,6 @@ def adicionar_itens_produto_venda(
             fichas_por_pacote = int(campanha.qtitenspacote or 0)
             if fichas_por_pacote < 2:
                 raise HTTPException(409, "A promoção em pacote está inválida.")
-            validar_limite_pacotes(
-                db,
-                campanha=campanha,
-                quantidade_pacotes=quantidade_linhas,
-            )
             valores = ratear_em_centavos(
                 item.get("vrunitario"), fichas_por_pacote
             )
@@ -299,13 +299,6 @@ def adicionar_itens_produto_venda(
                         )
                     )
             continue
-
-        if campanha and campanha.tipo in ("PERCENTUAL", "VALOR"):
-            validar_limite_promocao_percentual(
-                db,
-                campanha=campanha,
-                quantidade=quantidade_linhas,
-            )
 
         for _ in range(quantidade_linhas):
             db.add(

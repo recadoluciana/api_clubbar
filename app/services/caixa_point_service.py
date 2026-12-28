@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import APP_ENV, MERCADO_PAGO_OAUTH_TEST_TOKEN
 from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico
+from app.models.cardapio import CardapioItem
 from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
@@ -19,9 +20,12 @@ from app.routers.cardapios import cardapio_publicado
 from app.routers.pagamentos import _recalcular_itens_carrinho
 from app.services import caixa_impressao_point as impressao
 from app.services import mercado_pago_point as mp
+from app.services.caixa_ofertas import cotar_campanha
+from app.services.campanhas_grupo import preco_grupo
 from app.services.carrinho_service import get_carrinho
+from app.services.compre_ganhe_reserva_service import concluir_reserva, liberar_reserva, reservar_para_pagamento
 from app.services.mercado_pago_service import obter_token_loja
-from app.services.pagamento_status_service import set_venda_como_paga
+from app.services.pagamento_status_service import set_venda_como_cancelada, set_venda_como_paga
 from app.services.venda_service import criar_ou_obter_venda_idempotente
 
 
@@ -122,7 +126,7 @@ def resumo(checkout: CheckoutMercadoPago) -> dict:
         "id": checkout.checkout_mercadopago_id,
         "status": checkout.status,
         "valor": checkout.valor,
-        "venda_id": checkout.venda_id,
+        "venda_id": checkout.venda_id if checkout.status == "PAGO" else None,
         "meio": "PIX" if checkout.external_reference.startswith(mp.PREFIXO_PIX) else None,
     }
 
@@ -137,7 +141,7 @@ def resumo_para_caixa(
         segundos_restantes = max(0, ceil((limite - _agora_utc()).total_seconds()))
     itens = [
         {
-            "nome": item["nmproduto"],
+            "nome": _nome_do_item(item),
             "quantidade": item["qtitcarrinho"],
             "subtotal": Decimal(str(item["vrunitario"])) * item["qtitcarrinho"],
         }
@@ -146,10 +150,22 @@ def resumo_para_caixa(
     return {**dados, "segundos_restantes": segundos_restantes, "itens": itens}
 
 
+def _nome_do_item(item: dict, *, incluir_brinde: bool = True) -> str:
+    nome = " ".join(item["nmproduto"].split())
+    if unidades := item.get("qtitenspacote"):
+        return f"{nome} · Pacote de {unidades}"
+    if incluir_brinde and (brinde := item.get("nome_brinde")):
+        return f"{nome} + {brinde}"
+    return nome
+
+
 def _quantidades(itens: list[dict]) -> Counter:
     quantidades = Counter()
     for item in itens:
-        quantidades[item["produto_id"]] += item["qtitcarrinho"]
+        quantidade = item["qtitcarrinho"]
+        quantidades[item["produto_id"]] += quantidade * (item.get("qtitenspacote") or 1)
+        if brinde := item.get("produto_brinde_id"):
+            quantidades[brinde] += quantidade
     return quantidades
 
 
@@ -179,8 +195,10 @@ def pedido_da_selecao(db: Session, loja_id: int, usuario_id: int, selecao_id: UU
     ).populate_existing().first()
 
 
-def _itens_selecionados(db: Session, loja_id: int, selecao: list[dict]) -> list[dict]:
-    cardapio = cardapio_publicado(loja_id, db)
+def _itens_selecionados(db: Session, loja: Loja, selecao: list[dict]) -> list[dict]:
+    cardapio = cardapio_publicado(loja.loja_id, db)
+    if cardapio.get("vendas_habilitadas") is False:
+        raise HTTPException(409, "As vendas deste cardápio estão desativadas.")
     disponiveis = {
         item["cardapioitem_id"]: item
         for categoria in cardapio["categorias"]
@@ -189,24 +207,41 @@ def _itens_selecionados(db: Session, loja_id: int, selecao: list[dict]) -> list[
     }
     itens = []
     ids = set()
-    for escolha in selecao:
+    for escolha in sorted(selecao, key=lambda item: item.get("campanha_id") or 0):
         item_id = escolha["cardapioitem_id"]
-        if item_id in ids:
-            raise HTTPException(422, "Cada item do cardápio deve aparecer uma vez no pedido.")
-        ids.add(item_id)
+        campanha_id = escolha.get("campanha_id")
+        grupoitem_id = escolha.get("grupoitem_id")
+        preco_normal = escolha.get("preco_normal", False)
+        chave = (item_id, campanha_id, grupoitem_id, preco_normal)
+        if chave in ids or sum(bool(opcao) for opcao in chave[1:]) > 1:
+            raise HTTPException(422, "Seleção promocional duplicada ou inválida.")
+        ids.add(chave)
         item = disponiveis.get(item_id)
         if not item:
             raise HTTPException(409, "Um item saiu do cardápio da loja. Atualize a seleção.")
-        itens.append({
+        dados = {
             "cardapioitem_id": item_id,
             "produto_id": item["produto_id"],
             "qtitcarrinho": escolha["quantidade"],
-            "vrprecoprod": item["vrprecofinal"],
-        })
+            "vrprecoprod": item.get("vrpreco", item["vrprecofinal"]) if preco_normal else item["vrprecofinal"],
+        }
+        if campanha_id is not None:
+            dados.update(cotar_campanha(db, loja, cardapio["cardapio_id"], item, campanha_id))
+        if grupoitem_id is not None:
+            cardapioitem = db.get(CardapioItem, item_id)
+            if not cardapioitem:
+                raise HTTPException(409, "Um item saiu do cardápio da loja. Atualize a seleção.")
+            dados.update(
+                grupoitem_id=grupoitem_id,
+                vrprecoprod=preco_grupo(db, grupoitem_id, cardapioitem, loja.loja_id, loja.organizacao_id),
+            )
+        if dados["vrprecoprod"] <= 0:
+            raise HTTPException(409, "Cortesias e benefícios pessoais são resgatados no Clubbar Client.")
+        itens.append(dados)
     return itens
 
 
-def preparar(
+async def preparar(
     db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, conta_id: int,
     valor: Decimal, pix: bool = False, selecao_id: UUID | None = None,
     selecao: list[dict] | None = None,
@@ -233,20 +268,25 @@ def preparar(
         carrinho_id = carrinho["carrinho_id"]
         itens_pedido = carrinho["itens"]
     else:
-        itens_pedido = _itens_selecionados(db, loja_id, selecao)
+        itens_pedido = _itens_selecionados(db, loja, selecao)
 
     itens, total = _recalcular_itens_carrinho(db, itens_pedido, loja_id, loja.organizacao_id)
+    if any(item["vrunitario"] <= 0 for item in itens):
+        raise HTTPException(409, "A Point aceita apenas itens com valor de compra.")
     total = Decimal(str(total)).quantize(Decimal("0.01"))
     if total != valor or total <= 0:
         raise HTTPException(409, "O total do pedido mudou. Atualize a seleção antes de cobrar.")
-    if any(item.get("campanha_id") or item.get("grupoitem_id") or item.get("beneficio_resgate_id") for item in itens):
+    if selecao is None and any(item.get("campanha_id") or item.get("grupoitem_id") or item.get("beneficio_resgate_id") for item in itens):
         raise HTTPException(409, "Retire os itens com benefícios exclusivos do app do cliente.")
     quantidades = _quantidades(itens)
     estoque = _estoque(db, loja_id, quantidades)
     for produto_id, quantidade in quantidades.items():
         linha = estoque.get(produto_id)
         if not linha or linha.saldo - linha.reservado < quantidade:
-            nome = next(item["nmproduto"] for item in itens if item["produto_id"] == produto_id)
+            nome = next(
+                (item["nmproduto"] for item in itens if item["produto_id"] == produto_id),
+                next((item.get("nome_brinde") for item in itens_pedido if item.get("produto_brinde_id") == produto_id), "o brinde"),
+            )
             raise HTTPException(409, f"Estoque insuficiente para {nome}.")
         linha.reservado += quantidade
 
@@ -263,17 +303,30 @@ def preparar(
     # A Point liquida na conta da loja. O snapshot não atribui comissão ao Clubbar.
     snapshot = [{
         **item, "pctaxaitvenda": 0, "vrtaxaitvenda": 0,
-    } for item in itens]
+        **({"nome_brinde": original["nome_brinde"]} if original.get("nome_brinde") else {}),
+    } for item, original in zip(itens, itens_pedido, strict=True)]
     # A referência também conserva a configuração original para reenvios.
     prefixo = mp.PREFIXO_PIX if pix else mp.PREFIXO_PEDIDO
     chave = uuid4().hex if selecao_id is None else _chave_selecao(loja_id, usuario_id, selecao_id)
     referencia = f"{prefixo}{chave}"
     agora = _agora_utc()
+    venda_id = None
+    if any(item.get("campanha_id") or item.get("grupoitem_id") for item in snapshot):
+        # A venda pendente reserva a promoção junto aos demais canais de venda.
+        # As fichas só ficam disponíveis após a aprovação.
+        reservar_para_pagamento(db, itens=snapshot, carrinho_id=carrinho_id, referencia=referencia, snapshot_point=True)
+        venda = await criar_ou_obter_venda_idempotente(
+            db, loja_id=loja_id, organizacao_id=loja.organizacao_id,
+            cliente_id=cliente_id, usuario_id=usuario_id,
+            carrinho={"carrinho_id": carrinho_id, "itens": snapshot, "total": total},
+            plataforma="OUTROS", metodo_pagamento="PIX" if pix else "CREDITO", provedor="MERCADO_PAGO",
+        )
+        venda_id = venda["venda_id"]
     checkout = CheckoutMercadoPago(
         carrinho_id=carrinho_id, loja_id=loja_id, cliente_id=cliente_id,
         lojamercadopago_id=conta_id, preference_id=referencia, external_reference=referencia,
         metodo_solicitado=mp.PAGAMENTO, status="ENVIANDO", valor=total,
-        dtcriacao=agora,
+        dtcriacao=agora, venda_id=venda_id,
     )
     db.add(checkout)
     db.flush()
@@ -304,6 +357,15 @@ def _concluir_estoque(db: Session, checkout, tentativa, *, baixar: bool) -> None
         linha.reservado -= quantidade
         if baixar:
             linha.saldo -= quantidade
+
+
+def _encerrar_sem_pagamento(db: Session, checkout, tentativa, status: str) -> None:
+    _concluir_estoque(db, checkout, tentativa, baixar=False)
+    if checkout.venda_id:
+        set_venda_como_cancelada(db, venda_id=checkout.venda_id, gateway="MERCADO_PAGO")
+    if any(item.get("produto_brinde_id") for item in tentativa.itens):
+        liberar_reserva(db, referencia=checkout.external_reference)
+    checkout.status = status
 
 
 def _validar_order(checkout, tentativa, ordem: dict) -> tuple[str, dict | None]:
@@ -363,32 +425,37 @@ async def aplicar_order(db: Session, checkout: CheckoutMercadoPago, ordem: dict,
         forma = "PIX" if metodo.get("id") == "pix" else {
             "credit_card": "CREDITO", "debit_card": "DEBITO", "bank_transfer": "PIX",
         }.get(tipo, "OUTRO")
-        venda = await criar_ou_obter_venda_idempotente(
-            db, loja_id=loja.loja_id, organizacao_id=loja.organizacao_id,
-            cliente_id=atual.cliente_id, usuario_id=tentativa.usuario_id,
-            carrinho={"carrinho_id": atual.carrinho_id, "itens": tentativa.itens, "total": atual.valor},
-            plataforma="OUTROS", metodo_pagamento=forma, provedor="MERCADO_PAGO",
-        )
-        if venda.get("already_paid"):
-            raise HTTPException(409, "Este carrinho já foi pago. É necessária a conciliação.")
-        pag = db.get(PagVenda, venda["pagvenda_id"])
+        if atual.venda_id is None:
+            venda = await criar_ou_obter_venda_idempotente(
+                db, loja_id=loja.loja_id, organizacao_id=loja.organizacao_id,
+                cliente_id=atual.cliente_id, usuario_id=tentativa.usuario_id,
+                carrinho={"carrinho_id": atual.carrinho_id, "itens": tentativa.itens, "total": atual.valor},
+                plataforma="OUTROS", metodo_pagamento=forma, provedor="MERCADO_PAGO",
+            )
+            if venda.get("already_paid"):
+                raise HTTPException(409, "Este carrinho já foi pago. É necessária a conciliação.")
+            atual.venda_id = venda["venda_id"]
+            pag = db.get(PagVenda, venda["pagvenda_id"])
+        else:
+            pag = db.query(PagVenda).filter_by(venda_id=atual.venda_id, sitpagvenda="PENDENTE").with_for_update().one()
+        pag.dsmetodopag = forma
         pag.lojamercadopago_id = atual.lojamercadopago_id
         pag.checkout_id = order_id
         pag.reference_id = atual.external_reference
         set_venda_como_paga(
-            db, venda_id=venda["venda_id"], gateway="MERCADO_PAGO",
+            db, venda_id=atual.venda_id, gateway="MERCADO_PAGO",
             payload={**pagamento, "id": pagamento_id},
         )
+        if any(item.get("produto_brinde_id") for item in tentativa.itens):
+            concluir_reserva(db, referencia=atual.external_reference, venda_id=atual.venda_id, itens=tentativa.itens)
         _concluir_estoque(db, atual, tentativa, baixar=True)
         atual.status = "PAGO"
-        atual.venda_id = venda["venda_id"]
         atual.payment_id = pagamento_id
         atual.dtconfirmacao = _agora_utc()
         atual.dsorigemconfirmacao = origem
         impressao.enfileirar_fichas(db, atual, tentativa)
     elif novo_status in ESTADOS_TERMINAIS and ordem.get("status_detail") != "cancellation_requested":
-        _concluir_estoque(db, atual, tentativa, baixar=False)
-        atual.status = ESTADOS_TERMINAIS[novo_status]
+        _encerrar_sem_pagamento(db, atual, tentativa, ESTADOS_TERMINAIS[novo_status])
     else:
         atual.status = {
             "at_terminal": "PAGAR_NO_TERMINAL", "action_required": "EM_ANALISE",
@@ -407,7 +474,7 @@ def _descricao_do_pedido(checkout, tentativa) -> str:
         return "Clubbar Frente de Caixa"
     linhas = []
     for item in tentativa.itens:
-        nome = " ".join(item["nmproduto"].split())
+        nome = _nome_do_item(item, incluir_brinde=False)
         preco = f"{item['vrunitario']:.2f}".replace(".", ",")
         linhas.append(f"{item['qtitcarrinho']} x {nome} (R$ {preco})")
     descricao = " + ".join(linhas)
@@ -441,8 +508,7 @@ async def despachar(db: Session, checkout, tentativa, token: str, *, inicial: bo
             pode_encerrar = atual.status == "ENVIANDO" and atual.preference_id == atual.external_reference
             fila_ocupada = isinstance(erro, mp.FilaPointOcupada)
             if pode_encerrar:
-                _concluir_estoque(db, atual, pedido, baixar=False)
-                atual.status = "CANCELADO" if fila_ocupada else "RECUSADO"
+                _encerrar_sem_pagamento(db, atual, pedido, "CANCELADO" if fila_ocupada else "RECUSADO")
             db.commit()
             if fila_ocupada and pode_encerrar:
                 raise
@@ -479,9 +545,8 @@ async def consultar(db: Session, checkout, token: str, order_id: str | None = No
     # prazo já tiver passado antes da consulta, inclusive após um reenvio.
     if (
         atual.status in {"ENVIANDO", "INCERTO"} and atual.preference_id == atual.external_reference
-        and not atual.payment_id and not atual.venda_id and consulta_em - tentativa.ultimo_envio >= prazo
+        and not atual.payment_id and consulta_em - tentativa.ultimo_envio >= prazo
     ):
-        _concluir_estoque(db, atual, tentativa, baixar=False)
-        atual.status = "EXPIRADO"
+        _encerrar_sem_pagamento(db, atual, tentativa, "EXPIRADO")
     db.commit()
     return resumo(atual)

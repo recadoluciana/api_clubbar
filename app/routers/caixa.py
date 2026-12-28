@@ -24,6 +24,7 @@ from app.routers.carrinho import _adicionar_item
 from app.schemas.carrinho import AddItemIn
 from app.services import caixa_point_service as point
 from app.services import mercado_pago_point as mp
+from app.services.caixa_ofertas import ofertas_do_cardapio
 from app.services.carrinho_service import get_carrinho
 from app.services.gateway_checkout import GatewayCheckout, exigir_gateway, gateway_ativo
 
@@ -42,6 +43,9 @@ class CaixaItemIn(BaseModel):
 class CaixaSelecaoItemIn(BaseModel):
     cardapioitem_id: int = Field(gt=0)
     quantidade: int = Field(ge=1, le=200)
+    campanha_id: int | None = Field(default=None, gt=0)
+    grupoitem_id: int | None = Field(default=None, gt=0)
+    preco_normal: bool = False
 
 
 class CaixaSelecaoIn(BaseModel):
@@ -216,23 +220,21 @@ def limpar_carrinho_caixa(
     return {"ok": True, "itens_removidos": removidos}
 
 
-def _cardapio_caixa(db: Session, loja_id: int) -> list[dict]:
+def _publicado_caixa(db: Session, loja_id: int) -> dict:
     try:
-        cardapio = cardapio_publicado(loja_id, db)
+        return cardapio_publicado(loja_id, db)
     except HTTPException as erro:
         if erro.status_code != 404:
             raise
-        return []
-    estoque = {}
-    if point.estrutura_disponivel(db):
-        estoque = {
-            linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()
-        }
+        return {"categorias": []}
+
+
+def _categorias_caixa(cardapio: dict, estoque: dict, *, apenas_pagos: bool = False) -> list[dict]:
     categorias = []
     for categoria in cardapio["categorias"]:
         produtos = []
         for item in categoria["itens"]:
-            if item["sitproduto"] == "ATIVO":
+            if item["sitproduto"] == "ATIVO" and (not apenas_pagos or item["vrprecofinal"] > 0):
                 linha = estoque.get(item["produto_id"])
                 produtos.append({
                     "produto_id": item["produto_id"], "nome": item["nmproduto"],
@@ -253,9 +255,15 @@ def _cardapio_caixa(db: Session, loja_id: int) -> list[dict]:
     return categorias
 
 
+def _estoque_catalogo(db: Session, loja_id: int) -> dict:
+    if not point.estrutura_disponivel(db):
+        return {}
+    return {linha.produto_id: linha for linha in db.query(CaixaEstoque).filter_by(loja_id=loja_id).all()}
+
+
 def _produtos_caixa(db: Session, loja_id: int) -> list[dict]:
     produtos = {}
-    for categoria in _cardapio_caixa(db, loja_id):
+    for categoria in _categorias_caixa(_publicado_caixa(db, loja_id), _estoque_catalogo(db, loja_id)):
         for item in categoria["itens"]:
             produtos.setdefault(item["produto_id"], {
                 campo: item[campo] for campo in (
@@ -280,7 +288,19 @@ def produtos_caixa(payload: dict = Depends(get_usuario_logado), db: Session = De
 @router.get("/cardapio")
 def cardapio_caixa(payload: dict = Depends(get_usuario_logado), db: Session = Depends(get_db)):
     loja, _ = _contexto_cashier(payload, db)
-    return {"categorias": _cardapio_caixa(db, loja.loja_id)}
+    cardapio = _publicado_caixa(db, loja.loja_id)
+    estoque = _estoque_catalogo(db, loja.loja_id)
+    ofertas = ofertas_do_cardapio(db, loja.loja_id, cardapio)
+    for oferta in ofertas:
+        for item in oferta["itens"]:
+            if produto_brinde_id := item.get("produto_brinde_id"):
+                brinde = estoque.get(produto_brinde_id)
+                item["saldo_brinde"] = max(0, brinde.saldo - brinde.reservado) if brinde else 0
+    return {
+        "categorias": _categorias_caixa(cardapio, estoque, apenas_pagos=True),
+        "ofertas": ofertas,
+        "vendas_habilitadas": cardapio.get("vendas_habilitadas", True),
+    }
 
 
 @router.get("/checkout/point/ultimo")
@@ -312,7 +332,7 @@ async def checkout_point(
     pendente = anterior or point.pedido_pendente(db, loja.loja_id, usuario_id)
     conta_id = pendente[0].lojamercadopago_id if pendente else None
     token, conta = await point.credencial_point(db, loja.loja_id, conta_id)
-    checkout, tentativa, nova = point.preparar(
+    checkout, tentativa, nova = await point.preparar(
         db, loja_id=loja.loja_id, cliente_id=cliente.cliente_id, usuario_id=usuario_id,
         conta_id=conta.lojamercadopago_id, valor=dados.valor, pix=dados.meio == "PIX",
         selecao_id=selecao.id if selecao else None,
