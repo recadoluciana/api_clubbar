@@ -3,7 +3,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from math import ceil
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
 from sqlalchemy import inspect
@@ -11,9 +11,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import APP_ENV, MERCADO_PAGO_OAUTH_TEST_TOKEN
 from app.models.caixa_point import CaixaEstoque, CaixaPagamentoPoint, CaixaTerminalPoint, CaixaTerminalPointHistorico
+from app.models.carrinho import Carrinho
 from app.models.checkout_mercadopago import CheckoutMercadoPago
 from app.models.loja import Loja
 from app.models.pagvenda import PagVenda
+from app.routers.cardapios import cardapio_publicado
 from app.routers.pagamentos import _recalcular_itens_carrinho
 from app.services import caixa_impressao_point as impressao
 from app.services import mercado_pago_point as mp
@@ -163,15 +165,62 @@ def _estoque(db: Session, loja_id: int, quantidades: Counter) -> dict:
     return {linha.produto_id: linha for linha in linhas}
 
 
+def _chave_selecao(loja_id: int, usuario_id: int, selecao_id: UUID) -> str:
+    return uuid5(selecao_id, f"{loja_id}/{usuario_id}").hex
+
+
+def pedido_da_selecao(db: Session, loja_id: int, usuario_id: int, selecao_id: UUID):
+    chave = _chave_selecao(loja_id, usuario_id, selecao_id)
+    return pedidos_point(db, loja_id).filter(
+        CaixaPagamentoPoint.usuario_id == usuario_id,
+        CheckoutMercadoPago.external_reference.in_(
+            (f"{mp.PREFIXO_PEDIDO}{chave}", f"{mp.PREFIXO_PIX}{chave}"),
+        ),
+    ).populate_existing().first()
+
+
+def _itens_selecionados(db: Session, loja_id: int, selecao: list[dict]) -> list[dict]:
+    cardapio = cardapio_publicado(loja_id, db)
+    disponiveis = {
+        item["cardapioitem_id"]: item
+        for categoria in cardapio["categorias"]
+        for item in categoria["itens"]
+        if item["sitproduto"] == "ATIVO" and item["vrprecofinal"] > 0
+    }
+    itens = []
+    ids = set()
+    for escolha in selecao:
+        item_id = escolha["cardapioitem_id"]
+        if item_id in ids:
+            raise HTTPException(422, "Cada item do cardápio deve aparecer uma vez no pedido.")
+        ids.add(item_id)
+        item = disponiveis.get(item_id)
+        if not item:
+            raise HTTPException(409, "Um item saiu do cardápio da loja. Atualize a seleção.")
+        itens.append({
+            "cardapioitem_id": item_id,
+            "produto_id": item["produto_id"],
+            "qtitcarrinho": escolha["quantidade"],
+            "vrprecoprod": item["vrprecofinal"],
+        })
+    return itens
+
+
 def preparar(
     db: Session, *, loja_id: int, cliente_id: int, usuario_id: int, conta_id: int,
-    valor: Decimal, pix: bool = False,
+    valor: Decimal, pix: bool = False, selecao_id: UUID | None = None,
+    selecao: list[dict] | None = None,
 ):
     loja = travar_loja(db, loja_id)
+    if selecao_id is not None:
+        anterior = pedido_da_selecao(db, loja_id, usuario_id, selecao_id)
+        if anterior:
+            db.commit()
+            return (*anterior, False)
     pendente = pedido_pendente(db, loja_id, bloquear=True)
     if pendente:
         checkout, tentativa = pendente
-        if tentativa.usuario_id == usuario_id and checkout.cliente_id == cliente_id:
+        if selecao is None and tentativa.usuario_id == usuario_id and checkout.cliente_id == cliente_id:
             db.commit()
             return checkout, tentativa, False
         raise HTTPException(409, "A Point da loja já está atendendo outro pedido.")
@@ -179,11 +228,17 @@ def preparar(
     if not terminal or terminal.lojamercadopago_id != conta_id:
         raise HTTPException(409, "Vincule uma Point em modo PDV à conta Mercado Pago da loja.")
 
-    carrinho = get_carrinho(db, cliente_id, loja_id, usuario_id, commit_revisao=False)
-    itens, total = _recalcular_itens_carrinho(db, carrinho["itens"], loja_id, loja.organizacao_id)
+    if selecao is None:
+        carrinho = get_carrinho(db, cliente_id, loja_id, usuario_id, commit_revisao=False)
+        carrinho_id = carrinho["carrinho_id"]
+        itens_pedido = carrinho["itens"]
+    else:
+        itens_pedido = _itens_selecionados(db, loja_id, selecao)
+
+    itens, total = _recalcular_itens_carrinho(db, itens_pedido, loja_id, loja.organizacao_id)
     total = Decimal(str(total)).quantize(Decimal("0.01"))
     if total != valor or total <= 0:
-        raise HTTPException(409, "O total do pedido mudou. Atualize o carrinho antes de cobrar.")
+        raise HTTPException(409, "O total do pedido mudou. Atualize a seleção antes de cobrar.")
     if any(item.get("campanha_id") or item.get("grupoitem_id") or item.get("beneficio_resgate_id") for item in itens):
         raise HTTPException(409, "Retire os itens com benefícios exclusivos do app do cliente.")
     quantidades = _quantidades(itens)
@@ -195,16 +250,27 @@ def preparar(
             raise HTTPException(409, f"Estoque insuficiente para {nome}.")
         linha.reservado += quantidade
 
+    if selecao is not None:
+        # A venda usa este ID para conciliação. Os itens ficam no snapshot da Point.
+        registro = Carrinho(
+            organizacao_id=loja.organizacao_id, loja_id=loja_id, cliente_id=cliente_id,
+            usuario_id=usuario_id, sitcarrinho="FECHADO",
+        )
+        db.add(registro)
+        db.flush()
+        carrinho_id = registro.carrinho_id
+
     # A Point liquida na conta da loja. O snapshot não atribui comissão ao Clubbar.
     snapshot = [{
         **item, "pctaxaitvenda": 0, "vrtaxaitvenda": 0,
     } for item in itens]
     # A referência também conserva a configuração original para reenvios.
     prefixo = mp.PREFIXO_PIX if pix else mp.PREFIXO_PEDIDO
-    referencia = f"{prefixo}{uuid4().hex}"
+    chave = uuid4().hex if selecao_id is None else _chave_selecao(loja_id, usuario_id, selecao_id)
+    referencia = f"{prefixo}{chave}"
     agora = _agora_utc()
     checkout = CheckoutMercadoPago(
-        carrinho_id=carrinho["carrinho_id"], loja_id=loja_id, cliente_id=cliente_id,
+        carrinho_id=carrinho_id, loja_id=loja_id, cliente_id=cliente_id,
         lojamercadopago_id=conta_id, preference_id=referencia, external_reference=referencia,
         metodo_solicitado=mp.PAGAMENTO, status="ENVIANDO", valor=total,
         dtcriacao=agora,
